@@ -1,0 +1,534 @@
+/* ==========================================================================
+   Bloque Central Â· API simulada (modo concepto local)
+   --------------------------------------------------------------------------
+   Esta clase imita lo que mÃ¡s adelante harÃ¡ el puente real:
+     - getState() / subscribe(fn)
+     - setTime(preset), setDifficulty(level), setWeather(kind)
+     - opPlayer(name), deopPlayer(name)
+     - setWhitelistEnabled(bool), addWhitelist(name), removeWhitelist(name)
+     - saveWorld(), announce(message)
+     - restartServer(onStep)
+     - runCommand(raw)  â†’ consola con allowlist
+     - tickMetrics()    â†’ mÃ©tricas "en vivo" (lo llama app.js cada 2 s)
+
+   Todos los mÃ©todos asÃ­ncronos devuelven promesas y lanzan Error con
+   mensajes en espaÃ±ol cuando algo no es vÃ¡lido. Para conectar el HA real
+   solo hay que sustituir esta clase por un adaptador que llame al puente
+   `mc-bridge` (misma forma de estado y mismas acciones).
+   ========================================================================== */
+(() => {
+  'use strict';
+
+  const PLAYER_NAME_RE = /^[A-Za-z0-9_]{3,16}$/;
+  const TIME_PRESETS = ['day', 'noon', 'night', 'midnight'];
+  const DIFFICULTIES = ['peaceful', 'easy', 'normal', 'hard'];
+  const WEATHERS = ['clear', 'rain', 'thunder'];
+  const MAX_PLAYERS = 20;
+
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const clone = (value) => JSON.parse(JSON.stringify(value));
+  const isoAgo = (secondsAgo) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+
+  let nextLogId = 1;
+
+  class MockMinecraftApi {
+    constructor() {
+      this._listeners = new Set();
+      this.reset();
+    }
+
+    /** Reinicia el estado de la demo a su punto inicial. */
+    reset() {
+      nextLogId = 1;
+
+      this.state = {
+        server: {
+          name: 'mc-server',
+          motd: 'A Minecraft Server',
+          address: '192.168.1.100:25565',
+          edition: 'Java Edition',
+          version: 'Paper 26.3',
+          runtime: 'Java 25',
+          memory: 6,              // GB
+          maxPlayers: 20,
+          state: 'online',        // online | restarting | offline | starting
+          uptimeSeconds: 2 * 3600 + 14 * 60,
+          tps: 20.0,
+          cpu: 14,                // %
+          ramUsed: 2.8,           // GB
+        },
+        world: {
+          name: 'world',
+          day: 42,
+          time: 'day',            // day | noon | night | midnight
+          weather: 'clear',       // clear | rain | thunder
+          difficulty: 'easy',     // peaceful | easy | normal | hard
+        },
+        players: [
+          { name: 'crispetas', ping: 18, sessionSeconds: 3600 + 32 * 60 },
+          { name: 'AlexCraft', ping: 34, sessionSeconds: 48 * 60 },
+          { name: 'LunaMine', ping: 27, sessionSeconds: 22 * 60 },
+        ],
+        ops: ['crispetas'],
+        whitelist: {
+          enabled: false,
+          names: ['crispetas', 'AlexCraft', 'LunaMine'],
+        },
+        logs: [
+          { id: nextLogId++, ts: isoAgo(8050), level: 'info', text: 'Iniciando contenedor mc-server (itzg/minecraft-server)â€¦' },
+          { id: nextLogId++, ts: isoAgo(8042), level: 'info', text: 'Paper 26.3 cargado correctamente Â· Java 25 Â· 6144 MB de RAM.' },
+          { id: nextLogId++, ts: isoAgo(8038), level: 'ok', text: 'Done (2.418s)! For help, type "help".' },
+          { id: nextLogId++, ts: isoAgo(8010), level: 'rcon', text: 'Puente RCON conectado en 127.0.0.1:25575.' },
+          { id: nextLogId++, ts: isoAgo(3800), level: 'join', text: 'crispetas se ha unido al juego.' },
+          { id: nextLogId++, ts: isoAgo(2920), level: 'join', text: 'AlexCraft se ha unido al juego.' },
+          { id: nextLogId++, ts: isoAgo(1340), level: 'join', text: 'LunaMine se ha unido al juego.' },
+        ],
+        meta: { demo: true },
+      };
+    }
+
+    /** Devuelve una copia del estado actual. */
+    getState() {
+      return clone(this.state);
+    }
+
+    /** Suscribe una funciÃ³n a los cambios de estado. Devuelve unsubscribe. */
+    subscribe(fn) {
+      this._listeners.add(fn);
+      fn(this.getState());
+      return () => this._listeners.delete(fn);
+    }
+
+    _emit() {
+      const snapshot = this.getState();
+      for (const fn of this._listeners) {
+        try { fn(snapshot); } catch (err) { console.error('[mock-api] listener error:', err); }
+      }
+    }
+
+    _log(level, text) {
+      this.state.logs.push({ id: nextLogId++, ts: new Date().toISOString(), level, text });
+      if (this.state.logs.length > 260) {
+        this.state.logs.splice(0, this.state.logs.length - 260);
+      }
+    }
+
+    _assertOnline() {
+      if (this.state.server.state !== 'online') {
+        throw new Error('El servidor no estÃ¡ en lÃ­nea en este momento.');
+      }
+    }
+
+    _cleanName(raw) {
+      return String(raw ?? '').trim();
+    }
+
+    _validateName(raw) {
+      const name = this._cleanName(raw);
+      if (!name) throw new Error('Escribe un nombre de jugador.');
+      if (!PLAYER_NAME_RE.test(name)) {
+        throw new Error('Nombre invÃ¡lido: usa entre 3 y 16 caracteres (letras, nÃºmeros o guion bajo).');
+      }
+      return name;
+    }
+
+    _findPlayer(name) {
+      const needle = String(name).toLowerCase();
+      return this.state.players.find((p) => p.name.toLowerCase() === needle);
+    }
+
+    _isOp(name) {
+      const needle = String(name).toLowerCase();
+      return this.state.ops.some((n) => n.toLowerCase() === needle);
+    }
+
+    /* ----------------------------------------------------------------------
+       Mundo
+       ---------------------------------------------------------------------- */
+
+    async setTime(preset) {
+      this._assertOnline();
+      if (!TIME_PRESETS.includes(preset)) throw new Error('Hora del mundo no vÃ¡lida.');
+      if (this.state.world.time === preset) return;
+      await delay(240);
+      this._assertOnline();
+      this.state.world.time = preset;
+      this._log('rcon', `time set ${preset}`);
+      this._log('info', `Hora del mundo cambiada a ${preset}.`);
+      this._emit();
+    }
+
+    async setDifficulty(level) {
+      this._assertOnline();
+      if (!DIFFICULTIES.includes(level)) throw new Error('Dificultad no vÃ¡lida.');
+      if (this.state.world.difficulty === level) return;
+      await delay(240);
+      this._assertOnline();
+      this.state.world.difficulty = level;
+      this._log('rcon', `difficulty ${level}`);
+      this._log('info', `Dificultad cambiada a ${level}.`);
+      this._emit();
+    }
+
+    async setWeather(kind) {
+      this._assertOnline();
+      if (!WEATHERS.includes(kind)) throw new Error('Clima no vÃ¡lido.');
+      if (this.state.world.weather === kind) return;
+      await delay(240);
+      this._assertOnline();
+      this.state.world.weather = kind;
+      this._log('rcon', `weather ${kind}`);
+      this._log('info', `Clima cambiado a ${kind}.`);
+      this._emit();
+    }
+
+    /* ----------------------------------------------------------------------
+       Jugadores y permisos
+       ---------------------------------------------------------------------- */
+
+    /** Valida un nombre sin ejecutar nada (Ãºtil para formularios). */
+    validatePlayerName(raw) {
+      return this._validateName(raw);
+    }
+
+    isOp(name) {
+      return this._isOp(name);
+    }
+
+    async opPlayer(rawName) {
+      this._assertOnline();
+      const name = this._validateName(rawName);
+      const existing = this.state.ops.find((n) => n.toLowerCase() === name.toLowerCase());
+      if (existing) throw new Error(`${existing} ya es administrador (OP).`);
+      await delay(380);
+      this._assertOnline();
+
+      const known = this._findPlayer(name);
+      const finalName = known ? known.name : name;
+      this.state.ops.push(finalName);
+      this._log('rcon', `op ${finalName}`);
+      this._log('ok', `${finalName} ahora es administrador (OP).`);
+      this._emit();
+      return finalName;
+    }
+
+    async deopPlayer(rawName) {
+      this._assertOnline();
+      const name = this._cleanName(rawName);
+      const index = this.state.ops.findIndex((n) => n.toLowerCase() === name.toLowerCase());
+      if (index === -1) throw new Error(`${name || 'Ese jugador'} no es administrador.`);
+      await delay(320);
+      this._assertOnline();
+
+      const [removed] = this.state.ops.splice(index, 1);
+      this._log('rcon', `deop ${removed}`);
+      this._log('info', `Se quitÃ³ el OP a ${removed}.`);
+      this._emit();
+      return removed;
+    }
+
+    async setWhitelistEnabled(enabled) {
+      this._assertOnline();
+      const next = Boolean(enabled);
+      if (this.state.whitelist.enabled === next) return;
+      await delay(240);
+      this._assertOnline();
+
+      this.state.whitelist.enabled = next;
+      this._log('rcon', `whitelist ${next ? 'on' : 'off'}`);
+      this._log('info', `Lista blanca ${next ? 'activada' : 'desactivada'}.`);
+      this._emit();
+    }
+
+    async addWhitelist(rawName) {
+      this._assertOnline();
+      const name = this._validateName(rawName);
+      const existing = this.state.whitelist.names.find((n) => n.toLowerCase() === name.toLowerCase());
+      if (existing) throw new Error(`${existing} ya estÃ¡ en la lista blanca.`);
+      await delay(340);
+      this._assertOnline();
+
+      const known = this._findPlayer(name);
+      const finalName = known ? known.name : name;
+      this.state.whitelist.names.push(finalName);
+      this._log('rcon', `whitelist add ${finalName}`);
+      this._log('info', `${finalName} aÃ±adido a la lista blanca.`);
+      this._emit();
+      return finalName;
+    }
+
+    async removeWhitelist(rawName) {
+      this._assertOnline();
+      const name = this._cleanName(rawName);
+      const index = this.state.whitelist.names.findIndex((n) => n.toLowerCase() === name.toLowerCase());
+      if (index === -1) throw new Error(`${name || 'Ese jugador'} no estÃ¡ en la lista blanca.`);
+      await delay(300);
+      this._assertOnline();
+
+      const [removed] = this.state.whitelist.names.splice(index, 1);
+      this._log('rcon', `whitelist remove ${removed}`);
+      this._log('info', `${removed} eliminado de la lista blanca.`);
+      this._emit();
+      return removed;
+    }
+
+    /* ----------------------------------------------------------------------
+       Acciones generales
+       ---------------------------------------------------------------------- */
+
+    async saveWorld() {
+      this._assertOnline();
+      await delay(850);
+      this._assertOnline();
+      this._log('rcon', 'save-all');
+      this._log('ok', 'Mundo guardado correctamente.');
+      this._emit();
+    }
+
+    async announce(rawMessage) {
+      this._assertOnline();
+      const message = String(rawMessage ?? '').trim();
+      if (!message) throw new Error('Escribe un mensaje para anunciar.');
+      if (message.length > 200) throw new Error('El anuncio no puede superar los 200 caracteres.');
+      await delay(320);
+      this._assertOnline();
+
+      this._log('rcon', `say ${message}`);
+      this._log('chat', `Anuncio: ${message}`);
+      this._log('ok', 'Anuncio enviado a todos los jugadores.');
+      this._emit();
+    }
+
+    /* ----------------------------------------------------------------------
+       Reinicio (simula el flujo real: save-all â†’ stop â†’ Docker relanza â†’ healthy)
+       ---------------------------------------------------------------------- */
+
+    async restartServer(onStep) {
+      const current = this.state.server.state;
+      if (current === 'restarting' || current === 'starting') throw new Error('Ya hay un reinicio en curso.');
+      if (current !== 'online') throw new Error('El servidor no estÃ¡ en lÃ­nea.');
+
+      const notify = (payload) => {
+        try { onStep?.(payload); } catch (err) { console.error('[mock-api] onStep error:', err); }
+      };
+
+      const previousPlayers = this.state.players.map((p) => ({ ...p }));
+      const steps = [
+        { key: 'save', label: 'Guardando mundo', detail: 'save-all antes de apagar' },
+        { key: 'stop', label: 'Deteniendo servidor', detail: 'stop limpio por RCON' },
+        { key: 'start', label: 'Iniciando contenedor', detail: 'Docker levanta mc-server otra vez' },
+        { key: 'wait', label: 'Esperando conexiÃ³n', detail: 'Comprobando salud del servidor' },
+      ];
+
+      // Paso 0: guardando
+      this.state.server.state = 'restarting';
+      this.state.server.tps = 0;
+      this.state.server.cpu = 0;
+      this._log('rcon', 'save-all');
+      this._log('warn', 'Reinicio solicitado desde el panel. Guardando mundoâ€¦');
+      this._emit();
+      notify({ index: 0, steps });
+      await delay(760);
+
+      // Paso 1: deteniendo
+      this._log('rcon', 'stop');
+      this._log('info', 'Servidor detenido. Reiniciando contenedor mc-serverâ€¦');
+      this.state.server.state = 'offline';
+      this.state.players = [];
+      this.state.server.ramUsed = 0;
+      this.state.server.tps = 0;
+      this._emit();
+      notify({ index: 1, steps });
+      await delay(880);
+
+      // Paso 2: arrancando contenedor
+      this.state.server.state = 'starting';
+      this._log('info', 'Contenedor mc-server iniciado. Cargando Paper 26.3â€¦');
+      this._emit();
+      notify({ index: 2, steps });
+      await delay(1050);
+      this.state.server.ramUsed = 1.6;
+
+      // Paso 3: esperando a que responda
+      notify({ index: 3, steps });
+      await delay(950);
+
+      // Listo
+      this.state.server.state = 'online';
+      this.state.server.uptimeSeconds = 3;
+      this.state.server.tps = 20.0;
+      this.state.server.cpu = 11;
+      this.state.server.ramUsed = 2.6;
+      this._log('ok', 'Done (2.418s)! For help, type "help".');
+      this.state.players = previousPlayers.map((p) => ({
+        ...p,
+        ping: Math.max(12, Math.round(p.ping - 3 + (Math.random() * 4 - 2))),
+      }));
+      for (const player of this.state.players) {
+        this._log('join', `${player.name} se ha reconectado.`);
+      }
+      this._emit();
+      notify({ index: steps.length, steps, done: true });
+      return true;
+    }
+
+    /* ----------------------------------------------------------------------
+       MÃ©tricas "en vivo" (app.js las actualiza cada 2 s sin re-renderizar todo)
+       ---------------------------------------------------------------------- */
+
+    tickMetrics() {
+      const s = this.state;
+      if (s.server.state !== 'online') return this.getState();
+
+      s.server.uptimeSeconds += 2;
+      s.server.tps = Math.min(20, Math.max(19.7, s.server.tps + (Math.random() - 0.45) * 0.12));
+      s.server.cpu = Math.round(Math.min(24, Math.max(8, s.server.cpu + (Math.random() - 0.5) * 3)));
+      s.server.ramUsed = Math.min(s.server.memory - 0.5, Math.max(2.4, s.server.ramUsed + (Math.random() - 0.5) * 0.06));
+
+      for (const player of s.players) {
+        player.ping = Math.round(Math.min(60, Math.max(12, player.ping + (Math.random() - 0.5) * 4)));
+        player.sessionSeconds += 2;
+      }
+      return this.getState();
+    }
+
+    /* ----------------------------------------------------------------------
+       Consola con allowlist
+       ---------------------------------------------------------------------- */
+
+    async runCommand(raw) {
+      const cmd = String(raw ?? '').trim().replace(/\s+/g, ' ');
+      if (!cmd) {
+        this._log('error', 'Escribe un comando.');
+        this._emit();
+        return { ok: false, error: 'Escribe un comando.' };
+      }
+
+      this._log('input', `> ${cmd}`);
+
+      const finish = (output) => {
+        if (output) this._log('out', output);
+        this._emit();
+        return { ok: true, output };
+      };
+
+      try {
+        this._assertOnline();
+        const parts = cmd.split(' ');
+        const head = parts[0].toLowerCase();
+        const rest = parts.slice(1);
+        const arg = rest.join(' ');
+
+        if (head === 'list' && rest.length === 0) {
+          await delay(150);
+          const names = this.state.players.map((p) => p.name).join(', ');
+          return finish(`There are ${this.state.players.length} of a max of ${MAX_PLAYERS} players online: ${names}`);
+        }
+
+        if (head === 'tps' && rest.length === 0) {
+          await delay(150);
+          const tps = this.state.server.tps.toFixed(1);
+          return finish(`TPS from last 1m, 5m, 15m: ${tps}, ${tps}, ${tps}`);
+        }
+
+        if (head === 'save-all' && rest.length === 0) {
+          await delay(520);
+          this._log('rcon', 'save-all');
+          this._log('ok', 'Mundo guardado correctamente.');
+          return finish('Saved the game');
+        }
+
+        if (head === 'time' && rest.length === 2 && rest[0].toLowerCase() === 'set') {
+          const preset = rest[1].toLowerCase();
+          if (!TIME_PRESETS.includes(preset)) {
+            throw new Error('Uso: time set day|noon|night|midnight');
+          }
+          if (this.state.world.time === preset) return finish(`La hora ya es ${preset}.`);
+          await delay(230);
+          this.state.world.time = preset;
+          this._log('rcon', `time set ${preset}`);
+          this._log('info', `Hora del mundo cambiada a ${preset}.`);
+          return finish(`Set the time to ${preset}`);
+        }
+
+        if (head === 'difficulty' && rest.length === 1) {
+          const level = rest[0].toLowerCase();
+          if (!DIFFICULTIES.includes(level)) {
+            throw new Error('Uso: difficulty peaceful|easy|normal|hard');
+          }
+          if (this.state.world.difficulty === level) return finish(`La dificultad ya es ${level}.`);
+          await delay(230);
+          this.state.world.difficulty = level;
+          this._log('rcon', `difficulty ${level}`);
+          this._log('info', `Dificultad cambiada a ${level}.`);
+          return finish(`The difficulty has been set to ${level}`);
+        }
+
+        if (head === 'weather' && rest.length === 1) {
+          const kind = rest[0].toLowerCase();
+          if (!WEATHERS.includes(kind)) {
+            throw new Error('Uso: weather clear|rain|thunder');
+          }
+          if (this.state.world.weather === kind) return finish(`El clima ya es ${kind}.`);
+          await delay(230);
+          this.state.world.weather = kind;
+          this._log('rcon', `weather ${kind}`);
+          this._log('info', `Clima cambiado a ${kind}.`);
+          return finish(`Set the weather to ${kind}`);
+        }
+
+        if (head === 'say') {
+          if (!arg) throw new Error('Uso: say <mensaje>');
+          await this.announce(arg);
+          return { ok: true };
+        }
+
+        if (head === 'op') {
+          if (rest.length !== 1) throw new Error('Uso: op <jugador>');
+          const name = await this.opPlayer(rest[0]);
+          return { ok: true, output: `${name} ahora es OP.` };
+        }
+
+        if (head === 'deop') {
+          if (rest.length !== 1) throw new Error('Uso: deop <jugador>');
+          const name = await this.deopPlayer(rest[0]);
+          return { ok: true, output: `${name} ya no es OP.` };
+        }
+
+        if (head === 'whitelist') {
+          const sub = (rest[0] || '').toLowerCase();
+          if (sub === 'on' && rest.length === 1) {
+            if (this.state.whitelist.enabled) return finish('La lista blanca ya estÃ¡ activada.');
+            await this.setWhitelistEnabled(true);
+            return { ok: true };
+          }
+          if (sub === 'off' && rest.length === 1) {
+            if (!this.state.whitelist.enabled) return finish('La lista blanca ya estÃ¡ desactivada.');
+            await this.setWhitelistEnabled(false);
+            return { ok: true };
+          }
+          if (sub === 'add' && rest.length === 2) {
+            const name = await this.addWhitelist(rest[1]);
+            return { ok: true, output: `${name} aÃ±adido a la lista blanca.` };
+          }
+          if (sub === 'remove' && rest.length === 2) {
+            const name = await this.removeWhitelist(rest[1]);
+            return { ok: true, output: `${name} eliminado de la lista blanca.` };
+          }
+          throw new Error('Uso: whitelist on|off|add <jugador>|remove <jugador>');
+        }
+
+        throw new Error(
+          'Comando no permitido desde el panel. Prueba con: list, tps, save-all, time set â€¦, difficulty â€¦, weather â€¦, say â€¦, op â€¦, deop â€¦ o whitelist â€¦'
+        );
+      } catch (err) {
+        const message = err && err.message ? err.message : 'No se pudo ejecutar el comando.';
+        this._log('error', message);
+        this._emit();
+        return { ok: false, error: message };
+      }
+    }
+  }
+
+  window.MockMinecraftApi = MockMinecraftApi;
+})();

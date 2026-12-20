@@ -1,0 +1,113 @@
+# Bloque Central · Panel de Minecraft para Home Assistant
+
+Panel HTML para ver y controlar un servidor de **Minecraft Java** que corre en Docker dentro de Home Assistant OS, instalado como **add-on local** desde un repositorio de add-ons.
+
+Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu contenedor de Minecraft (por defecto `mc-server`, imagen [`itzg/minecraft-server`](https://github.com/itzg/docker-minecraft-server)) usando **RCON** y la **API de Docker**.
+
+## Funciones
+
+- **Resumen**: estado del servidor, uptime, RAM/CPU, TPS de Paper, jugadores conectados, escena CSS animada del mundo (día/mediodía/noche/medianoche y despejado/lluvia/tormenta), cambio rápido Día/Noche, dificultad, guardar mundo, anunciar y actividad reciente.
+- **Jugadores**: lista de conectados, administradores OP (dar OP por nombre o quitar con confirmación) y lista blanca (activar/desactivar, añadir y quitar).
+- **Mundo**: hora del mundo (`time set`), clima (`weather`) y dificultad (`difficulty`) con descripciones.
+- **Consola**: salida en vivo con los logs reales del contenedor y ejecución de comandos con **allowlist**: `list`, `tps`, `save-all`, `time set …`, `difficulty …`, `weather …`, `say …`, `op …`, `deop …`, `whitelist …`. Comandos como `stop` se rechazan.
+- **Reiniciar**: confirmación, modal con progreso (`save-all` → `stop` → Docker levanta de nuevo el contenedor → espera a que RCON responda) y reconexión de jugadores.
+- **Modo demo local**: si abres `bloque-central/app/static/index.html` como archivo, el panel funciona con datos simulados y sin backend.
+
+## Requisitos
+
+- **Home Assistant OS** o **Home Assistant Supervised** (los add-ons no están disponibles en HA Container puro).
+- Un servidor de **Minecraft Java en Docker** basado en `itzg/minecraft-server`, con RCON activado y `rcon-cli` disponible dentro del contenedor (la imagen oficial ya lo trae). El add-on espera por defecto que el contenedor se llame `mc-server`.
+- Conexión a internet en Home Assistant la primera vez, para construir la imagen del add-on (`python:3.12-alpine`).
+
+## Instalación desde la tienda de add-ons
+
+1. En Home Assistant ve a **Ajustes → Apps → Tienda de apps** (o *Ajustes → Añadidos → Tienda de añadidos*).
+2. Pulsa el menú de tres puntos (⋮) arriba a la derecha → **Repositorios**.
+3. Pega la URL de este repositorio:
+   ```
+   https://github.com/pipouyt1/bloque-central
+   ```
+   Pulsa **Añadir**, luego **Cerrar**.
+4. Recarga la tienda o pulsa **Comprobar actualizaciones**. Aparecerá el add-on **Bloque Central (Minecraft)**. Ábrelo y pulsa **Instalar**.
+5. En la página del add-on, pestaña **Información**, **desactiva el Modo protección** (*Protection mode*). Es necesario para que el add-on pueda acceder al socket de Docker y controlar `mc-server`.
+6. Revisa la pestaña **Configuración** (ver tabla abajo), guarda si cambias algo y pulsa **Iniciar**.
+7. Abre **Bloque Central** en la barra lateral de Home Assistant. Si no aparece, activa **Mostrar en la barra lateral** en la página del add-on o pulsa **Abrir interfaz web**.
+
+La primera vez que lo abras, la nota inferior de la barra lateral debe decir:
+
+> **Conectado.** Panel enlazado a mc-server con RCON y Docker.
+
+Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo local del panel y no el add-on.
+
+## Configuración del add-on
+
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| `container_name` | `mc-server` | Nombre del contenedor Docker de Minecraft |
+| `server_address` | `homeassistant.local:25565` | Dirección que el panel muestra y copia con el botón de copiar. Solo es informativa; cámbiala por tu IP/hostname real (por ejemplo `192.168.1.100:25565`) |
+| `max_log_lines` | `220` | Máximo de líneas de log que se muestran en la consola (50–600) |
+
+## Qué hace en modo real
+
+- **Estado, uptime, RAM y CPU**: se leen de Docker (`inspect` y `stats`).
+- **Jugadores**: del comando RCON `list`. RCON no da el ping de cada jugador, así que en modo real se muestra solo el tiempo de sesión (contado desde que el panel lo detecta).
+- **TPS**: del comando `tps` de Paper.
+- **Hora del mundo**: de `time query day` (se muestra el reloj real del juego).
+- **Dificultad**: del comando `difficulty`.
+- **Clima**: RCON no permite consultarlo; empieza en *Despejado* y se actualiza al cambiarlo desde el panel.
+- **OP y lista blanca**: se leen de `/data/ops.json`, `/data/whitelist.json` y `server.properties` dentro del contenedor.
+- **Consola y actividad**: se leen los logs del contenedor y se filtran las líneas internas de RCON.
+- **Reinicio**: `save-all` → `stop` por RCON → espera a que Docker relance el contenedor (tiene `restart=unless-stopped`; si no lo hace, el add-on llama a iniciar) → espera a que RCON responda.
+- **Comandos**: se ejecutan por RCON con una allowlist validada en el backend; el panel nunca ejecuta una consola arbitraria.
+
+## Seguridad
+
+- El add-on usa **ingress**: se abre dentro de Home Assistant con la autenticación de HA y **no publica ningún puerto** en la red local ni en internet.
+- `docker_api: true` requiere desactivar el **Modo protección** del add-on. El add-on es local y de código abierto; revísalo antes de instalarlo.
+- No se imprime ni se expone la contraseña de RCON: los comandos se ejecutan con `rcon-cli` dentro del contenedor de Minecraft.
+- La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
+
+## Solución de problemas
+
+Revisa la pestaña **Registro / Log** del add-on **Bloque Central** en Home Assistant.
+
+- **`No se pudo conectar con Docker…` o `Permission denied` en el socket**:
+  - El **Modo protección** sigue activado. Desactívalo en la página del add-on y reinícialo.
+- **El panel carga pero el servidor aparece detenido o sin conexión**:
+  - Comprueba que el contenedor `mc-server` esté corriendo.
+  - Verifica que `container_name` coincide con el nombre real del contenedor.
+  - Espera unos segundos tras iniciar el servidor: RCON tarda en responder mientras Paper arranca.
+- **El add-on no aparece en la tienda**:
+  - Revisa que la URL del repositorio esté bien añadida en **Repositorios** y pulsa **Comprobar actualizaciones**.
+  - Recarga la página de la tienda o reinicia Home Assistant si acabas de añadir el repositorio.
+- **La instalación (build) falla**:
+  - Hace falta conexión a internet en HA para descargar `python:3.12-alpine`. El registro de instalación indica el motivo exacto.
+- **El reinicio falla**:
+  - Mira el registro del add-on y la consola de `mc-server`. El add-on espera hasta 25 s a que se detenga, hasta 35 s a que arranque y hasta 120 s a que RCON responda.
+
+## Estructura del repositorio
+
+```
+repository.yaml                 # define este repo como repositorio de add-ons de HA
+bloque-central/
+├── config.yaml                 # metadatos del add-on (ingress, docker_api, opciones)
+├── Dockerfile                  # python:3.12-alpine + backend + panel
+└── app/
+    ├── server.py               # backend: Docker API + RCON + HTTP/API + estáticos
+    └── static/
+        ├── index.html
+        ├── styles.css
+        ├── app.js              # interfaz (elige modo demo o real automáticamente)
+        ├── http-api.js         # adaptador real (fetch a api/health, api/state, …)
+        └── mock-api.js         # adaptador de demo con datos simulados
+```
+
+## Desarrollo local
+
+- Abre `bloque-central/app/static/index.html` en un navegador para ver la demo con datos simulados.
+- El backend usa solo la librería estándar de Python 3.12: `DockerClient` habla por `/var/run/docker.sock` y el panel se sirve con `ThreadingHTTPServer`.
+- Endpoints: `GET api/health`, `GET api/state`, `POST api/action`, `POST api/restart`.
+
+## Licencia
+
+MIT. Consulta [LICENSE](LICENSE).
