@@ -22,6 +22,7 @@
     players: { title: 'Jugadores', subtitle: 'Permisos, administradores y lista blanca' },
     world: { title: 'Mundo', subtitle: 'Hora, clima y dificultad en tiempo real' },
     worlds: { title: 'Mundos', subtitle: 'Crea, guarda y alterna entre tus mundos' },
+    instances: { title: 'Instancias', subtitle: 'Servidores secundarios, RAM y watchdog' },
     playit: { title: 'Playit', subtitle: 'Estado del agente y de los túneles de playit.gg' },
     console: { title: 'Consola', subtitle: 'Salida del servidor y comandos permitidos' },
   };
@@ -1859,6 +1860,24 @@
           const domain = String(tunnel.domain || '').trim();
           const localTarget = `${tunnel.localIp || '127.0.0.1'}:${tunnel.localPort ?? '—'}`;
           const proto = String(tunnel.proto || '').toUpperCase();
+          const route = resolvePortRoute(s, tunnel.localPort);
+          let routingHtml = '';
+          if (route.kind === 'orphan') {
+            routingHtml = `
+              <div class="playit-route is-orphan">
+                ${icon('alert')}
+                <span>${escapeHtml(route.label)}: ningún servidor escucha en ese puerto. Crea una instancia secundaria en el puerto <strong>${escapeHtml(String(tunnel.localPort))}</strong>.</span>
+                <button type="button" class="btn btn-ghost btn-sm" data-action="open-create-instance" data-port="${escapeHtml(String(tunnel.localPort))}">${icon('plus')} Crear instancia</button>
+              </div>`;
+          } else if (route.kind === 'primary' || route.kind === 'secondary') {
+            routingHtml = `
+              <div class="playit-route is-${escapeHtml(route.tone)}">
+                ${icon(route.kind === 'primary' ? 'shield' : 'server')}
+                <span>Enrutado a: <strong>${escapeHtml(route.label)}</strong></span>
+              </div>`;
+          } else {
+            routingHtml = `<div class="playit-route">${icon('globe')} <span>${escapeHtml(route.label)}</span></div>`;
+          }
           return `
             <div class="playit-tunnel${active ? '' : ' is-disabled'}">
               <div class="playit-tunnel-icon">${icon('globe')}</div>
@@ -1882,6 +1901,7 @@
                   ${tunnel.region ? `<span>${icon('globe')} ${escapeHtml(tunnel.region)}</span>` : ''}
                   ${!active && tunnel.disabledReason ? `<span>${icon('alert')} Motivo: ${escapeHtml(tunnel.disabledReason)}</span>` : ''}
                 </div>
+                ${routingHtml}
               </div>
               <div class="playit-tunnel-actions">
                 ${domain && active ? `<button type="button" class="btn btn-ghost btn-sm" data-action="copy-text" data-copy="${escapeHtml(domain)}">${icon('copy')} Copiar dirección</button>` : ''}
@@ -1955,8 +1975,356 @@
 
       <p class="worlds-footnote playit-footnote">
         ${icon('info')}
-        <span>El agente se consulta cada 15 s. La clave del agente se lee localmente del contenedor y nunca se envía al navegador. La API key de cuenta es opcional (<code>playit_api_key</code> en la configuración del add-on; requiere playit Premium y permiso para listar túneles). Reiniciar el agente corta el túnel unos segundos, pero no detiene Minecraft.</span>
+        <span>El agente se consulta cada 15 s. Cada túnel se enruta según su <code>local_port</code>: <code>25565</code> va a la instancia principal y <code>25566</code>, <code>25567</code>… a las instancias secundarias. Para cambiar el puerto destino de un túnel, edítalo en el panel de playit.gg: la API pública no permite cambiar <code>local_port</code> desde aquí. La clave del agente se lee localmente del contenedor y nunca se envía al navegador. La API key de cuenta es opcional (<code>playit_api_key</code>; requiere playit Premium). Reiniciar el agente corta el túnel unos segundos, pero no detiene Minecraft.</span>
       </p>`;
+  }
+
+  /* ------------------------------------------------------------------------
+     Multiinstancia + watchdog de RAM
+     ------------------------------------------------------------------------ */
+  function normalizeInstances(s) {
+    const inst = (s && s.instances) || {};
+    const items = Array.isArray(inst.items) ? inst.items : [];
+    const primary = inst.primary || {
+      id: 'primary',
+      role: 'primary',
+      name: 'mc-server',
+      port: 25565,
+      worldId: 'principal',
+      worldName: '—',
+      memoryGb: 6,
+      protected: true,
+      engine: 'Paper',
+      engineType: 'PAPER',
+    };
+    const settings = inst.settings || {
+      primaryMemoryGb: primary.memoryGb,
+      primaryMemoryEditable: true,
+      primaryBudgetOnly: true,
+    };
+    return { primary, items, settings };
+  }
+
+  function formatGb(value, digits = 1) {
+    const n = Number(value);
+    return Number.isFinite(n) ? `${n.toFixed(digits)} GB` : '—';
+  }
+
+  function boldRiskMessage(message) {
+    return escapeHtml(String(message || '')).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  }
+
+  function getInactiveWorlds(s) {
+    const worlds = (s && s.worlds && Array.isArray(s.worlds.items)) ? s.worlds.items : [];
+    const inst = normalizeInstances(s);
+    const assigned = new Set(inst.items.map((item) => item.worldId));
+    return worlds.filter((w) => w.id !== s.worlds.activeId && !assigned.has(w.id));
+  }
+
+  function instanceStateMeta(item) {
+    if (item.running) return { label: 'En línea', tone: 'green', icon: 'zap' };
+    if (item.pausedByWatchdog || item.state === 'paused_ram') return { label: 'Pausada por RAM', tone: 'red', icon: 'alert' };
+    if (item.oomKilled) return { label: 'OOM killer', tone: 'red', icon: 'alert' };
+    if (item.state === 'starting') return { label: 'Iniciando…', tone: 'amber', icon: 'clock' };
+    return { label: 'Detenida', tone: 'neutral', icon: 'clock' };
+  }
+
+  function findTunnelByPort(s, port) {
+    const tunnels = (s && s.playit && Array.isArray(s.playit.tunnels)) ? s.playit.tunnels : [];
+    const target = Number(port);
+    if (!Number.isFinite(target)) return null;
+    return tunnels.find((t) => Number(t.localPort) === target) || null;
+  }
+
+  function resolvePortRoute(s, port) {
+    const inst = normalizeInstances(s);
+    const p = Number(port);
+    if (!Number.isFinite(p)) return { kind: 'none', label: 'Túnel sin puerto local', tone: 'neutral' };
+    if (Number(inst.primary.port) === p) {
+      return {
+        kind: 'primary',
+        label: `Instancia principal «${inst.primary.name || 'mc-server'}» · ${inst.primary.worldName || 'mundo activo'}`,
+        tone: 'green',
+      };
+    }
+    const item = inst.items.find((i) => Number(i.port) === p);
+    if (item) {
+      const meta = instanceStateMeta(item);
+      return { kind: 'secondary', item, label: `Instancia «${item.name}» · mundo «${item.worldName || item.worldId}»`, tone: meta.tone };
+    }
+    return { kind: 'orphan', label: `Puerto ${p} sin instancia`, tone: 'amber' };
+  }
+
+  function renderRamBanner(s) {
+    const wd = (s && s.watchdog) || {};
+    const ram = (s && s.ram) || {};
+    if (wd.alert && wd.alert.active) {
+      const paused = wd.alert.level === 'paused';
+      const tone = wd.alert.level === 'paused' || wd.alert.level === 'critical' ? 'red' : 'amber';
+      return `
+        <div class="ram-banner tone-${tone}" role="alert">
+          <span class="ram-banner-ico">${icon(paused ? 'clock' : 'alert')}</span>
+          <div class="ram-banner-text">
+            <strong>${escapeHtml(wd.alert.title || 'Aviso de RAM')}</strong>
+            <span>${boldRiskMessage(wd.alert.message || '')}</span>
+          </div>
+          <div class="ram-banner-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="nav" data-view="instances">${icon('server')} Ver instancias</button>
+            <button type="button" class="icon-btn subtle" data-action="dismiss-watchdog" title="Ocultar aviso" aria-label="Ocultar aviso">${icon('x')}</button>
+          </div>
+        </div>`;
+    }
+    if (ram.ok && (ram.level === 'warning' || ram.level === 'critical')) {
+      const critical = ram.level === 'critical';
+      return `
+        <div class="ram-banner tone-${critical ? 'red' : 'amber'}" role="status">
+          <span class="ram-banner-ico">${icon('alert')}</span>
+          <div class="ram-banner-text">
+            <strong>RAM ${critical ? 'crítica' : 'baja'}</strong>
+            <span>Quedan ${formatGb(ram.availableGb)} disponibles de ${formatGb(ram.totalGb)}; umbral ${critical ? 'crítico' : 'de aviso'} ${formatGb(critical ? ram.criticalThresholdGb : ram.warningThresholdGb)}. ${wd.enabled === false ? 'El watchdog está desactivado.' : 'Si sigue bajando, el watchdog pausará la instancia secundaria más reciente.'}</span>
+          </div>
+          <div class="ram-banner-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="nav" data-view="instances">${icon('server')} Ver instancias</button>
+          </div>
+        </div>`;
+    }
+    return '';
+  }
+
+  function renderInstances(s) {
+    const inst = normalizeInstances(s);
+    const primary = inst.primary;
+    const items = inst.items;
+    const ram = s.ram || {};
+    const wd = s.watchdog || {};
+    const inactiveWorlds = getInactiveWorlds(s);
+    const ramOk = Boolean(ram.ok);
+    const total = Number(ram.totalGb) || 0;
+    const available = Number(ram.availableGb) || 0;
+    const used = Number(ram.usedGb) || 0;
+    const usable = Math.max(0, Number(ram.usableForMcGb) || 0);
+    const usedPct = total > 0 ? clampNumber(Math.round((used / total) * 100), 0, 100) : 0;
+    const usablePct = total > 0 ? clampNumber(Math.round((usable / total) * 100), 0, 100) : 0;
+    const swapText = Number(ram.swapTotalGb) > 0
+      ? `${formatGb(Math.max(0, Number(ram.swapTotalGb) - Number(ram.swapFreeGb || 0)))} / ${formatGb(ram.swapTotalGb)} (${Number(ram.swapUsedPct || 0).toFixed(1)}%)`
+      : 'Sin swap';
+    const levelMeta = !ramOk
+      ? { label: 'Sin datos de RAM', tone: 'neutral', icon: 'info' }
+      : ram.level === 'critical'
+        ? { label: 'RAM crítica', tone: 'red', icon: 'alert' }
+        : ram.level === 'warning'
+          ? { label: 'RAM baja', tone: 'amber', icon: 'alert' }
+          : { label: 'RAM estable', tone: 'green', icon: 'shield' };
+
+    const runningCount = items.filter((i) => i.running).length;
+    const pausedCount = items.filter((i) => i.pausedByWatchdog || i.state === 'paused_ram').length;
+    const primaryState = STATE_META[s.server.state] || STATE_META.offline;
+    const lastAction = wd.lastAction;
+    const lastActionText = lastAction
+      ? `Última pausa automática: «${escapeHtml(lastAction.instanceName || lastAction.instanceId || '—')}» (mundo «${escapeHtml(lastAction.worldName || '—')}», puerto ${escapeHtml(String(lastAction.port ?? '—'))}) el ${escapeHtml(formatLogTime(lastAction.at))}; había ${formatGb(lastAction.availableBeforeGb)} disponibles (umbral ${formatGb(lastAction.criticalThresholdGb)}).`
+      : 'Todavía no ha hecho falta pausar ninguna instancia secundaria.';
+
+    const secondaryCards = items.map((item) => {
+      const meta = instanceStateMeta(item);
+      const paused = Boolean(item.pausedByWatchdog) || item.state === 'paused_ram';
+      const running = Boolean(item.running);
+      const tunnel = findTunnelByPort(s, item.port);
+      const usage = item.memUsageGb;
+      const usageText = running && usage !== null && usage !== undefined ? `· uso ${Number(usage).toFixed(1)} GB` : '';
+      const safeId = escapeHtml(String(item.id));
+      return `
+        <article class="card instance-card${running ? ' is-running' : ''}${paused ? ' is-paused' : ''}">
+          <div class="instance-head">
+            <div class="instance-icon">${icon('server')}</div>
+            <div class="instance-head-text">
+              <h3 class="world-name">${escapeHtml(item.name || item.worldName || item.id)}</h3>
+              <p class="world-meta">${icon('globe')} Mundo: ${escapeHtml(item.worldName || item.worldId)}</p>
+            </div>
+            <span class="mini-pill tone-${meta.tone}">${icon(meta.icon)} ${meta.label}</span>
+          </div>
+          <div class="instance-facts">
+            <span class="chip">${icon('wifi')} Puerto ${escapeHtml(String(item.port))}</span>
+            <span class="chip">${icon('layers')} ${escapeHtml(item.engine || primary.engine || 'Minecraft')}</span>
+            <span class="chip">${icon('hard-drive')} RAM ${formatGb(item.memoryGb)} <span class="chip-live" data-live="instance-mem" data-instance-id="${safeId}">${usageText}</span></span>
+            ${item.protected ? `<span class="chip">${icon('shield')} Protegida</span>` : ''}
+          </div>
+          ${paused ? `
+            <div class="instance-paused-note">
+              ${icon('alert')}
+              <div>
+                <strong>Pausada por exceso de RAM.</strong>
+                <span>El watchdog la detuvo${item.pausedAt ? ` el ${escapeHtml(formatLogTime(item.pausedAt))}` : ''} para proteger HA y al servidor principal. El mundo sigue asignado; libera RAM o reduce la RAM asignada y pulsa Reanudar.</span>
+              </div>
+            </div>` : ''}
+          ${!running && item.oomKilled ? `
+            <div class="instance-paused-note">
+              ${icon('alert')}
+              <div>
+                <strong>Detenida por el OOM killer de Docker.</strong>
+                <span>El contenedor superó su límite de memoria (${formatGb(item.containerLimitGb)}). Revisa la RAM asignada antes de volver a iniciarla.</span>
+              </div>
+            </div>` : ''}
+          <div class="instance-tunnel">
+            ${tunnel
+              ? `${icon('wifi')} <span>Túnel <code>${escapeHtml(tunnel.name || tunnel.domain || 'playit')}</code>${tunnel.domain ? ` → <code>${escapeHtml(tunnel.domain)}</code>` : ''} (puerto local ${escapeHtml(String(item.port))})</span>`
+              : `${icon('info')} <span>Ningún túnel de playit apunta al puerto ${escapeHtml(String(item.port))} todavía. Configúralo en playit.gg.</span>`}
+          </div>
+          <div class="instance-actions">
+            ${running
+              ? `<button type="button" class="btn btn-ghost btn-sm" data-action="instance-stop" data-instance-id="${safeId}">${icon('clock')} Detener</button>`
+              : `<button type="button" class="btn btn-primary btn-sm" data-action="instance-start" data-instance-id="${safeId}">${icon(paused ? 'rotate' : 'zap')} ${paused ? 'Reanudar' : 'Iniciar'}</button>`}
+            <button type="button" class="btn btn-ghost btn-sm" data-action="instance-edit-memory" data-instance-id="${safeId}" ${running ? 'disabled title="Detén la instancia para cambiar su RAM"' : ''}>${icon('sliders')} Editar RAM</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="instance-sync" data-instance-id="${safeId}" ${running ? 'disabled title="Detén la instancia para sincronizar mods y configuración"' : ''}>${icon('rotate')} Sincronizar mods</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="instance-toggle-protect" data-instance-id="${safeId}" data-protected="${item.protected ? 'false' : 'true'}">${icon('shield')} ${item.protected ? 'Desproteger' : 'Proteger'}</button>
+            <button type="button" class="btn btn-ghost btn-sm instance-delete-btn" data-action="instance-delete" data-instance-id="${safeId}">${icon('trash')} Eliminar</button>
+          </div>
+        </article>`;
+    }).join('');
+
+    const secondaryMarkup = items.length
+      ? secondaryCards
+      : `<div class="card instance-empty">${emptyState('server', 'Sin instancias secundarias', 'Crea una instancia para tener otro mundo en línea a la vez, con su propio puerto, contenedor y RAM.')}</div>`;
+
+    const createTile = `
+      <button type="button" class="card world-create-tile instance-create-tile" data-action="open-create-instance" ${inactiveWorlds.length ? '' : 'disabled'}>
+        <span class="world-create-icon">${icon('plus')}</span>
+        <strong>Nueva instancia secundaria</strong>
+        <small>${inactiveWorlds.length
+          ? `Elige uno de los ${inactiveWorlds.length} ${inactiveWorlds.length === 1 ? 'mundo guardado' : 'mundos guardados'} y asígnale puerto y RAM.`
+          : 'No hay mundos guardados inactivos. Crea uno en Mundos o elimina una instancia para liberar su mundo.'}</small>
+      </button>`;
+
+    const alertMarkup = (wd.alert && wd.alert.active) ? `
+      <section class="card ram-alert-card tone-${wd.alert.level === 'paused' || wd.alert.level === 'critical' ? 'red' : 'amber'}">
+        <div class="ram-alert-main">
+          <span class="ram-banner-ico">${icon(wd.alert.level === 'paused' ? 'clock' : 'alert')}</span>
+          <div class="ram-banner-text">
+            <strong>${escapeHtml(wd.alert.title || 'Aviso de RAM')}</strong>
+            <span>${boldRiskMessage(wd.alert.message || '')}</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-watchdog">${icon('x')} Ocultar aviso</button>
+      </section>` : '';
+
+    return `
+      <section class="card worlds-banner">
+        <div class="worlds-banner-text">
+          <div class="hero-eyebrow"><span class="pulse-dot"></span><span>Multiinstancia</span></div>
+          <h2>Varios mundos en línea a la vez</h2>
+          <p class="hero-sub">Cada instancia secundaria es un contenedor independiente con su propio mundo, puerto y RAM. Playit enruta cada túnel al puerto local que le configures en playit.gg; el watchdog protege HA y al servidor principal si falta memoria.</p>
+          <div class="worlds-banner-actions">
+            <button type="button" class="btn btn-primary" data-action="open-create-instance" ${inactiveWorlds.length ? '' : 'disabled'}>${icon('plus')} Nueva instancia</button>
+            <span class="chip">${icon('server')} ${items.length} ${items.length === 1 ? 'secundaria' : 'secundarias'} · ${runningCount} en línea</span>
+            <span class="chip${pausedCount ? ' danger' : ''}">${icon('alert')} ${pausedCount} pausadas por RAM</span>
+          </div>
+        </div>
+      </section>
+
+      ${alertMarkup}
+
+      <section class="card ram-card">
+        <div class="card-head">
+          <div>
+            <h3 class="section-title">${icon('activity')} Watchdog de RAM</h3>
+            <p class="section-sub">Memoria real del host leída de <code>/proc/meminfo</code>. El servidor principal siempre está protegido: el watchdog solo pausa instancias secundarias.</p>
+          </div>
+          <span class="mini-pill tone-${levelMeta.tone}">${icon(levelMeta.icon)} ${levelMeta.label}</span>
+        </div>
+        ${!ramOk ? `
+          <div class="playit-warning ram-read-warning">${icon('alert')}<span>${escapeHtml(ram.error || 'No se pudo leer la RAM del host.')} Los estimados y el watchdog necesitan lectura de memoria para funcionar.</span></div>` : ''}
+        <div class="ram-metrics">
+          <div class="ram-metric"><span>RAM total</span><strong data-live="ram-total">${formatGb(total)}</strong></div>
+          <div class="ram-metric"><span>Disponible</span><strong data-live="ram-available">${formatGb(available)}</strong></div>
+          <div class="ram-metric"><span>En uso</span><strong data-live="ram-used">${formatGb(used)}</strong></div>
+          <div class="ram-metric"><span>Swap</span><strong data-live="ram-swap">${escapeHtml(swapText)}</strong></div>
+          <div class="ram-metric is-highlight"><span>Utilizable para MC</span><strong data-live="ram-usable">${formatGb(usable)}</strong><small>disponible − reserva HA (${formatGb(ram.reserveHaGb)})</small></div>
+          <div class="ram-metric"><span>Umbral crítico</span><strong>${formatGb(ram.criticalThresholdGb)}</strong><small>pausa tras ${wd.criticalNeeded || 3} muestras seguidas</small></div>
+        </div>
+        <div class="ram-bars">
+          <div class="ram-bar-row"><span>Memoria en uso del host</span><span data-live="ram-used-pct">${usedPct}%</span></div>
+          <div class="bar ram-bar"><span data-live="ram-used-bar" style="width:${usedPct}%"></span></div>
+          <div class="ram-bar-row"><span>Disponible para Minecraft tras reserva de HA</span><span data-live="ram-usable-pct">${usablePct}%</span></div>
+          <div class="bar ram-bar is-usable"><span data-live="ram-usable-bar" style="width:${usablePct}%"></span></div>
+        </div>
+        <div class="ram-watchdog-line">
+          <span class="mini-pill tone-${wd.enabled === false ? 'neutral' : 'green'}">${icon(wd.enabled === false ? 'clock' : 'shield')} Watchdog ${wd.enabled === false ? 'desactivado' : 'activo'}</span>
+          <span class="chip">${icon('hard-drive')} Reserva HA: <strong>${formatGb(wd.reserveHaGb ?? ram.reserveHaGb)}</strong></span>
+          <span class="chip">${icon('alert')} Aviso por debajo de <strong>${formatGb(wd.warningThresholdGb ?? ram.warningThresholdGb)}</strong></span>
+          <span class="chip">${icon('clock')} Pausa la secundaria más reciente no protegida</span>
+        </div>
+        <p class="worlds-footnote ram-footnote">${icon('info')}<span>${lastActionText} Los umbrales se pueden ajustar en la configuración del add-on (<code>watchdog_enabled</code>, <code>ha_reserve_gb</code>, <code>watchdog_critical_gb</code>).</span></p>
+      </section>
+
+      <div class="section-heading">
+        <div>
+          <h3 class="section-title">${icon('server')} Servidores</h3>
+          <p class="section-sub">La instancia principal y las secundarias comparten el motor del servidor principal (${escapeHtml(primary.engine || 'Minecraft')}).</p>
+        </div>
+      </div>
+
+      <div class="instances-grid">
+        <article class="card instance-card is-primary">
+          <div class="instance-head">
+            <div class="instance-icon is-primary">${icon('server')}</div>
+            <div class="instance-head-text">
+              <h3 class="world-name">${escapeHtml(primary.name || 'mc-server')}</h3>
+              <p class="world-meta">${icon('shield')} Instancia principal · siempre protegida</p>
+            </div>
+            <span class="mini-pill tone-${s.server.state === 'online' ? 'green' : 'neutral'}">${icon(s.server.state === 'online' ? 'zap' : 'clock')} ${escapeHtml(primaryState.label)}</span>
+          </div>
+          <div class="instance-facts">
+            <span class="chip">${icon('wifi')} Puerto ${escapeHtml(String(primary.port ?? 25565))}</span>
+            <span class="chip">${icon('globe')} Mundo: ${escapeHtml(primary.worldName || '—')}</span>
+            <span class="chip">${icon('layers')} ${escapeHtml(primary.engine || 'Minecraft')}</span>
+          </div>
+          <p class="world-note">${icon('info')} <span>El watchdog nunca detiene ni modifica el servidor principal. Un túnel de playit que apunte al puerto ${escapeHtml(String(primary.port ?? 25565))} entra en el mundo activo del servidor principal.</span></p>
+          <form class="primary-memory-form" data-form="primary-memory-form" autocomplete="off">
+            <label class="form-label" for="primary-memory-input">RAM del servidor principal (GB)</label>
+            <div class="input-group">
+              <input class="input" id="primary-memory-input" data-draft type="number" min="0.5" max="64" step="0.5" value="${escapeHtml(String(primary.memoryGb ?? 6))}" />
+              <button type="submit" class="btn btn-ghost btn-sm">${icon('save')} Guardar</button>
+            </div>
+            <p class="form-hint">Presupuesto declarado que se muestra en el panel; los estimados de nuevas instancias usan la RAM disponible real del host (disponible − reserva HA). La RAM real del contenedor principal se ajusta con <code>MEMORY</code> en su configuración de Docker; el panel no lo recrea para no interrumpir el servidor.</p>
+          </form>
+        </article>
+        ${secondaryMarkup}
+        ${createTile}
+      </div>
+
+      <p class="worlds-footnote">
+        ${icon('info')}
+        <span>Cada instancia secundaria guarda sus datos en <code>/share/mc-instances/&lt;id&gt;/data</code>. Los túneles de playit.gg se enrutan por su <code>local_port</code>: para cambiar el destino de un túnel, edita su puerto local en el panel de playit.gg (la API pública no permite cambiarlo desde aquí). El watchdog guarda el mundo y detiene la instancia más reciente; nunca reanuda solo, pulsa <strong>Reanudar</strong> cuando liberes RAM.</span>
+      </p>`;
+  }
+
+  function renderEstimateBox(info) {
+    if (!info || !info.estimate || !info.risk) {
+      return '<p class="form-hint">Calculando estimado de RAM…</p>';
+    }
+    const e = info.estimate;
+    const r = info.risk;
+    const hasUsable = r.usableGb !== null && r.usableGb !== undefined;
+    return `
+      <div class="estimate-box">
+        <div class="estimate-summary">
+          <div class="estimate-big">
+            <span>RAM estimada</span>
+            <strong>${formatGb(e.estimatedGb)}</strong>
+            <small>rango ${e.rangeLowGb.toFixed(1)}–${e.rangeHighGb.toFixed(1)} GB</small>
+          </div>
+          <div class="estimate-detail">
+            <span>${icon('layers')} ${escapeHtml(e.engineLabel)}: base ${e.baseGb.toFixed(1)} GB + ${escapeHtml(e.addonsLabel)} = ${e.addonsGb.toFixed(2)} GB</span>
+            <span>${icon('globe')} Mundo (${Number(e.worldSizeGb || 0).toFixed(2)} GB en disco): +${e.worldExtraGb.toFixed(2)} GB</span>
+            <span>${icon('activity')} Heap ${e.heapGb.toFixed(2)} GB + overhead JVM ${e.nativeOverheadGb.toFixed(2)} GB</span>
+            <span>${icon('hard-drive')} RAM asignada ${e.assignedMemoryGb.toFixed(1)} GB → máximo reservado ${e.maxReservedGb.toFixed(2)} GB (límite Docker ${e.containerLimitGb.toFixed(2)} GB)</span>
+          </div>
+        </div>
+        <div class="ram-risk-box risk-${escapeHtml(r.level)}" role="${r.level === 'risk' ? 'alert' : 'status'}">
+          <strong>${icon(r.level === 'ok' ? 'check' : 'alert')} ${escapeHtml(r.title || '')}</strong>
+          <p>${boldRiskMessage(r.message || '')}</p>
+          ${hasUsable ? `<div class="risk-meta"><span>Disponible para MC: <strong>${formatGb(r.usableGb)}</strong></span><span>Margen: <strong>${formatGb(r.marginGb)}</strong></span><span>Reserva HA: <strong>${formatGb(r.reserveGb)}</strong></span></div>` : ''}
+        </div>
+      </div>`;
   }
 
   /* ------------------------------------------------------------------------
@@ -2005,6 +2373,7 @@
     players: renderPlayers,
     world: renderWorld,
     worlds: renderWorlds,
+    instances: renderInstances,
     playit: renderPlayit,
     console: renderConsole,
   };
@@ -2048,6 +2417,20 @@
 
     const badge = $('#nav-players-badge');
     if (badge) badge.textContent = String(s.players.length);
+
+    const bannerRoot = $('#ram-banner-root');
+    if (bannerRoot) bannerRoot.innerHTML = renderRamBanner(s);
+
+    const instBadge = $('#nav-instances-badge');
+    if (instBadge) {
+      const instances = (s.instances && Array.isArray(s.instances.items)) ? s.instances.items : [];
+      const attention = instances.some((i) => i.pausedByWatchdog || i.oomKilled || i.state === 'paused_ram')
+        || Boolean(s.watchdog && s.watchdog.alert && s.watchdog.alert.active)
+        || Boolean(s.ram && s.ram.ok && s.ram.level === 'critical');
+      instBadge.hidden = instances.length === 0;
+      instBadge.textContent = String(instances.length);
+      instBadge.classList.toggle('nav-badge-alert', attention);
+    }
 
     const demo = isDemoState(s);
     const note = $('#connection-note');
@@ -2173,6 +2556,38 @@
       setAll('[data-live="playit-uptime"]', formatDuration(s.playit.uptimeSeconds || 0));
     }
 
+    if (s.ram) {
+      const ram = s.ram;
+      const totalRam = Number(ram.totalGb) || 0;
+      const availableRam = Number(ram.availableGb) || 0;
+      const usedRam = Number(ram.usedGb) || 0;
+      const usableRam = Math.max(0, Number(ram.usableForMcGb) || 0);
+      const swapText = Number(ram.swapTotalGb) > 0
+        ? `${formatGb(Math.max(0, Number(ram.swapTotalGb) - Number(ram.swapFreeGb || 0)))} / ${formatGb(ram.swapTotalGb)} (${Number(ram.swapUsedPct || 0).toFixed(1)}%)`
+        : 'Sin swap';
+      setAll('[data-live="ram-total"]', formatGb(totalRam));
+      setAll('[data-live="ram-available"]', formatGb(availableRam));
+      setAll('[data-live="ram-used"]', formatGb(usedRam));
+      setAll('[data-live="ram-usable"]', formatGb(usableRam));
+      setAll('[data-live="ram-swap"]', swapText);
+      const usedPct = totalRam > 0 ? clampNumber(Math.round((usedRam / totalRam) * 100), 0, 100) : 0;
+      const usablePct = totalRam > 0 ? clampNumber(Math.round((usableRam / totalRam) * 100), 0, 100) : 0;
+      setAll('[data-live="ram-used-pct"]', `${usedPct}%`);
+      setAll('[data-live="ram-usable-pct"]', `${usablePct}%`);
+      $$('[data-live="ram-used-bar"]').forEach((el) => { el.style.width = `${usedPct}%`; });
+      $$('[data-live="ram-usable-bar"]').forEach((el) => { el.style.width = `${usablePct}%`; });
+    }
+
+    if (s.instances && Array.isArray(s.instances.items)) {
+      $$('[data-live="instance-mem"]').forEach((el) => {
+        const item = s.instances.items.find((i) => i.id === el.dataset.instanceId);
+        if (!item) return;
+        const running = Boolean(item.running);
+        const usage = item.memUsageGb;
+        el.textContent = running && usage !== null && usage !== undefined ? `· uso ${Number(usage).toFixed(1)} GB` : '';
+      });
+    }
+
     $$('[data-live="ping"]').forEach((el) => {
       const player = s.players.find((p) => p.name === el.dataset.player);
       const text = playerPingText(player);
@@ -2181,6 +2596,350 @@
     $$('[data-live="session"]').forEach((el) => {
       const player = s.players.find((p) => p.name === el.dataset.player);
       if (player) el.textContent = formatDuration(player.sessionSeconds);
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     Acciones: multiinstancia + watchdog
+     ------------------------------------------------------------------------ */
+  async function submitPrimaryMemoryForm(form) {
+    if (!ui.state) return;
+    const input = form.querySelector('#primary-memory-input');
+    if (!input) return;
+    const value = Number(input.value);
+    if (!Number.isFinite(value) || value < 0.5 || value > 64) {
+      showToast('La RAM del servidor principal debe estar entre 0.5 y 64 GB.', 'error');
+      input.focus();
+      return;
+    }
+    const rounded = Math.round(value * 2) / 2;
+    await performAction(
+      () => api.setPrimaryMemory(rounded),
+      `Presupuesto de RAM del servidor principal: ${rounded.toFixed(1)} GB`
+    );
+  }
+
+  async function openCreateInstanceModal(preset = {}) {
+    if (!ui.state || actionLock) return;
+    const inactive = getInactiveWorlds(ui.state);
+    if (!inactive.length) {
+      showToast('No hay mundos guardados inactivos. Crea un mundo en Mundos o elimina una instancia para liberar el suyo.', 'error');
+      return;
+    }
+    const presetWorldId = preset && preset.worldId ? String(preset.worldId) : null;
+    const presetPort = preset && preset.port ? Number(preset.port) : null;
+    const selectedWorld = inactive.find((w) => w.id === presetWorldId) || inactive[0];
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="create-instance-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon('server')}</div>
+          <h3 id="create-instance-title">Nueva instancia secundaria</h3>
+          <p>Cada instancia es un contenedor independiente con su propio mundo, puerto y RAM. Elige un mundo guardado (no el activo del servidor principal).</p>
+          <form class="modal-form" id="instance-create-form" novalidate autocomplete="off">
+            <label class="form-label" for="instance-world-select">Mundo</label>
+            <select class="input" id="instance-world-select">
+              ${inactive.map((w) => `<option value="${escapeHtml(w.id)}"${w.id === selectedWorld.id ? ' selected' : ''}>${escapeHtml(w.name)}</option>`).join('')}
+            </select>
+            <div class="instance-form-row">
+              <div>
+                <label class="form-label" for="instance-port-input">Puerto local</label>
+                <input class="input" id="instance-port-input" data-draft type="number" min="1024" max="65535" value="${presetPort || ''}" placeholder="Sugerido" />
+              </div>
+              <div>
+                <label class="form-label" for="instance-memory-input">RAM asignada (GB)</label>
+                <input class="input" id="instance-memory-input" data-draft type="number" min="0.5" max="64" step="0.5" placeholder="Sugerida" />
+              </div>
+            </div>
+            <p class="form-hint">El puerto es el que pondrás como <code>local_port</code> en el túnel de playit.gg (<code>127.0.0.1:PUERTO</code>). La RAM asignada se puede cambiar después con la instancia detenida.</p>
+            <div class="estimate-toolbar">
+              <span class="form-label">Estimado de RAM</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="instance-recalc-btn">${icon('rotate')} Recalcular</button>
+            </div>
+            <div id="instance-estimate-box" aria-live="polite">${renderEstimateBox(null)}</div>
+            <label class="risk-check" id="instance-risk-check" hidden>
+              <input type="checkbox" id="instance-force-check" />
+              <span>Entiendo el riesgo y quiero iniciar la instancia igualmente.</span>
+            </label>
+            <label class="protect-check">
+              <input type="checkbox" id="instance-protected-check" />
+              <span>Marcar como protegida: el watchdog avisará, pero no la pausará automáticamente.</span>
+            </label>
+            <p class="form-error" data-error role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-primary" id="instance-create-submit">${icon('plus')} Crear instancia</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#instance-create-form', root);
+    const worldSelect = $('#instance-world-select', root);
+    const portInput = $('#instance-port-input', root);
+    const memoryInput = $('#instance-memory-input', root);
+    const estimateBox = $('#instance-estimate-box', root);
+    const riskCheck = $('#instance-risk-check', root);
+    const forceCheck = $('#instance-force-check', root);
+    const protectedCheck = $('#instance-protected-check', root);
+    const recalcBtn = $('#instance-recalc-btn', root);
+    const submitBtn = $('#instance-create-submit', root);
+    const error = form.querySelector('[data-error]');
+
+    let currentInfo = null;
+
+    const updateSubmit = () => {
+      const risk = Boolean(currentInfo && currentInfo.risk && currentInfo.risk.level === 'risk');
+      riskCheck.hidden = !risk;
+      if (!risk) forceCheck.checked = false;
+      submitBtn.disabled = !currentInfo || (risk && !forceCheck.checked);
+    };
+
+    const recalc = async ({ keepPort = true } = {}) => {
+      error.hidden = true;
+      estimateBox.innerHTML = renderEstimateBox(null);
+      submitBtn.disabled = true;
+      try {
+        const mem = memoryInput.value.trim();
+        const info = await api.estimateInstance(worldSelect.value, mem === '' ? undefined : mem);
+        currentInfo = info;
+        estimateBox.innerHTML = renderEstimateBox(info);
+        memoryInput.placeholder = `Sugerida: ${info.estimate.suggestedMemoryGb.toFixed(1)} GB`;
+        if (!keepPort || !portInput.value.trim()) portInput.value = String(info.suggestedPort);
+        updateSubmit();
+      } catch (err) {
+        currentInfo = null;
+        estimateBox.innerHTML = `<div class="ram-risk-box risk-risk"><p>${escapeHtml(err && err.message ? err.message : 'No se pudo calcular el estimado.')}</p></div>`;
+        updateSubmit();
+      }
+    };
+
+    worldSelect.addEventListener('change', () => {
+      memoryInput.value = '';
+      delete ui.drafts['instance-memory-input'];
+      portInput.value = '';
+      delete ui.drafts['instance-port-input'];
+      recalc({ keepPort: false });
+    });
+    memoryInput.addEventListener('change', () => recalc({ keepPort: true }));
+    recalcBtn.addEventListener('click', () => recalc({ keepPort: true }));
+    forceCheck.addEventListener('change', updateSubmit);
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (submitBtn.disabled || !currentInfo) return;
+      error.hidden = true;
+      const risk = currentInfo.risk && currentInfo.risk.level === 'risk';
+      if (risk && !forceCheck.checked) {
+        error.textContent = 'Marca la casilla para confirmar que entiendes el riesgo de RAM.';
+        error.hidden = false;
+        return;
+      }
+      const rawPort = portInput.value.trim();
+      const rawMemory = memoryInput.value.trim();
+      const payload = {
+        worldId: worldSelect.value,
+        port: rawPort === '' ? undefined : Number(rawPort),
+        memoryGb: rawMemory === '' ? undefined : Number(rawMemory),
+        protected: Boolean(protectedCheck.checked),
+        force: Boolean(risk && forceCheck.checked),
+      };
+      const original = submitBtn.innerHTML;
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = `${icon('loader', 'spin')} Creando instancia…`;
+      try {
+        await api.createInstance(payload);
+        closeModal();
+        showToast('Instancia secundaria creada y en marcha', 'success');
+      } catch (err) {
+        error.textContent = err && err.message ? err.message : 'No se pudo crear la instancia.';
+        error.hidden = false;
+        submitBtn.innerHTML = original;
+        updateSubmit();
+      }
+    });
+
+    recalc({ keepPort: Boolean(presetPort) });
+  }
+
+  async function openEditInstanceModal(id) {
+    if (!ui.state || actionLock) return;
+    const inst = normalizeInstances(ui.state);
+    const item = inst.items.find((i) => i.id === String(id ?? ''));
+    if (!item) return;
+    if (item.running) {
+      showToast('Detén la instancia secundaria para cambiar su RAM asignada.', 'error');
+      return;
+    }
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="edit-instance-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon('sliders')}</div>
+          <h3 id="edit-instance-title">Editar RAM de «${escapeHtml(item.name)}»</h3>
+          <p>Cambia la RAM asignada a esta instancia secundaria. El contenedor debe estar detenido; el cambio se aplica la próxima vez que se inicie. Puerto: <strong>${escapeHtml(String(item.port))}</strong>.</p>
+          <form class="modal-form" id="instance-edit-form" novalidate autocomplete="off">
+            <label class="form-label" for="instance-edit-memory">RAM asignada (GB)</label>
+            <input class="input" id="instance-edit-memory" data-draft type="number" min="0.5" max="64" step="0.5" value="${escapeHtml(String(item.memoryGb))}" />
+            <div class="estimate-toolbar">
+              <span class="form-label">Estimado de RAM</span>
+              <button type="button" class="btn btn-ghost btn-sm" id="instance-edit-recalc-btn">${icon('rotate')} Recalcular</button>
+            </div>
+            <div id="instance-edit-estimate-box" aria-live="polite">${renderEstimateBox(null)}</div>
+            <p class="form-error" data-error role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-primary" id="instance-edit-submit">${icon('save')} Guardar RAM</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#instance-edit-form', root);
+    const input = $('#instance-edit-memory', root);
+    const estimateBox = $('#instance-edit-estimate-box', root);
+    const recalcBtn = $('#instance-edit-recalc-btn', root);
+    const submitBtn = $('#instance-edit-submit', root);
+    const error = form.querySelector('[data-error]');
+
+    const recalc = async () => {
+      estimateBox.innerHTML = renderEstimateBox(null);
+      try {
+        const raw = input.value.trim();
+        const info = await api.estimateInstance(item.worldId, raw === '' ? undefined : raw);
+        estimateBox.innerHTML = renderEstimateBox(info);
+      } catch (err) {
+        estimateBox.innerHTML = `<div class="ram-risk-box risk-risk"><p>${escapeHtml(err && err.message ? err.message : 'No se pudo calcular el estimado.')}</p></div>`;
+      }
+    };
+
+    input.addEventListener('change', recalc);
+    recalcBtn.addEventListener('click', recalc);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      const value = Number(input.value);
+      if (!Number.isFinite(value) || value < 0.5 || value > 64) {
+        error.textContent = 'La RAM asignada debe estar entre 0.5 y 64 GB.';
+        error.hidden = false;
+        input.focus();
+        return;
+      }
+      const rounded = Math.round(value * 2) / 2;
+      const original = submitBtn.innerHTML;
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = `${icon('loader', 'spin')} Guardando…`;
+      try {
+        await api.updateInstance(item.id, { memoryGb: rounded });
+        closeModal();
+        showToast(`RAM de «${item.name}» actualizada a ${rounded.toFixed(1)} GB`, 'success');
+      } catch (err) {
+        error.textContent = err && err.message ? err.message : 'No se pudo actualizar la instancia.';
+        error.hidden = false;
+        submitBtn.innerHTML = original;
+        submitBtn.disabled = false;
+      }
+    });
+
+    recalc();
+  }
+
+  async function handleStartInstance(id) {
+    if (!ui.state || actionLock) return;
+    const item = normalizeInstances(ui.state).items.find((i) => i.id === String(id ?? ''));
+    if (!item) return;
+    const wasPaused = Boolean(item.pausedByWatchdog) || item.state === 'paused_ram';
+    let info = null;
+    try {
+      info = await api.estimateInstance(item.worldId, item.memoryGb);
+    } catch (_) {
+      info = null;
+    }
+    const risk = Boolean(info && info.risk && info.risk.level === 'risk');
+    if (wasPaused || risk) {
+      const ram = ui.state.ram || {};
+      const title = wasPaused ? `¿Reanudar «${item.name}» pausada por RAM?` : `¿Iniciar «${item.name}» con riesgo de RAM?`;
+      const message = wasPaused
+        ? `El watchdog la pausó por exceso de RAM. ${risk ? boldRiskMessage(info.risk.message) : `RAM disponible ahora: ${formatGb(ram.availableGb)} (${formatGb(info && info.risk ? info.risk.usableGb : ram.usableForMcGb)} utilizables tras la reserva de HA).`}`
+        : boldRiskMessage(info.risk.message);
+      openConfirm({
+        tone: risk ? 'danger' : 'warn',
+        iconName: 'alert',
+        title,
+        message,
+        confirmText: risk ? 'Iniciar de todos modos' : 'Reanudar',
+        cancelText: 'Cancelar',
+        onConfirm: () => performAction(
+          () => api.startInstance(item.id, risk),
+          risk ? 'Instancia iniciada (riesgo de RAM aceptado)' : wasPaused ? 'Instancia reanudada' : 'Instancia secundaria iniciada'
+        ),
+      });
+      return;
+    }
+    await performAction(
+      () => api.startInstance(item.id, false),
+      wasPaused ? 'Instancia reanudada' : 'Instancia secundaria iniciada'
+    );
+  }
+
+  function handleStopInstance(id) {
+    if (!ui.state || actionLock) return;
+    const item = normalizeInstances(ui.state).items.find((i) => i.id === String(id ?? ''));
+    if (!item || !item.running) return;
+    openConfirm({
+      tone: 'warn',
+      iconName: 'clock',
+      title: `¿Detener «${item.name}»?`,
+      message: `Se guardará el mundo y se detendrá el contenedor de la instancia secundaria (puerto <strong>${escapeHtml(String(item.port))}</strong>). Los jugadores conectados se desconectarán; el servidor principal no se toca.`,
+      confirmText: 'Detener instancia',
+      cancelText: 'Cancelar',
+      onConfirm: () => performAction(() => api.stopInstance(item.id), 'Instancia secundaria detenida'),
+    });
+  }
+
+  function handleSyncInstance(id) {
+    if (!ui.state || actionLock) return;
+    const item = normalizeInstances(ui.state).items.find((i) => i.id === String(id ?? ''));
+    if (!item) return;
+    if (item.running) {
+      showToast('Detén la instancia secundaria para sincronizar mods y configuración.', 'error');
+      return;
+    }
+    openConfirm({
+      tone: 'warn',
+      iconName: 'rotate',
+      title: `¿Sincronizar «${item.name}» con el servidor principal?`,
+      message: 'Se reemplazarán en esta instancia las carpetas <code>mods/</code>, <code>plugins/</code> y <code>config/</code> y los archivos de configuración del servidor por los del servidor principal. <strong>El mundo no se toca.</strong> Úsalo después de añadir o cambiar mods en el servidor principal.',
+      confirmText: 'Sincronizar mods',
+      cancelText: 'Cancelar',
+      onConfirm: () => performAction(() => api.syncInstance(item.id), 'Mods y configuración sincronizados'),
+    });
+  }
+
+  async function handleToggleProtect(id, nextProtected) {
+    if (!ui.state || actionLock) return;
+    const item = normalizeInstances(ui.state).items.find((i) => i.id === String(id ?? ''));
+    if (!item) return;
+    await performAction(
+      () => api.updateInstance(item.id, { protected: Boolean(nextProtected) }),
+      nextProtected ? `«${item.name}» marcada como protegida` : `«${item.name}» ya no está protegida`
+    );
+  }
+
+  function handleDeleteInstance(id) {
+    if (!ui.state || actionLock) return;
+    const item = normalizeInstances(ui.state).items.find((i) => i.id === String(id ?? ''));
+    if (!item) return;
+    openConfirm({
+      tone: 'danger',
+      iconName: 'trash',
+      title: `¿Eliminar la instancia «${item.name}»?`,
+      message: `Se detendrá y eliminará su contenedor (puerto <strong>${escapeHtml(String(item.port))}</strong>). <strong>El mundo no se borra</strong>: vuelve al almacén de mundos para que puedas usarlo en otra instancia o en el servidor principal.`,
+      confirmText: 'Eliminar instancia',
+      cancelText: 'Cancelar',
+      onConfirm: () => performAction(() => api.deleteInstance(item.id), 'Instancia eliminada; el mundo volvió al almacén'),
     });
   }
 
@@ -2463,6 +3222,33 @@
       case 'open-create-world':
         openCreateWorldModal();
         break;
+      case 'open-create-instance':
+        openCreateInstanceModal({
+          port: target.dataset.port ? Number(target.dataset.port) : null,
+          worldId: target.dataset.worldId || null,
+        });
+        break;
+      case 'instance-start':
+        handleStartInstance(target.dataset.instanceId);
+        break;
+      case 'instance-stop':
+        handleStopInstance(target.dataset.instanceId);
+        break;
+      case 'instance-edit-memory':
+        openEditInstanceModal(target.dataset.instanceId);
+        break;
+      case 'instance-sync':
+        handleSyncInstance(target.dataset.instanceId);
+        break;
+      case 'instance-toggle-protect':
+        handleToggleProtect(target.dataset.instanceId, target.dataset.protected === 'true');
+        break;
+      case 'instance-delete':
+        handleDeleteInstance(target.dataset.instanceId);
+        break;
+      case 'dismiss-watchdog':
+        performAction(() => api.dismissWatchdog(), null);
+        break;
       case 'switch-world':
         openSwitchWorldConfirm(target.dataset.worldId);
         break;
@@ -2494,6 +3280,9 @@
         break;
       case 'console-form':
         submitConsoleForm(form);
+        break;
+      case 'primary-memory-form':
+        submitPrimaryMemoryForm(form);
         break;
       default:
         break;

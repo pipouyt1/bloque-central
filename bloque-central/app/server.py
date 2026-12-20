@@ -15,9 +15,11 @@ import base64
 import copy
 import http.client
 import json
+import math
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -32,7 +34,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -40,7 +42,25 @@ DEFAULT_OPTIONS = {
     "data_dir": "/share/servidor",
     "playit_container": "playit-agent",
     "playit_api_key": "",
+    "watchdog_enabled": True,
+    "ha_reserve_gb": 2.0,
+    "watchdog_critical_gb": 1.0,
 }
+# --- Multiinstancia + watchdog de RAM ---
+MEMINFO_PATH = os.environ.get("BLOQUE_MEMINFO_PATH", "/proc/meminfo")
+INSTANCE_CONTAINER_PREFIX = "bc-secondary-"
+INSTANCE_PORT_START = 25566
+INSTANCE_PORT_MAX = 25650
+WATCHDOG_INTERVAL = 2.0
+WATCHDOG_CRITICAL_SAMPLES = 3
+RAM_RISK_TITLE = "Aviso de RAM"
+RAM_RISK_MESSAGE = (
+    "Aviso de RAM, Este servidor **NO** tiene la suficiente ram para correr este servidor "
+    "secundario, al correrlo pones tus mundos, servidor, y HA en riesgo, SOLO has esto si "
+    "estas seguro que no te pasaras del limite"
+)
+MINECRAFT_PORT = 25565
+PRIMARY_PROTECTED_NOTE = "El servidor principal siempre está protegido y nunca lo pausa el watchdog."
 PLAYIT_DEFAULT_CONTAINER = "playit-agent"
 PLAYIT_REFRESH_INTERVAL = 15.0
 PLAYIT_API_BASE = "https://api.playit.gg"
@@ -257,6 +277,24 @@ class DockerClient:
             body=body,
             timeout=10.0,
         )
+
+    def create_container(self, name: str, body: dict) -> str:
+        query = quote(name, safe="")
+        created = self._json("POST", f"/containers/create?name={query}", body=body, timeout=20.0)
+        container_id = created.get("Id") if isinstance(created, dict) else None
+        if not container_id:
+            raise DockerError("Docker no devolvió el ID del contenedor creado.")
+        return str(container_id)
+
+    def remove(self, name: str, force: bool = True, volumes: bool = False) -> None:
+        query = f"force={1 if force else 0}&v={1 if volumes else 0}"
+        self._raw("DELETE", f"/containers/{quote(name, safe='')}?{query}", timeout=20.0)
+
+    def stop(self, name: str, timeout: int = 20) -> None:
+        self._raw("POST", f"/containers/{quote(name, safe='')}/stop?t={int(timeout)}", timeout=float(timeout) + 10.0)
+
+    def kill(self, name: str) -> None:
+        self._raw("POST", f"/containers/{quote(name, safe='')}/kill", timeout=15.0)
 
 
 # ---------------------------------------------------------------------------
@@ -725,6 +763,9 @@ def load_options() -> dict:
         "BLOQUE_DATA_DIR": "data_dir",
         "BLOQUE_PLAYIT_CONTAINER": "playit_container",
         "BLOQUE_PLAYIT_API_KEY": "playit_api_key",
+        "BLOQUE_WATCHDOG_ENABLED": "watchdog_enabled",
+        "BLOQUE_HA_RESERVE_GB": "ha_reserve_gb",
+        "BLOQUE_WATCHDOG_CRITICAL_GB": "watchdog_critical_gb",
     }
     for env_key, option_key in env_overrides.items():
         value = os.environ.get(env_key)
@@ -741,6 +782,27 @@ def load_options() -> dict:
     data_dir = str(options.get("data_dir") or "/share/servidor").strip() or "/share/servidor"
     playit_container = str(options.get("playit_container") or PLAYIT_DEFAULT_CONTAINER).strip() or PLAYIT_DEFAULT_CONTAINER
     playit_api_key = str(options.get("playit_api_key") or "").strip()
+
+    def _as_bool(value, default=True):
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        return default
+
+    def _as_float(value, default, low, high):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        return max(low, min(high, number))
+
+    watchdog_enabled = _as_bool(options.get("watchdog_enabled"), True)
+    ha_reserve_gb = _as_float(options.get("ha_reserve_gb"), 2.0, 0.0, 64.0)
+    watchdog_critical_gb = _as_float(options.get("watchdog_critical_gb"), 1.0, 0.2, 64.0)
     return {
         "container_name": container,
         "server_address": address,
@@ -748,6 +810,214 @@ def load_options() -> dict:
         "data_dir": data_dir,
         "playit_container": playit_container,
         "playit_api_key": playit_api_key,
+        "watchdog_enabled": watchdog_enabled,
+        "ha_reserve_gb": ha_reserve_gb,
+        "watchdog_critical_gb": watchdog_critical_gb,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Multiinstancia + watchdog de RAM: utilidades puras (testeables)
+# ---------------------------------------------------------------------------
+def read_host_memory(path: str | None = None) -> dict:
+    """Lee /proc/meminfo del host (en Docker ve la memoria del host)."""
+    target = path or MEMINFO_PATH
+    values = {}
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            for line in handle:
+                if ":" not in line:
+                    continue
+                key, rest = line.split(":", 1)
+                parts = rest.strip().split()
+                if parts and parts[0].isdigit():
+                    values[key.strip()] = int(parts[0])  # kB
+    except OSError as exc:
+        return {"ok": False, "error": f"No se pudo leer {target}: {exc}"}
+    if "MemTotal" not in values:
+        return {"ok": False, "error": f"{target} no tiene MemTotal."}
+
+    def gb(kb):
+        return round(float(kb) / (1024.0 * 1024.0), 2)
+
+    total = values.get("MemTotal", 0)
+    available = values.get("MemAvailable")
+    if available is None:
+        available = values.get("MemFree", 0) + values.get("Buffers", 0) + values.get("Cached", 0)
+    swap_total = values.get("SwapTotal", 0)
+    swap_free = values.get("SwapFree", 0)
+    swap_used = max(0, swap_total - swap_free)
+    return {
+        "ok": True,
+        "totalKb": total,
+        "availableKb": available,
+        "totalGb": gb(total),
+        "availableGb": gb(available),
+        "usedGb": round(max(0.0, gb(total) - gb(available)), 2),
+        "swapTotalGb": gb(swap_total),
+        "swapFreeGb": gb(swap_free),
+        "swapUsedPct": round((swap_used / swap_total * 100.0), 1) if swap_total > 0 else 0.0,
+    }
+
+
+def engine_display_name(engine_type: str) -> str:
+    raw = str(engine_type or "").strip()
+    upper = raw.upper()
+    if "NEOFORGE" in upper:
+        return "NeoForge"
+    if "FORGE" in upper:
+        return "Forge"
+    if "PURPUR" in upper:
+        return "Purpur"
+    if "PAPER" in upper:
+        return "Paper"
+    if "SPIGOT" in upper or "BUKKIT" in upper:
+        return "Spigot"
+    if "FABRIC" in upper:
+        return "Fabric"
+    if "QUILT" in upper:
+        return "Quilt"
+    if "VANILLA" in upper or "MINECRAFT" in upper:
+        return "Vanilla"
+    return raw.title() if raw else "Desconocido"
+
+
+def parse_memory_env_gb(value) -> float | None:
+    """Convierte valores tipo 6G, 6144M, 6GB a GB."""
+    match = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([KMG])?i?B?\s*$", str(value or ""), re.I)
+    if not match:
+        return None
+    number = float(match.group(1))
+    unit = (match.group(2) or "M").upper()
+    if unit == "K":
+        number /= 1024 * 1024
+    elif unit == "M":
+        number /= 1024
+    return max(0.5, round(number, 2))
+
+
+def jvm_native_overhead_gb(heap_gb: float) -> float:
+    return round(0.6 + 0.18 * float(heap_gb), 2)
+
+
+def estimate_secondary_ram(engine_type: str, mods_count: int, plugins_count: int, world_size_gb: float = 0.0, memory_gb=None) -> dict:
+    """Estimado heurístico y transparente de RAM para una instancia secundaria."""
+    label = engine_display_name(engine_type)
+    low = label.lower()
+    mods = max(0, int(mods_count or 0))
+    plugins = max(0, int(plugins_count or 0))
+    if low == "neoforge":
+        base, addons, addon_label = 2.0, mods * 0.09, f"{mods} mods × 0,09 GB"
+    elif low == "forge":
+        base, addons, addon_label = 1.8, mods * 0.09, f"{mods} mods × 0,09 GB"
+    elif low in ("fabric", "quilt"):
+        base, addons, addon_label = 1.4, mods * 0.06, f"{mods} mods × 0,06 GB"
+    elif low in ("paper", "purpur", "spigot", "bukkit"):
+        base, addons, addon_label = 1.3, plugins * 0.04, f"{plugins} plugins × 0,04 GB"
+    else:
+        base, addons, addon_label = 0.8, 0.0, "sin mods/plugins"
+    world_extra = round(max(0.2, min(0.6, 0.2 + max(0.0, float(world_size_gb or 0.0)) * 0.05)), 2)
+    heap = round(base + addons + world_extra, 2)
+    native = jvm_native_overhead_gb(heap)
+    estimated = round(heap + native, 2)
+    range_low = round(estimated * 0.85, 2)
+    range_high = round(estimated * 1.25, 2)
+    suggested = max(0.5, math.ceil(estimated * 2.0) / 2.0)
+    if memory_gb is None or memory_gb == "":
+        assigned = suggested
+    else:
+        try:
+            assigned = float(memory_gb)
+        except (TypeError, ValueError):
+            assigned = suggested
+    assigned = max(0.5, min(64.0, round(assigned * 2.0) / 2.0))
+    max_reserved = round(assigned + jvm_native_overhead_gb(assigned), 2)
+    container_limit = round(max_reserved + 0.25, 2)
+    return {
+        "engineLabel": label,
+        "engineType": str(engine_type or ""),
+        "baseGb": base,
+        "addonsGb": round(addons, 2),
+        "addonsLabel": addon_label,
+        "modsCount": mods,
+        "pluginsCount": plugins,
+        "worldSizeGb": round(float(world_size_gb or 0.0), 2),
+        "worldExtraGb": world_extra,
+        "heapGb": heap,
+        "nativeOverheadGb": native,
+        "estimatedGb": estimated,
+        "rangeLowGb": range_low,
+        "rangeHighGb": range_high,
+        "suggestedMemoryGb": suggested,
+        "assignedMemoryGb": assigned,
+        "maxReservedGb": max_reserved,
+        "containerLimitGb": container_limit,
+    }
+
+
+def evaluate_ram_risk(estimate: dict, ram: dict, reserve_gb: float) -> dict:
+    """Compara el estimado con la RAM disponible (descontando la reserva de HA)."""
+    if not ram or not ram.get("ok"):
+        return {
+            "level": "caution",
+            "title": "No se pudo leer la RAM del host",
+            "message": "No se pudo leer /proc/meminfo; revisa la RAM manualmente antes de iniciar servidores secundarios.",
+            "usableGb": None,
+            "marginGb": None,
+        }
+    available = float(ram.get("availableGb") or 0.0)
+    usable = round(max(0.0, available - float(reserve_gb or 0.0)), 2)
+    estimated = float(estimate["estimatedGb"])
+    assigned = float(estimate["assignedMemoryGb"])
+    max_reserved = float(estimate["maxReservedGb"])
+    margin = round(usable - max_reserved, 2)
+    if estimated > usable or assigned > usable:
+        return {
+            "level": "risk",
+            "title": RAM_RISK_TITLE,
+            "message": RAM_RISK_MESSAGE,
+            "reason": "estimated_exceeds_usable" if estimated > usable else "assigned_exceeds_usable",
+            "usableGb": usable,
+            "marginGb": margin,
+            "estimatedGb": estimated,
+            "assignedMemoryGb": assigned,
+            "maxReservedGb": max_reserved,
+            "availableGb": available,
+            "reserveGb": round(float(reserve_gb or 0.0), 2),
+        }
+    if max_reserved > usable:
+        return {
+            "level": "caution",
+            "title": "RAM justa",
+            "message": (
+                f"Cabe justo: el estimado ({estimated:.1f} GB) cabe en lo disponible para Minecraft "
+                f"({usable:.1f} GB), pero el máximo reservado ({max_reserved:.1f} GB) lo supera. "
+                "Si el servidor usa toda su heap podría faltar RAM; considera bajar la RAM asignada."
+            ),
+            "reason": "max_reserved_exceeds_usable",
+            "usableGb": usable,
+            "marginGb": margin,
+            "estimatedGb": estimated,
+            "assignedMemoryGb": assigned,
+            "maxReservedGb": max_reserved,
+            "availableGb": available,
+            "reserveGb": round(float(reserve_gb or 0.0), 2),
+        }
+    return {
+        "level": "ok",
+        "title": "RAM suficiente",
+        "message": (
+            f"RAM suficiente: estimado {estimated:.1f} GB (máx. {max_reserved:.1f} GB), "
+            f"disponible para Minecraft {usable:.1f} GB, margen {margin:.1f} GB."
+        ),
+        "reason": "ok",
+        "usableGb": usable,
+        "marginGb": margin,
+        "estimatedGb": estimated,
+        "assignedMemoryGb": assigned,
+        "maxReservedGb": max_reserved,
+        "availableGb": available,
+        "reserveGb": round(float(reserve_gb or 0.0), 2),
     }
 
 
@@ -1035,9 +1305,33 @@ class MinecraftBridge:
                 bool(playit_api_key),
             )
 
+        # Multiinstancia + watchdog
+        self.watchdog_enabled = bool(options.get("watchdog_enabled", True))
+        self.ha_reserve_gb = float(options.get("ha_reserve_gb", 2.0))
+        self.watchdog_critical_gb = float(options.get("watchdog_critical_gb", 1.0))
+        self._instances_items: list[dict] = []
+        self._instances_settings = {"primaryMemoryGb": None}
+        self._instances_runtime: dict[str, dict] = {}
+        self._instance_meta_loaded = False
+        self._primary_env: dict = {}
+        self._primary_image = "itzg/minecraft-server"
+        self._primary_host_data_dir = None
+        self._primary_port = MINECRAFT_PORT
+        self._mods_count = 0
+        self._plugins_count = 0
+        self._detected_primary_memory_gb = 6.0
+        self._ram_state = {"ok": False, "level": "unknown", "sampledAt": None, "error": "Sin muestrear"}
+        self._watchdog_critical_streak = 0
+        self._watchdog_last_pause_ts = 0.0
+        self._watchdog_last_action = None
+        self._watchdog_alert = None
+        self._oom_notified: set = set()
+
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._playit_refresh_lock = threading.Lock()
+        self._instances_lock = threading.RLock()
+        self._watchdog_lock = threading.Lock()
         self._action_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._started_at = time.time()
@@ -1094,6 +1388,14 @@ class MinecraftBridge:
         self._seen_log_keys = set()
         self._seen_log_order = deque()
         self._stats_cache = {"cpu": 0.0, "ram": 0.0, "ts": 0.0}
+        try:
+            self.refresh_ram_state()
+        except Exception:
+            pass
+        try:
+            self._refresh_instances_meta()
+        except Exception:
+            pass
 
     # ----------------------------- estado ---------------------------------
     def _compose_state_locked(self) -> dict:
@@ -1125,13 +1427,17 @@ class MinecraftBridge:
                 "levelName": self._level_name,
             },
             "playit": copy.deepcopy(self._playit_state),
+            "instances": self._compose_instances_locked(),
+            "ram": copy.deepcopy(self._ram_state),
+            "watchdog": self._compose_watchdog_state_locked(),
             "logs": [dict(item) for item in logs],
             "meta": meta,
         }
 
     def get_state(self) -> dict:
-        with self._state_lock:
-            return self._compose_state_locked()
+        with self._instances_lock:
+            with self._state_lock:
+                return self._compose_state_locked()
 
     def _add_action_log(self, level: str, text: str) -> None:
         with self._state_lock:
@@ -1238,9 +1544,16 @@ class MinecraftBridge:
                 motd = decode_properties_text(props.get("motd", "")).strip() or "Minecraft Server"
                 raw_level = (props.get("level-name") or "world").strip() or "world"
                 level_name = raw_level if LEVEL_NAME_RE.match(raw_level) else "world"
+                try:
+                    server_port = int(str(props.get("server-port") or MINECRAFT_PORT).strip())
+                except (TypeError, ValueError):
+                    server_port = MINECRAFT_PORT
+                if not (1024 <= server_port <= 65535):
+                    server_port = MINECRAFT_PORT
                 with self._state_lock:
                     self._server_cache["motd"] = motd
                     self._level_name = level_name
+                    self._primary_port = server_port
                     self._world_cache["name"] = level_name
                     self._whitelist["enabled"] = (props.get("white-list", "false").strip().lower() == "true")
                     if "difficulty" in props and props["difficulty"].strip().lower() in DIFFICULTIES:
@@ -1262,6 +1575,28 @@ class MinecraftBridge:
             icon_url = None
         with self._state_lock:
             self._server_cache["iconUrl"] = icon_url
+
+        # Conteo de mods/plugins para el estimador de RAM de secundarias.
+        try:
+            mods_count = len([n for n in os.listdir(os.path.join(self.data_dir, "mods")) if n.lower().endswith(".jar")])
+        except OSError:
+            mods_count = 0
+        try:
+            plugins_dir = os.path.join(self.data_dir, "plugins")
+            plugins_count = 0
+            for name in os.listdir(plugins_dir):
+                if name.lower().endswith(".jar") and os.path.isfile(os.path.join(plugins_dir, name)):
+                    plugins_count += 1
+        except OSError:
+            plugins_count = 0
+        with self._state_lock:
+            self._mods_count = mods_count
+            self._plugins_count = plugins_count
+
+        try:
+            self._refresh_instances_meta()
+        except Exception as exc:  # pragma: no cover - defensivo
+            print(f"[bloque-central] Error leyendo instancias: {exc}", flush=True)
 
         ops_text = self._exec_safe(["cat", "/data/ops.json"])
         if ops_text is not None:
@@ -1485,6 +1820,17 @@ class MinecraftBridge:
             started_at = parse_docker_ts(state.get("StartedAt") or "") if running else None
             uptime = max(0, int(time.time() - started_at.timestamp())) if started_at else 0
             memory_gb = parse_memory_gb(inspect)
+            host_data_dir = None
+            for mount in inspect.get("Mounts") or []:
+                if isinstance(mount, dict) and mount.get("Destination") == "/data" and mount.get("Source"):
+                    host_data_dir = str(mount.get("Source"))
+                    break
+            with self._state_lock:
+                self._primary_env = dict(env)
+                self._primary_image = str(((inspect.get("Config") or {}).get("Image")) or self._primary_image)
+                self._detected_primary_memory_gb = memory_gb
+                if host_data_dir:
+                    self._primary_host_data_dir = host_data_dir
 
             with self._state_lock:
                 self._running = running
@@ -2616,6 +2962,1011 @@ class MinecraftBridge:
             except Exception:
                 pass
 
+    # ----------------------------- multiinstancia + RAM watchdog ----------
+    def _instances_meta_path(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, "instances.json")
+
+    def _parse_instances_meta(self, text):
+        try:
+            data = json.loads(text or "")
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        settings = {"primaryMemoryGb": None}
+        raw_settings = data.get("settings")
+        if isinstance(raw_settings, dict) and raw_settings.get("primaryMemoryGb") is not None:
+            try:
+                settings["primaryMemoryGb"] = max(0.5, min(64.0, float(raw_settings["primaryMemoryGb"])))
+            except (TypeError, ValueError):
+                pass
+        items = []
+        raw_items = data.get("items")
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                iid = str(item.get("id") or "").strip()
+                world_id = str(item.get("worldId") or iid).strip()
+                if not WORLD_ID_RE.match(iid) or not WORLD_ID_RE.match(world_id):
+                    continue
+                try:
+                    port = int(item.get("port") or 0)
+                except (TypeError, ValueError):
+                    port = 0
+                if not (1024 <= port <= 65535):
+                    continue
+                try:
+                    memory = max(0.5, min(64.0, float(item.get("memoryGb") or 2.0)))
+                except (TypeError, ValueError):
+                    memory = 2.0
+                world_meta = item.get("worldMeta") if isinstance(item.get("worldMeta"), dict) else {}
+                items.append({
+                    "id": iid,
+                    "name": str(item.get("name") or item.get("worldName") or world_id)[:64],
+                    "worldId": world_id,
+                    "worldName": str(item.get("worldName") or world_meta.get("name") or item.get("name") or world_id)[:64],
+                    "worldMeta": {
+                        "createdAt": world_meta.get("createdAt") if isinstance(world_meta.get("createdAt"), str) else None,
+                        "lastPlayedAt": world_meta.get("lastPlayedAt") if isinstance(world_meta.get("lastPlayedAt"), str) else None,
+                    },
+                    "port": port,
+                    "memoryGb": round(memory, 2),
+                    "protected": bool(item.get("protected")),
+                    "createdAt": item.get("createdAt") if isinstance(item.get("createdAt"), str) else utc_now_iso(),
+                    "startedAt": item.get("startedAt") if isinstance(item.get("startedAt"), str) else None,
+                    "pausedByWatchdog": bool(item.get("pausedByWatchdog")),
+                    "pausedAt": item.get("pausedAt") if isinstance(item.get("pausedAt"), str) else None,
+                    "pauseReason": item.get("pauseReason") if isinstance(item.get("pauseReason"), str) else None,
+                    "containerName": str(item.get("containerName") or (INSTANCE_CONTAINER_PREFIX + iid)),
+                    "engine": str(item.get("engine") or ""),
+                    "engineType": str(item.get("engineType") or ""),
+                })
+        return {"version": 1, "settings": settings, "items": items}
+
+    def _write_instances_meta_file(self, data: dict) -> None:
+        path = self._instances_meta_path()
+        tmp = path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo guardar {path}: {exc}") from exc
+
+    def _persist_instances_meta(self) -> None:
+        with self._state_lock:
+            payload = {
+                "version": 1,
+                "settings": {"primaryMemoryGb": self._instances_settings.get("primaryMemoryGb")},
+                "items": copy.deepcopy(self._instances_items),
+            }
+        self._write_instances_meta_file(payload)
+
+    def _refresh_instances_meta(self) -> None:
+        with self._instances_lock:
+            meta = None
+            try:
+                with open(self._instances_meta_path(), "r", encoding="utf-8") as handle:
+                    meta = self._parse_instances_meta(handle.read())
+            except OSError:
+                meta = None
+            if meta is None:
+                if not self._instance_meta_loaded:
+                    with self._state_lock:
+                        self._instances_items = []
+                        self._instances_settings = {"primaryMemoryGb": None}
+                    self._instance_meta_loaded = True
+                return
+            with self._state_lock:
+                self._instances_items = meta["items"]
+                self._instances_settings = meta["settings"]
+                self._instance_meta_loaded = True
+
+    def _primary_memory_budget_gb(self) -> float:
+        with self._state_lock:
+            setting = self._instances_settings.get("primaryMemoryGb")
+            if setting is not None:
+                try:
+                    return round(max(0.5, min(64.0, float(setting))), 2)
+                except (TypeError, ValueError):
+                    pass
+            return round(float(self._detected_primary_memory_gb or 6.0), 2)
+
+    def _primary_engine_label(self) -> str:
+        with self._state_lock:
+            env = dict(self._primary_env)
+        return engine_display_name(env.get("TYPE") or "Paper")
+
+    def _compose_instances_locked(self) -> dict:
+        primary_world_name = self._world_cache.get("name") or "world"
+        for item in self._worlds_items:
+            if item.get("id") == self._worlds_active_id:
+                primary_world_name = item.get("name") or primary_world_name
+                break
+        primary = {
+            "id": "primary",
+            "role": "primary",
+            "name": self.container,
+            "port": self._primary_port,
+            "worldId": self._worlds_active_id,
+            "worldName": primary_world_name,
+            "memoryGb": self._primary_memory_budget_gb(),
+            "protected": True,
+            "engine": self._primary_engine_label(),
+            "engineType": self._primary_env.get("TYPE") or "PAPER",
+            "modsCount": self._mods_count,
+            "pluginsCount": self._plugins_count,
+        }
+        items = []
+        for defn in self._instances_items:
+            rt = self._instances_runtime.get(defn["id"], {})
+            running = bool(rt.get("running"))
+            if running:
+                state = "running"
+            elif defn.get("pausedByWatchdog"):
+                state = "paused_ram"
+            else:
+                state = "stopped"
+            item = copy.deepcopy(defn)
+            limit = rt.get("containerLimitGb")
+            if not limit:
+                try:
+                    limit = estimate_secondary_ram(defn.get("engineType") or self._primary_env.get("TYPE") or "PAPER", 0, 0, 0.0, defn.get("memoryGb"))["containerLimitGb"]
+                except Exception:
+                    limit = None
+            item.update({
+                "state": state,
+                "running": running,
+                "status": rt.get("status") or ("running" if running else "missing"),
+                "memUsageGb": rt.get("memUsageGb"),
+                "containerLimitGb": limit,
+                "oomKilled": bool(rt.get("oomKilled")),
+                "exists": bool(rt.get("exists")),
+                "role": "secondary",
+            })
+            items.append(item)
+        return {
+            "primary": primary,
+            "items": items,
+            "settings": {
+                "primaryMemoryGb": self._primary_memory_budget_gb(),
+                "primaryMemoryEditable": True,
+                "primaryBudgetOnly": True,
+            },
+        }
+
+    def _compose_watchdog_state_locked(self) -> dict:
+        return {
+            "enabled": bool(self.watchdog_enabled),
+            "criticalSamples": int(self._watchdog_critical_streak),
+            "criticalNeeded": WATCHDOG_CRITICAL_SAMPLES,
+            "reserveHaGb": round(float(self.ha_reserve_gb), 2),
+            "criticalGb": round(float(self.watchdog_critical_gb), 2),
+            "criticalThresholdGb": self._ram_state.get("criticalThresholdGb"),
+            "warningThresholdGb": self._ram_state.get("warningThresholdGb"),
+            "lastAction": copy.deepcopy(self._watchdog_last_action),
+            "alert": copy.deepcopy(self._watchdog_alert),
+            "primaryProtected": True,
+            "note": PRIMARY_PROTECTED_NOTE,
+        }
+
+    def refresh_ram_state(self) -> dict:
+        with self._state_lock:
+            reserve = float(self.ha_reserve_gb)
+            critical_cfg = float(self.watchdog_critical_gb)
+        raw = read_host_memory()
+        if not raw.get("ok"):
+            state = {
+                "ok": False,
+                "level": "unknown",
+                "error": raw.get("error") or "No se pudo leer la RAM del host.",
+                "reserveHaGb": round(reserve, 2),
+                "usableForMcGb": None,
+                "criticalThresholdGb": None,
+                "warningThresholdGb": None,
+                "sampledAt": utc_now_iso(),
+                "source": MEMINFO_PATH,
+            }
+            with self._state_lock:
+                self._ram_state = state
+            return state
+        total = float(raw["totalGb"])
+        available = float(raw["availableGb"])
+        critical = round(max(critical_cfg, total * 0.06), 2)
+        warning = round(max(critical + 0.75, total * 0.18), 2)
+        usable = round(max(0.0, available - reserve), 2)
+        if available < critical:
+            level = "critical"
+        elif available < warning:
+            level = "warning"
+        else:
+            level = "ok"
+        state = {
+            "ok": True,
+            "totalGb": total,
+            "availableGb": available,
+            "usedGb": raw["usedGb"],
+            "swapTotalGb": raw["swapTotalGb"],
+            "swapFreeGb": raw["swapFreeGb"],
+            "swapUsedPct": raw["swapUsedPct"],
+            "reserveHaGb": round(reserve, 2),
+            "usableForMcGb": usable,
+            "criticalThresholdGb": critical,
+            "warningThresholdGb": warning,
+            "level": level,
+            "sampledAt": utc_now_iso(),
+            "source": MEMINFO_PATH,
+        }
+        with self._state_lock:
+            self._ram_state = state
+        return state
+
+    def _refresh_instances_runtime(self) -> None:
+        with self._instances_lock:
+            items = copy.deepcopy(self._instances_items)
+        runtime = {}
+        for defn in items:
+            cname = self._secondary_container_name(defn)
+            entry = {
+                "exists": False,
+                "running": False,
+                "status": "missing",
+                "oomKilled": False,
+                "memUsageGb": None,
+                "containerLimitGb": None,
+            }
+            try:
+                inspect = self.docker.inspect(cname)
+                entry["exists"] = True
+                st = inspect.get("State") or {}
+                entry["running"] = bool(st.get("Running"))
+                entry["status"] = str(st.get("Status") or ("running" if entry["running"] else "exited"))
+                entry["oomKilled"] = bool(st.get("OOMKilled"))
+                limit = (((inspect.get("HostConfig") or {}).get("Memory")) or 0)
+                if limit:
+                    entry["containerLimitGb"] = round(float(limit) / (1024 ** 3), 2)
+                if entry["running"]:
+                    try:
+                        stats = self.docker.stats(cname, timeout=3.0)
+                        _cpu, ram_gb = compute_stats(stats)
+                        entry["memUsageGb"] = round(ram_gb, 2)
+                    except Exception:
+                        pass
+            except DockerError:
+                pass
+            runtime[defn["id"]] = entry
+        with self._instances_lock:
+            self._instances_runtime = runtime
+
+    def _world_size_gb(self, world_id: str) -> float:
+        root = os.path.join(self._worlds_storage_root(), world_id)
+        total = 0
+        try:
+            for base, _dirs, files in os.walk(root):
+                for name in files:
+                    try:
+                        total += os.path.getsize(os.path.join(base, name))
+                    except OSError:
+                        pass
+        except OSError:
+            return 0.0
+        return round(total / (1024 ** 3), 3)
+
+    def _next_free_instance_port_locked(self) -> int:
+        with self._state_lock:
+            used = {MINECRAFT_PORT, int(self._primary_port or MINECRAFT_PORT)}
+            used |= {int(item.get("port") or 0) for item in self._instances_items}
+            start = max(INSTANCE_PORT_START, int(self._primary_port or MINECRAFT_PORT) + 1)
+            for port in range(start, INSTANCE_PORT_MAX + 1):
+                if port not in used:
+                    return port
+        raise ActionError("No hay puertos libres para más instancias secundarias.", 409)
+
+    def estimate_instance(self, raw_world_id, memory_gb=None) -> dict:
+        world_id = str(raw_world_id if raw_world_id is not None else "").strip()
+        with self._state_lock:
+            if world_id == self._worlds_active_id:
+                raise ActionError("Ese mundo es el activo del servidor principal. Elige un mundo guardado inactivo.", 409)
+            world = next((w for w in self._worlds_items if w.get("id") == world_id), None)
+            existing = None
+            if world is None:
+                existing = next(
+                    (d for d in self._instances_items if d.get("id") == world_id or d.get("worldId") == world_id),
+                    None,
+                )
+            if world is None and existing is None:
+                raise ActionError("El mundo seleccionado no está disponible en el almacén (puede estar activo o en otra instancia).", 404)
+            env = dict(self._primary_env)
+            mods = self._mods_count
+            plugins = self._plugins_count
+            world_name = (world.get("name") if world else None) or (existing.get("worldName") or existing.get("name")) or world_id
+        if existing is not None:
+            world_size = self._secondary_world_size_gb(existing["id"])
+            world_id = existing.get("worldId") or world_id
+        else:
+            world_size = self._world_size_gb(world_id)
+        engine_type = env.get("TYPE") or "PAPER"
+        estimate = estimate_secondary_ram(engine_type, mods, plugins, world_size, memory_gb)
+        ram = self.refresh_ram_state()
+        risk = evaluate_ram_risk(estimate, ram, self.ha_reserve_gb)
+        with self._instances_lock:
+            suggested_port = self._next_free_instance_port_locked()
+        return {
+            "worldId": world_id,
+            "worldName": world_name,
+            "worldSizeGb": world_size,
+            "estimate": estimate,
+            "ram": copy.deepcopy(ram),
+            "risk": risk,
+            "suggestedPort": suggested_port,
+        }
+
+    def _require_no_primary_op_locked(self) -> None:
+        if self._restart and self._restart.get("active"):
+            raise ActionError("Hay un reinicio del servidor principal en curso. Espera a que termine.", 409)
+        if self._world_op and self._world_op.get("active"):
+            raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
+        if self._profile_op and self._profile_op.get("active"):
+            raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
+
+    # ----------------------------- ciclo de vida de secundarias -----------
+    def _secondary_container_name(self, defn: dict) -> str:
+        return str(defn.get("containerName") or (INSTANCE_CONTAINER_PREFIX + str(defn.get("id"))))
+
+    def _instances_base_dir(self) -> str:
+        return os.path.join(os.path.dirname(os.path.normpath(self.data_dir)), "mc-instances")
+
+    def _secondary_data_dir(self, instance_id: str) -> str:
+        return os.path.join(self._instances_base_dir(), instance_id, "data")
+
+    def _secondary_host_data_dir(self, instance_id: str) -> str:
+        """Ruta de la carpeta de datos tal como la ve el daemon de Docker (host)."""
+        with self._state_lock:
+            primary_host = self._primary_host_data_dir
+        if primary_host:
+            base = os.path.dirname(os.path.normpath(primary_host))
+            return os.path.join(base, "mc-instances", instance_id, "data").replace("\\", "/")
+        addon_path = self._secondary_data_dir(instance_id)
+        if addon_path.startswith("/share/"):
+            return "/mnt/data/supervisor/share/" + addon_path[len("/share/"):]
+        return addon_path
+
+    def _secondary_world_size_gb(self, instance_id: str) -> float:
+        data_dir = self._secondary_data_dir(instance_id)
+        level = self._safe_level_name()
+        total = 0
+        for folder in _world_folders(level):
+            root = os.path.join(data_dir, folder)
+            if not os.path.isdir(root):
+                continue
+            for base, _dirs, files in os.walk(root):
+                for name in files:
+                    try:
+                        total += os.path.getsize(os.path.join(base, name))
+                    except OSError:
+                        pass
+        return round(total / (1024 ** 3), 3)
+
+    def _estimate_for_existing_locked(self, defn: dict):
+        ram = self.refresh_ram_state()
+        with self._state_lock:
+            env = dict(self._primary_env)
+            mods = self._mods_count
+            plugins = self._plugins_count
+        estimate = estimate_secondary_ram(
+            defn.get("engineType") or env.get("TYPE") or "PAPER",
+            mods,
+            plugins,
+            self._secondary_world_size_gb(defn["id"]),
+            defn.get("memoryGb"),
+        )
+        risk = evaluate_ram_risk(estimate, ram, self.ha_reserve_gb)
+        return estimate, ram, risk
+
+    def _wait_named_container_running(self, name: str, expected: bool, timeout: float) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self._stop_event.is_set():
+            try:
+                inspect = self.docker.inspect(name)
+                running = bool(((inspect.get("State") or {}).get("Running")))
+            except DockerError:
+                running = None
+            if running is expected:
+                return True
+            time.sleep(0.35)
+        return False
+
+    def _clone_primary_data_for_instance(self, dst_data_dir: str, level_name: str) -> None:
+        src = os.path.normpath(self.data_dir)
+        if not os.path.isdir(src):
+            raise RuntimeError(f"No se encontró la carpeta de datos principal: {src}")
+        if os.path.exists(dst_data_dir):
+            shutil.rmtree(dst_data_dir)
+        os.makedirs(dst_data_dir, exist_ok=True)
+        ignore_top = {
+            "world", level_name, f"{level_name}_nether", f"{level_name}_the_end",
+            "world_nether", "world_the_end", "bloque-central", "playit",
+            "logs", "crash-reports", "cache", ".cache",
+        }
+
+        def ignore_func(directory, names):
+            if os.path.abspath(directory) == os.path.abspath(src):
+                return {name for name in names if name in ignore_top}
+            return set()
+
+        shutil.copytree(src, dst_data_dir, ignore=ignore_func, dirs_exist_ok=True)
+
+    def _move_world_folders(self, level_name: str, src_dir: str, dst_dir: str) -> None:
+        for folder in _world_folders(level_name):
+            src = os.path.join(src_dir, folder)
+            if os.path.isdir(src):
+                dst = os.path.join(dst_dir, folder)
+                if os.path.lexists(dst):
+                    self._remove_path(dst)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.rename(src, dst)
+
+    def _build_secondary_env(self, memory_gb: float) -> list[str]:
+        with self._state_lock:
+            env_raw = dict(self._primary_env)
+        skip = {"MEMORY", "INIT_MEMORY", "MAX_MEMORY", "RCON_PASSWORD", "RCON_PORT", "ENABLE_RCON", "EULA", "SERVER_PORT"}
+        env = [f"{k}={v}" for k, v in env_raw.items() if k not in skip and not str(k).startswith("PLAYIT_")]
+        env.extend([
+            f"MEMORY={int(round(float(memory_gb) * 1024))}M",
+            "ENABLE_RCON=true",
+            "RCON_PASSWORD=" + secrets.token_urlsafe(24),
+            "EULA=TRUE",
+            "SERVER_PORT=25565",
+        ])
+        return env
+
+    def _start_secondary_container(self, defn: dict) -> None:
+        cname = self._secondary_container_name(defn)
+        data_dir = self._secondary_host_data_dir(defn["id"])
+        memory_gb = float(defn.get("memoryGb") or 2.0)
+        limit_gb = estimate_secondary_ram(defn.get("engineType") or "PAPER", 0, 0, 0.0, memory_gb)["containerLimitGb"]
+        limit_bytes = int(limit_gb * (1024 ** 3))
+        with self._state_lock:
+            image = self._primary_image or "itzg/minecraft-server"
+        body = {
+            "Image": image,
+            "Env": self._build_secondary_env(memory_gb),
+            "Labels": {
+                "bloque-central.managed": "true",
+                "bloque-central.role": "secondary",
+                "bloque-central.instance": defn["id"],
+                "bloque-central.world": defn.get("worldId") or defn["id"],
+            },
+            "ExposedPorts": {"25565/tcp": {}},
+            "HostConfig": {
+                "Binds": [f"{data_dir}:/data"],
+                "PortBindings": {"25565/tcp": [{"HostIp": "0.0.0.0", "HostPort": str(int(defn["port"]))}]},
+                "RestartPolicy": {"Name": "no"},
+                "Memory": limit_bytes,
+                "MemorySwap": limit_bytes,
+                "NetworkMode": "bridge",
+            },
+        }
+        try:
+            self.docker.remove(cname, force=True)
+        except DockerError:
+            pass
+        self.docker.create_container(cname, body)
+        self.docker.start(cname)
+
+    def _stop_secondary_container(self, defn: dict, timeout: float = 30.0) -> bool:
+        cname = self._secondary_container_name(defn)
+        try:
+            inspect = self.docker.inspect(cname)
+            running = bool(((inspect.get("State") or {}).get("Running")))
+        except DockerError:
+            return False
+        if not running:
+            return True
+        try:
+            self.docker.exec_run(cname, ["rcon-cli", "save-all"], timeout=8.0)
+        except DockerError:
+            pass
+        try:
+            self.docker.exec_run(cname, ["rcon-cli", "stop"], timeout=8.0)
+        except DockerError:
+            pass
+        if self._wait_named_container_running(cname, False, timeout):
+            return True
+        try:
+            self.docker.stop(cname, timeout=15)
+        except DockerError:
+            pass
+        if self._wait_named_container_running(cname, False, 10.0):
+            return True
+        try:
+            self.docker.kill(cname)
+        except DockerError:
+            pass
+        return self._wait_named_container_running(cname, False, 5.0)
+
+    def create_secondary(self, raw_world_id, raw_port=None, memory_gb=None, protected=False, force=False) -> dict:
+        with self._action_lock:
+            with self._state_lock:
+                self._require_no_primary_op_locked()
+            with self._instances_lock:
+                info = self.estimate_instance(raw_world_id, memory_gb)
+                estimate = info["estimate"]
+                risk = info["risk"]
+                world_id = info["worldId"]
+                world_name = info["worldName"]
+                if raw_port in (None, ""):
+                    port = int(info["suggestedPort"])
+                else:
+                    try:
+                        port = int(raw_port)
+                    except (TypeError, ValueError):
+                        raise ActionError("Puerto inválido.", 400)
+                with self._state_lock:
+                    used_ports = {MINECRAFT_PORT, int(self._primary_port or MINECRAFT_PORT)}
+                    used_ports |= {int(i.get("port") or 0) for i in self._instances_items}
+                    if not (1024 <= port <= 65535):
+                        raise ActionError("Puerto inválido: usa un número entre 1024 y 65535.", 400)
+                    if port in used_ports:
+                        raise ActionError(f"El puerto {port} ya está en uso por otra instancia o por el servidor principal.", 409)
+                    if any(item.get("id") == world_id for item in self._instances_items):
+                        raise ActionError("Ese mundo ya está asignado a una instancia secundaria.", 409)
+                    old_world_items = copy.deepcopy(self._worlds_items)
+                    world_item = next((w for w in old_world_items if w.get("id") == world_id), None)
+                    if world_item is None:
+                        raise ActionError("El mundo ya no está disponible en el almacén.", 409)
+                    active_id = self._worlds_active_id
+                if risk["level"] == "risk" and not force:
+                    raise ActionError(risk["message"], 409)
+                instance_id = world_id
+                level_name = self._safe_level_name()
+                data_dir = self._secondary_data_dir(instance_id)
+                storage = os.path.join(self._worlds_storage_root(), world_id)
+                cname = INSTANCE_CONTAINER_PREFIX + instance_id
+                defn = {
+                    "id": instance_id,
+                    "name": world_name,
+                    "worldId": world_id,
+                    "worldName": world_name,
+                    "worldMeta": {
+                        "createdAt": world_item.get("createdAt"),
+                        "lastPlayedAt": world_item.get("lastPlayedAt"),
+                    },
+                    "port": port,
+                    "memoryGb": round(float(estimate["assignedMemoryGb"]), 2),
+                    "protected": bool(protected),
+                    "createdAt": utc_now_iso(),
+                    "startedAt": None,
+                    "pausedByWatchdog": False,
+                    "pausedAt": None,
+                    "pauseReason": None,
+                    "containerName": cname,
+                    "engine": estimate["engineLabel"],
+                    "engineType": estimate["engineType"],
+                }
+                world_moved = False
+                container_attempted = False
+                try:
+                    self._clone_primary_data_for_instance(data_dir, level_name)
+                    self._move_world_folders(level_name, storage, data_dir)
+                    world_moved = True
+                    if not os.path.isdir(os.path.join(data_dir, level_name)):
+                        raise RuntimeError(f"No se encontró la carpeta del mundo «{level_name}» en el almacén.")
+                    new_world_items = [w for w in old_world_items if w.get("id") != world_id]
+                    self._persist_worlds_meta(active_id, new_world_items)
+                    with self._state_lock:
+                        self._instances_items.append(copy.deepcopy(defn))
+                    self._persist_instances_meta()
+                    container_attempted = True
+                    self._start_secondary_container(defn)
+                    with self._state_lock:
+                        for item in self._instances_items:
+                            if item.get("id") == instance_id:
+                                item["startedAt"] = utc_now_iso()
+                    self._persist_instances_meta()
+                    if risk["level"] == "risk":
+                        self._add_action_log("warn", "Instancia secundaria iniciada con riesgo de RAM (forzado por el usuario). " + RAM_RISK_MESSAGE)
+                    elif risk["level"] == "caution":
+                        self._add_action_log("warn", f"Instancia secundaria «{world_name}» creada en el puerto {port} con aviso de RAM: {risk['message']}")
+                    else:
+                        self._add_action_log("warn", f"Instancia secundaria «{world_name}» creada en el puerto {port} (RAM asignada {estimate['assignedMemoryGb']:.1f} GB, estimado {estimate['estimatedGb']:.1f} GB).")
+                    self._refresh_instances_runtime()
+                    return {}
+                except Exception as exc:
+                    if container_attempted:
+                        try:
+                            self.docker.remove(cname, force=True)
+                        except Exception:
+                            pass
+                    if world_moved:
+                        try:
+                            if os.path.exists(storage):
+                                self._remove_path(storage)
+                            os.makedirs(storage, exist_ok=True)
+                            self._move_world_folders(level_name, data_dir, storage)
+                        except Exception:
+                            pass
+                        try:
+                            self._persist_worlds_meta(active_id, old_world_items)
+                        except Exception:
+                            pass
+                    try:
+                        if os.path.exists(data_dir):
+                            shutil.rmtree(data_dir, ignore_errors=True)
+                        parent = os.path.dirname(data_dir)
+                        if os.path.isdir(parent) and not os.listdir(parent):
+                            os.rmdir(parent)
+                    except Exception:
+                        pass
+                    with self._state_lock:
+                        self._instances_items = [i for i in self._instances_items if i.get("id") != instance_id]
+                    try:
+                        self._persist_instances_meta()
+                    except Exception:
+                        pass
+                    if isinstance(exc, ActionError):
+                        raise
+                    raise ActionError(f"No se pudo crear la instancia secundaria: {exc}", 500) from exc
+
+    def start_secondary(self, raw_id, force=False) -> dict:
+        with self._action_lock:
+            with self._state_lock:
+                self._require_no_primary_op_locked()
+            with self._instances_lock:
+                instance_id = str(raw_id if raw_id is not None else "").strip()
+                defn = next((d for d in self._instances_items if d.get("id") == instance_id), None)
+                if defn is None:
+                    raise ActionError("La instancia secundaria no existe.", 404)
+                running = bool(self._instances_runtime.get(instance_id, {}).get("running"))
+                if running:
+                    raise ActionError("La instancia secundaria ya está en ejecución.", 409)
+                estimate, _ram, risk = self._estimate_for_existing_locked(defn)
+                if risk["level"] == "risk" and not force:
+                    raise ActionError(risk["message"], 409)
+                try:
+                    self._start_secondary_container(defn)
+                except DockerError as exc:
+                    raise ActionError(f"No se pudo iniciar la instancia secundaria: {exc}", 502) from exc
+                now = utc_now_iso()
+                with self._state_lock:
+                    for item in self._instances_items:
+                        if item.get("id") == instance_id:
+                            item["startedAt"] = now
+                            item["pausedByWatchdog"] = False
+                            item["pausedAt"] = None
+                            item["pauseReason"] = None
+                    if self._watchdog_alert and self._watchdog_alert.get("instanceId") == instance_id:
+                        self._watchdog_alert = None
+                self._persist_instances_meta()
+                label = defn.get("worldName") or defn.get("name") or instance_id
+                if risk["level"] == "risk":
+                    self._add_action_log("warn", f"Instancia «{label}» iniciada con riesgo de RAM (forzado por el usuario). " + RAM_RISK_MESSAGE)
+                else:
+                    self._add_action_log("info", f"Instancia secundaria «{label}» iniciada en el puerto {defn.get('port')} (RAM asignada {estimate['assignedMemoryGb']:.1f} GB).")
+                self._refresh_instances_runtime()
+                return {}
+
+    def stop_secondary(self, raw_id) -> dict:
+        with self._instances_lock:
+            instance_id = str(raw_id if raw_id is not None else "").strip()
+            defn = next((d for d in self._instances_items if d.get("id") == instance_id), None)
+            if defn is None:
+                raise ActionError("La instancia secundaria no existe.", 404)
+            self._stop_secondary_container(defn)
+            with self._state_lock:
+                for item in self._instances_items:
+                    if item.get("id") == instance_id:
+                        item["pausedByWatchdog"] = False
+                        item["pausedAt"] = None
+                        item["pauseReason"] = None
+            self._persist_instances_meta()
+            self._add_action_log("info", f"Instancia secundaria «{defn.get('worldName') or defn.get('name')}» detenida.")
+            self._refresh_instances_runtime()
+        return {}
+
+    def update_secondary(self, raw_id, memory_gb=None, protected=None) -> dict:
+        with self._instances_lock:
+            instance_id = str(raw_id if raw_id is not None else "").strip()
+            defn = next((d for d in self._instances_items if d.get("id") == instance_id), None)
+            if defn is None:
+                raise ActionError("La instancia secundaria no existe.", 404)
+            running = bool(self._instances_runtime.get(instance_id, {}).get("running"))
+            if memory_gb is not None and memory_gb != "":
+                if running:
+                    raise ActionError("Detén la instancia secundaria para cambiar su RAM asignada.", 409)
+                try:
+                    memory = round(float(memory_gb) * 2.0) / 2.0
+                except (TypeError, ValueError):
+                    raise ActionError("RAM asignada inválida.", 400)
+                if not (0.5 <= memory <= 64.0):
+                    raise ActionError("La RAM asignada debe estar entre 0.5 y 64 GB.", 400)
+                defn["memoryGb"] = memory
+            if protected is not None:
+                defn["protected"] = bool(protected)
+            self._persist_instances_meta()
+            self._add_action_log("info", f"Instancia secundaria «{defn.get('worldName') or defn.get('name')}» actualizada (RAM {defn.get('memoryGb')} GB, protegida: {'sí' if defn.get('protected') else 'no'}).")
+        return {}
+
+    def delete_secondary(self, raw_id) -> dict:
+        with self._action_lock:
+            with self._state_lock:
+                self._require_no_primary_op_locked()
+            with self._instances_lock:
+                instance_id = str(raw_id if raw_id is not None else "").strip()
+                defn = next((d for d in self._instances_items if d.get("id") == instance_id), None)
+                if defn is None:
+                    raise ActionError("La instancia secundaria no existe.", 404)
+                defn = copy.deepcopy(defn)
+                cname = self._secondary_container_name(defn)
+                data_dir = self._secondary_data_dir(defn["id"])
+                level = self._safe_level_name()
+                self._stop_secondary_container(defn)
+                try:
+                    self.docker.remove(cname, force=True)
+                except DockerError:
+                    pass
+                storage = os.path.join(self._worlds_storage_root(), defn["id"])
+                if not os.path.isdir(os.path.join(data_dir, level)):
+                    raise ActionError("No se encontró la carpeta del mundo de la instancia; no se eliminó la definición.", 500)
+                try:
+                    if os.path.exists(storage):
+                        self._remove_path(storage)
+                    os.makedirs(storage, exist_ok=True)
+                    self._move_world_folders(level, data_dir, storage)
+                except OSError as exc:
+                    raise ActionError(f"No se pudo devolver el mundo al almacén: {exc}", 500) from exc
+                world_item = {
+                    "id": defn["id"],
+                    "name": defn.get("worldName") or defn.get("name") or defn["id"],
+                    "createdAt": (defn.get("worldMeta") or {}).get("createdAt"),
+                    "lastPlayedAt": utc_now_iso(),
+                }
+                with self._state_lock:
+                    active_id = self._worlds_active_id
+                    new_world_items = copy.deepcopy(self._worlds_items)
+                if not any(w.get("id") == world_item["id"] for w in new_world_items):
+                    new_world_items.append(world_item)
+                self._persist_worlds_meta(active_id, new_world_items)
+                with self._state_lock:
+                    self._instances_items = [d for d in self._instances_items if d.get("id") != defn["id"]]
+                    if self._watchdog_alert and self._watchdog_alert.get("instanceId") == defn["id"]:
+                        self._watchdog_alert = None
+                self._persist_instances_meta()
+                try:
+                    if os.path.isdir(data_dir):
+                        shutil.rmtree(data_dir, ignore_errors=True)
+                    parent = os.path.dirname(data_dir)
+                    if os.path.isdir(parent) and not os.listdir(parent):
+                        os.rmdir(parent)
+                except OSError:
+                    pass
+                self._add_action_log("info", f"Instancia secundaria «{defn.get('worldName') or defn.get('name')}» eliminada; el mundo volvió al almacén.")
+                self._refresh_instances_runtime()
+        return {}
+
+    def set_primary_memory(self, raw_memory) -> dict:
+        try:
+            memory = round(float(raw_memory) * 2.0) / 2.0
+        except (TypeError, ValueError):
+            raise ActionError("RAM asignada inválida.", 400)
+        if not (0.5 <= memory <= 64.0):
+            raise ActionError("La RAM del servidor principal debe estar entre 0.5 y 64 GB.", 400)
+        with self._instances_lock:
+            with self._state_lock:
+                self._instances_settings["primaryMemoryGb"] = memory
+            self._persist_instances_meta()
+            self._add_action_log("info", f"Presupuesto declarado del servidor principal actualizado a {memory:.1f} GB (valor mostrado en el panel; los estimados usan la RAM disponible real del host).")
+        return {}
+
+    def sync_secondary(self, raw_id) -> dict:
+        """Copia mods/plugins/configuración del servidor principal a una secundaria detenida."""
+        with self._instances_lock:
+            instance_id = str(raw_id if raw_id is not None else "").strip()
+            defn = next((d for d in self._instances_items if d.get("id") == instance_id), None)
+            if defn is None:
+                raise ActionError("La instancia secundaria no existe.", 404)
+            cname = self._secondary_container_name(defn)
+            try:
+                inspect = self.docker.inspect(cname)
+                if ((inspect.get("State") or {}).get("Running")):
+                    raise ActionError("Detén la instancia secundaria para sincronizar mods y configuración.", 409)
+            except DockerError:
+                pass
+            src = os.path.normpath(self.data_dir)
+            dst = self._secondary_data_dir(instance_id)
+            if not os.path.isdir(src) or not os.path.isdir(dst):
+                raise ActionError("No se encontró la carpeta de datos del servidor principal o de la instancia.", 500)
+            copied = []
+            try:
+                for folder in ("mods", "plugins", "config"):
+                    src_dir = os.path.join(src, folder)
+                    if not os.path.isdir(src_dir):
+                        continue
+                    dst_dir = os.path.join(dst, folder)
+                    if os.path.lexists(dst_dir):
+                        self._remove_path(dst_dir)
+                    shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+                    copied.append(folder + "/")
+                for filename in ("server.properties", "ops.json", "whitelist.json", "banned-ips.json", "banned-players.json"):
+                    src_file = os.path.join(src, filename)
+                    if os.path.isfile(src_file):
+                        shutil.copy2(src_file, os.path.join(dst, filename))
+                        copied.append(filename)
+            except OSError as exc:
+                raise ActionError(f"No se pudo sincronizar la instancia: {exc}", 500) from exc
+            label = defn.get("worldName") or defn.get("name") or instance_id
+            detail = ", ".join(copied) if copied else "sin mods/plugins/config que copiar"
+            self._add_action_log("info", f"Instancia secundaria «{label}» sincronizada desde el servidor principal ({detail}).")
+        return {"copied": copied}
+
+    def dismiss_watchdog_alert(self) -> dict:
+        with self._state_lock:
+            self._watchdog_alert = None
+        return {}
+
+    # ----------------------------- watchdog de RAM ------------------------
+    def _set_watchdog_alert(self, level: str, title: str, message: str, instance_id=None) -> None:
+        with self._state_lock:
+            self._watchdog_alert = {
+                "id": secrets.token_hex(4),
+                "level": level,
+                "title": title,
+                "message": message,
+                "instanceId": instance_id,
+                "at": utc_now_iso(),
+                "active": True,
+            }
+
+    def _pause_secondary_for_ram(self, defn: dict, ram: dict) -> bool:
+        with self._instances_lock:
+            cname = self._secondary_container_name(defn)
+            self._stop_secondary_container(defn)
+            now = utc_now_iso()
+            label = defn.get("name") or defn.get("worldName") or defn["id"]
+            world_name = defn.get("worldName") or label
+            message = (
+                f"Uno de los servidores fue pausado por exceso de RAM: «{label}» "
+                f"(mundo «{world_name}», puerto {defn.get('port')}). El servidor principal sigue en línea. "
+                "Libera RAM o reduce la memoria asignada antes de reanudarlo."
+            )
+            with self._state_lock:
+                for item in self._instances_items:
+                    if item.get("id") == defn["id"]:
+                        item["pausedByWatchdog"] = True
+                        item["pausedAt"] = now
+                        item["pauseReason"] = "Exceso de RAM"
+                try:
+                    self._persist_instances_meta()
+                except Exception:
+                    pass
+                self._watchdog_last_action = {
+                    "type": "paused",
+                    "instanceId": defn["id"],
+                    "instanceName": label,
+                    "worldName": world_name,
+                    "port": defn.get("port"),
+                    "at": now,
+                    "availableBeforeGb": ram.get("availableGb"),
+                    "criticalThresholdGb": ram.get("criticalThresholdGb"),
+                    "reason": "Exceso de RAM",
+                }
+                self._watchdog_alert = {
+                    "id": secrets.token_hex(4),
+                    "level": "paused",
+                    "title": "Aviso de RAM",
+                    "message": message,
+                    "instanceId": defn["id"],
+                    "at": now,
+                    "active": True,
+                }
+                self._action_logs.append({"ts": now, "level": "warn", "text": message})
+                existing = self._instances_runtime.get(defn["id"], {})
+                self._instances_runtime[defn["id"]] = {
+                    "exists": True,
+                    "running": False,
+                    "status": "exited",
+                    "oomKilled": False,
+                    "memUsageGb": 0.0,
+                    "containerLimitGb": existing.get("containerLimitGb"),
+                }
+        return True
+
+    def watchdog_tick(self, now=None) -> dict:
+        with self._watchdog_lock:
+            ram = self.refresh_ram_state()
+            self._refresh_instances_runtime()
+            with self._state_lock:
+                enabled = bool(self.watchdog_enabled)
+                level = ram.get("level")
+                if level == "critical" and enabled:
+                    self._watchdog_critical_streak += 1
+                else:
+                    self._watchdog_critical_streak = 0
+                streak = self._watchdog_critical_streak
+                items = copy.deepcopy(self._instances_items)
+                runtime = copy.deepcopy(self._instances_runtime)
+                if enabled and level != "critical" and self._watchdog_alert and self._watchdog_alert.get("level") == "critical":
+                    self._watchdog_alert = None
+            # Registrar una sola vez si Docker marcó una secundaria como OOMKilled.
+            for defn in items:
+                rt = runtime.get(defn["id"], {})
+                iid = defn["id"]
+                if rt.get("oomKilled"):
+                    if iid not in self._oom_notified:
+                        self._oom_notified.add(iid)
+                        self._add_action_log(
+                            "warn",
+                            f"La instancia secundaria «{defn.get('name') or iid}» fue detenida por el OOM killer de Docker (límite de memoria del contenedor).",
+                        )
+                elif iid in self._oom_notified:
+                    self._oom_notified.discard(iid)
+            if enabled and streak >= WATCHDOG_CRITICAL_SAMPLES:
+                candidates = []
+                for defn in items:
+                    rt = runtime.get(defn["id"], {})
+                    if rt.get("running") and not defn.get("protected"):
+                        candidates.append(defn)
+                if candidates:
+                    # La más reciente (por startedAt; desempate por createdAt) y no protegida.
+                    candidates.sort(
+                        key=lambda d: (str(d.get("startedAt") or ""), str(d.get("createdAt") or "")),
+                        reverse=True,
+                    )
+                    victim = candidates[0]
+                    try:
+                        self._pause_secondary_for_ram(victim, ram)
+                    except Exception as exc:
+                        self._set_watchdog_alert(
+                            "critical",
+                            "Aviso de RAM",
+                            f"No se pudo pausar la instancia «{victim.get('name')}» por exceso de RAM: {exc}",
+                            instance_id=victim.get("id"),
+                        )
+                    with self._state_lock:
+                        self._watchdog_critical_streak = 0
+                    self._refresh_instances_runtime()
+                else:
+                    has_paused = any(d.get("pausedByWatchdog") for d in items)
+                    running_protected = [
+                        d for d in items
+                        if runtime.get(d["id"], {}).get("running") and d.get("protected")
+                    ]
+                    if has_paused:
+                        # Mantener el aviso de pausa (no sustituirlo por el aviso genérico de RAM crítica).
+                        msg = None
+                    elif running_protected:
+                        msg = (
+                            "La RAM está en nivel crítico, pero todas las instancias secundarias en ejecución están marcadas como protegidas; "
+                            "el watchdog no las pausará. El servidor principal no se toca. Libera RAM o desmarca una instancia como protegida."
+                        )
+                    else:
+                        msg = (
+                            "La RAM está en nivel crítico y no hay servidores secundarios en ejecución que se puedan pausar. "
+                            "El servidor principal no se toca; libera memoria o revisa Home Assistant."
+                        )
+                    if msg:
+                        with self._state_lock:
+                            already = bool(
+                                self._watchdog_alert
+                                and self._watchdog_alert.get("level") == "critical"
+                                and self._watchdog_alert.get("message") == msg
+                            )
+                        if not already:
+                            self._set_watchdog_alert("critical", "Aviso de RAM", msg)
+            return self.get_state()
+
+    def _watchdog_loop(self) -> None:
+        while not self._stop_event.is_set():
+            started = time.time()
+            try:
+                self.watchdog_tick()
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Error en watchdog de RAM: {exc}", flush=True)
+            elapsed = time.time() - started
+            self._stop_event.wait(max(0.5, WATCHDOG_INTERVAL - elapsed))
+
     # ----------------------------- bucles de fondo ------------------------
     def _monitor_loop(self) -> None:
         # Esperamos un poco antes del primer ciclo: main() ya hizo una carga inicial.
@@ -2691,6 +4042,7 @@ class MinecraftBridge:
         threading.Thread(target=self._monitor_loop, name="mc-monitor", daemon=True).start()
         threading.Thread(target=self._stats_loop, name="mc-stats", daemon=True).start()
         threading.Thread(target=self._playit_loop, name="playit-monitor", daemon=True).start()
+        threading.Thread(target=self._watchdog_loop, name="ram-watchdog", daemon=True).start()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -2925,6 +4277,30 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
             return
 
+        instance_routes = {
+            "/api/instances/estimate": lambda p: self.bridge.estimate_instance(p.get("worldId"), p.get("memoryGb")),
+            "/api/instances/create": lambda p: self.bridge.create_secondary(
+                p.get("worldId"), p.get("port"), p.get("memoryGb"), bool(p.get("protected")), bool(p.get("force"))
+            ),
+            "/api/instances/start": lambda p: self.bridge.start_secondary(p.get("id"), bool(p.get("force"))),
+            "/api/instances/stop": lambda p: self.bridge.stop_secondary(p.get("id")),
+            "/api/instances/update": lambda p: self.bridge.update_secondary(p.get("id"), p.get("memoryGb"), p.get("protected")),
+            "/api/instances/delete": lambda p: self.bridge.delete_secondary(p.get("id")),
+            "/api/instances/sync": lambda p: self.bridge.sync_secondary(p.get("id")),
+            "/api/instances/primary-memory": lambda p: self.bridge.set_primary_memory(p.get("memoryGb")),
+            "/api/watchdog/dismiss": lambda p: self.bridge.dismiss_watchdog_alert(),
+        }
+        if path in instance_routes:
+            try:
+                payload = self._read_json_body()
+                result = instance_routes[path](payload)
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state(), "result": result})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
         if path == "/api/action":
             try:
                 payload = self._read_json_body()
@@ -3003,6 +4379,7 @@ def main() -> None:
     # Primera carga síncrona (sin consultar versión aún) para servir estado real cuanto antes.
     try:
         bridge.refresh_state(force_files=True)
+        bridge._refresh_instances_runtime()
     except Exception as exc:
         print(f"[bloque-central] Carga inicial con errores: {exc}", flush=True)
     bridge.start_background()

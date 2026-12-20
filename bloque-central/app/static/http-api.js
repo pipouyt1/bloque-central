@@ -13,6 +13,9 @@
        POST api/server/profile
        GET  api/server-icon
        POST api/playit/restart
+       POST api/instances/estimate | create | start | stop | update | delete | sync
+       POST api/instances/primary-memory
+       POST api/watchdog/dismiss
    Al servirse dentro del add-on (ingress), las rutas relativas funcionan sin
    saber el token ni el prefijo del ingress.
    ========================================================================== */
@@ -166,6 +169,11 @@
       } : null;
       const worlds = s.worlds || {};
       const playit = s.playit || {};
+      const instances = s.instances || {};
+      const instancePrimary = instances.primary || {};
+      const instanceSettings = instances.settings || {};
+      const ram = s.ram || {};
+      const watchdog = s.watchdog || {};
 
       return JSON.stringify({
         server: {
@@ -206,6 +214,30 @@
           apiKeyOk: playit.apiKeyOk === undefined ? null : playit.apiKeyOk,
           apiError: playit.apiError || null,
           tunnels: (playit.tunnels || []).map((t) => `${t.id}|${t.name}|${t.domain}|${t.active}|${t.disabledReason || ''}|${t.localIp}|${t.localPort}|${t.proto}|${t.tunnelType}`),
+        },
+        instances: {
+          primary: `${instancePrimary.port || ''}|${instancePrimary.worldId || ''}|${instancePrimary.worldName || ''}|${instancePrimary.memoryGb || ''}|${instancePrimary.engine || ''}|${instancePrimary.modsCount || 0}|${instancePrimary.pluginsCount || 0}`,
+          items: (instances.items || []).map((i) => `${i.id}|${i.name}|${i.worldId}|${i.worldName}|${i.port}|${i.memoryGb}|${i.protected}|${i.pausedByWatchdog}|${i.state}|${i.running}|${i.oomKilled}|${i.exists}|${i.engine}|${i.pausedAt || ''}`),
+          primaryMemoryGb: instanceSettings.primaryMemoryGb === undefined ? null : instanceSettings.primaryMemoryGb,
+        },
+        ram: {
+          ok: Boolean(ram.ok),
+          level: ram.level || 'unknown',
+          totalGb: ram.totalGb === undefined ? null : ram.totalGb,
+          reserveHaGb: ram.reserveHaGb === undefined ? null : ram.reserveHaGb,
+          criticalThresholdGb: ram.criticalThresholdGb === undefined ? null : ram.criticalThresholdGb,
+          warningThresholdGb: ram.warningThresholdGb === undefined ? null : ram.warningThresholdGb,
+          swapTotalGb: ram.swapTotalGb === undefined ? null : ram.swapTotalGb,
+          source: ram.source || '',
+        },
+        watchdog: {
+          enabled: Boolean(watchdog.enabled),
+          reserveHaGb: watchdog.reserveHaGb === undefined ? null : watchdog.reserveHaGb,
+          criticalGb: watchdog.criticalGb === undefined ? null : watchdog.criticalGb,
+          criticalThresholdGb: watchdog.criticalThresholdGb === undefined ? null : watchdog.criticalThresholdGb,
+          warningThresholdGb: watchdog.warningThresholdGb === undefined ? null : watchdog.warningThresholdGb,
+          alert: watchdog.alert ? `${watchdog.alert.id}|${watchdog.alert.level}|${watchdog.alert.message}` : null,
+          lastAction: watchdog.lastAction ? `${watchdog.lastAction.at}|${watchdog.lastAction.type}|${watchdog.lastAction.instanceId}|${watchdog.lastAction.availableBeforeGb}` : null,
         },
         logs: (s.logs || []).map((l) => `${l.ts}|${l.level}|${l.text}`),
         meta: {
@@ -418,6 +450,52 @@
       const data = await this._request('playit/restart', { method: 'POST', body: JSON.stringify({}) });
       if (data && data.state) this._applyState(data.state, true);
       return true;
+    }
+
+    /* --------------------- multiinstancia + watchdog ---------------------- */
+    async _post(path, payload) {
+      const data = await this._request(path, { method: 'POST', body: JSON.stringify(payload || {}) });
+      if (data && data.state) this._applyState(data.state, true);
+      return data ? data.result : null;
+    }
+
+    async estimateInstance(worldId, memoryGb) {
+      const payload = { worldId: String(worldId ?? '') };
+      if (memoryGb !== undefined && memoryGb !== null && memoryGb !== '') payload.memoryGb = memoryGb;
+      const data = await this._request('instances/estimate', { method: 'POST', body: JSON.stringify(payload) });
+      return data ? data.result : null;
+    }
+
+    async createInstance(payload) {
+      return this._post('instances/create', payload);
+    }
+
+    async startInstance(id, force = false) {
+      return this._post('instances/start', { id: String(id ?? ''), force: Boolean(force) });
+    }
+
+    async stopInstance(id) {
+      return this._post('instances/stop', { id: String(id ?? '') });
+    }
+
+    async updateInstance(id, payload) {
+      return this._post('instances/update', { id: String(id ?? ''), ...(payload || {}) });
+    }
+
+    async deleteInstance(id) {
+      return this._post('instances/delete', { id: String(id ?? '') });
+    }
+
+    async syncInstance(id) {
+      return this._post('instances/sync', { id: String(id ?? '') });
+    }
+
+    async setPrimaryMemory(memoryGb) {
+      return this._post('instances/primary-memory', { memoryGb });
+    }
+
+    async dismissWatchdog() {
+      return this._post('watchdog/dismiss', {});
     }
 
     async updateServerProfile(payload, onStep) {

@@ -105,6 +105,7 @@
           items: [
             { id: 'principal', name: 'Mundo principal', createdAt: null, lastPlayedAt: null },
             { id: 'creativo', name: 'Mundo creativo', createdAt: isoAgo(86400 * 5), lastPlayedAt: isoAgo(86400 * 2) },
+            { id: 'aventura', name: 'Aventura en mods', createdAt: isoAgo(86400 * 3), lastPlayedAt: isoAgo(86400) },
           ],
         },
         playit: {
@@ -141,7 +142,68 @@
               region: '',
               source: 'agent',
             },
+            {
+              id: 'demo-tunnel-2',
+              name: 'Mundo creativo',
+              domain: 'creativo-demo.tun.ply.gg',
+              localIp: '127.0.0.1',
+              localPort: 25566,
+              proto: 'tcp',
+              tunnelType: 'minecraft-java',
+              active: true,
+              disabledReason: null,
+              firewallId: '',
+              region: '',
+              source: 'agent',
+            },
           ],
+        },
+        instances: {
+          primary: {
+            id: 'primary',
+            role: 'primary',
+            name: 'mc-server',
+            port: 25565,
+            worldId: 'principal',
+            worldName: 'Mundo principal',
+            memoryGb: 6,
+            protected: true,
+            engine: 'Paper',
+            engineType: 'PAPER',
+            modsCount: 0,
+            pluginsCount: 2,
+          },
+          items: [],
+          settings: { primaryMemoryGb: 6, primaryMemoryEditable: true, primaryBudgetOnly: true },
+        },
+        ram: {
+          ok: true,
+          totalGb: 11.53,
+          availableGb: 6.93,
+          usedGb: 4.6,
+          swapTotalGb: 3.8,
+          swapFreeGb: 3.6,
+          swapUsedPct: 5.3,
+          reserveHaGb: 2,
+          usableForMcGb: 4.93,
+          criticalThresholdGb: 1.0,
+          warningThresholdGb: 2.08,
+          level: 'ok',
+          sampledAt: isoAgo(1),
+          source: '/proc/meminfo',
+        },
+        watchdog: {
+          enabled: true,
+          criticalSamples: 0,
+          criticalNeeded: 3,
+          reserveHaGb: 2,
+          criticalGb: 1,
+          criticalThresholdGb: 1.0,
+          warningThresholdGb: 2.08,
+          lastAction: null,
+          alert: null,
+          primaryProtected: true,
+          note: 'El servidor principal siempre está protegido y nunca lo pausa el watchdog.',
         },
         logs: [
           { id: nextLogId++, ts: isoAgo(8050), level: 'info', text: 'Iniciando contenedor mc-server (itzg/minecraft-server)…' },
@@ -661,6 +723,265 @@
     }
 
     /* ----------------------------------------------------------------------
+       Multiinstancia + watchdog de RAM (simulación para la demo)
+       ---------------------------------------------------------------------- */
+
+    _ramRiskMessage() {
+      return 'Aviso de RAM, Este servidor **NO** tiene la suficiente ram para correr este servidor secundario, al correrlo pones tus mundos, servidor, y HA en riesgo, SOLO has esto si estas seguro que no te pasaras del limite';
+    }
+
+    _estimateMock(worldId, memoryGb, worldSizeGb = 0.05) {
+      const existing = this.state.instances.items.find((i) => i.worldId === worldId);
+      const world = this.state.worlds.items.find((w) => w.id === worldId) || (existing ? { id: worldId, name: existing.worldName || existing.name } : null);
+      if (!world || worldId === this.state.worlds.activeId) {
+        throw new Error('Ese mundo no está disponible en el almacén para una instancia secundaria.');
+      }
+      const primary = this.state.instances.primary;
+      const engineLabel = primary.engine || 'Paper';
+      const mods = Number(primary.modsCount) || 0;
+      const plugins = Number(primary.pluginsCount) || 0;
+      const isForge = /forge/i.test(engineLabel);
+      const isModded = isForge || /fabric|quilt/i.test(engineLabel);
+      const base = isForge ? 1.8 : 1.3;
+      const addons = isModded ? mods * 0.09 : plugins * 0.04;
+      const addonsLabel = isModded ? `${mods} mods × 0,09 GB` : `${plugins} plugins × 0,04 GB`;
+      const worldExtra = Math.max(0.2, Math.min(0.6, 0.2 + Number(worldSizeGb) * 0.05));
+      const heap = Math.round((base + addons + worldExtra) * 100) / 100;
+      const native = Math.round((0.6 + 0.18 * heap) * 100) / 100;
+      const estimated = Math.round((heap + native) * 100) / 100;
+      const suggested = Math.max(0.5, Math.ceil(estimated * 2) / 2);
+      let assigned = memoryGb === undefined || memoryGb === null || memoryGb === '' ? suggested : Number(memoryGb);
+      if (!Number.isFinite(assigned) || assigned <= 0) assigned = suggested;
+      assigned = Math.max(0.5, Math.min(64, Math.round(assigned * 2) / 2));
+      const maxReserved = Math.round((assigned + (0.6 + 0.18 * assigned)) * 100) / 100;
+      const estimate = {
+        engineLabel,
+        engineType: primary.engineType || 'PAPER',
+        baseGb: base,
+        addonsGb: Math.round(addons * 100) / 100,
+        addonsLabel,
+        modsCount: mods,
+        pluginsCount: plugins,
+        worldSizeGb: Number(worldSizeGb),
+        worldExtraGb: Math.round(worldExtra * 100) / 100,
+        heapGb: heap,
+        nativeOverheadGb: native,
+        estimatedGb: estimated,
+        rangeLowGb: Math.round(estimated * 0.85 * 100) / 100,
+        rangeHighGb: Math.round(estimated * 1.25 * 100) / 100,
+        suggestedMemoryGb: suggested,
+        assignedMemoryGb: assigned,
+        maxReservedGb: maxReserved,
+        containerLimitGb: Math.round((maxReserved + 0.25) * 100) / 100,
+      };
+      const ram = this.state.ram;
+      const usable = Math.max(0, Math.round((ram.availableGb - ram.reserveHaGb) * 100) / 100);
+      const margin = Math.round((usable - maxReserved) * 100) / 100;
+      let risk;
+      if (estimated > usable || assigned > usable) {
+        risk = {
+          level: 'risk',
+          title: 'Aviso de RAM',
+          message: this._ramRiskMessage(),
+          usableGb: usable,
+          marginGb: margin,
+          estimatedGb: estimated,
+          assignedMemoryGb: assigned,
+          maxReservedGb: maxReserved,
+          availableGb: ram.availableGb,
+          reserveGb: ram.reserveHaGb,
+        };
+      } else if (maxReserved > usable) {
+        risk = {
+          level: 'caution',
+          title: 'RAM justa',
+          message: `Cabe justo: el estimado (${estimated.toFixed(1)} GB) cabe en lo disponible para Minecraft (${usable.toFixed(1)} GB), pero el máximo reservado (${maxReserved.toFixed(1)} GB) lo supera. Si el servidor usa toda su heap podría faltar RAM; considera bajar la RAM asignada.`,
+          usableGb: usable,
+          marginGb: margin,
+          estimatedGb: estimated,
+          assignedMemoryGb: assigned,
+          maxReservedGb: maxReserved,
+          availableGb: ram.availableGb,
+          reserveGb: ram.reserveHaGb,
+        };
+      } else {
+        risk = {
+          level: 'ok',
+          title: 'RAM suficiente',
+          message: `RAM suficiente: estimado ${estimated.toFixed(1)} GB (máx. ${maxReserved.toFixed(1)} GB), disponible para Minecraft ${usable.toFixed(1)} GB, margen ${margin.toFixed(1)} GB.`,
+          usableGb: usable,
+          marginGb: margin,
+          estimatedGb: estimated,
+          assignedMemoryGb: assigned,
+          maxReservedGb: maxReserved,
+          availableGb: ram.availableGb,
+          reserveGb: ram.reserveHaGb,
+        };
+      }
+      const usedPorts = new Set([25565, ...this.state.instances.items.map((i) => i.port)]);
+      let suggestedPort = 25566;
+      while (usedPorts.has(suggestedPort)) suggestedPort += 1;
+      return { worldId, worldName: world.name, worldSizeGb, estimate, ram: clone(ram), risk, suggestedPort };
+    }
+
+    async estimateInstance(worldId, memoryGb) {
+      await delay(120);
+      return clone(this._estimateMock(String(worldId ?? ''), memoryGb));
+    }
+
+    async createInstance(payload = {}) {
+      await delay(350);
+      const worldId = String(payload.worldId ?? '');
+      const info = this._estimateMock(worldId, payload.memoryGb);
+      const id = worldId;
+      let port = payload.port === undefined || payload.port === null || payload.port === '' ? info.suggestedPort : Number(payload.port);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Puerto inválido: usa un número entre 1024 y 65535.');
+      const usedPorts = new Set([25565, ...this.state.instances.items.map((i) => i.port)]);
+      if (usedPorts.has(port)) throw new Error(`El puerto ${port} ya está en uso por otra instancia o por el servidor principal.`);
+      if (this.state.instances.items.some((i) => i.id === id)) throw new Error('Ese mundo ya está asignado a una instancia secundaria.');
+      if (info.risk.level === 'risk' && !payload.force) throw new Error(info.risk.message);
+      const world = this.state.worlds.items.find((w) => w.id === worldId);
+      const now = new Date().toISOString();
+      const item = {
+        id,
+        name: info.worldName,
+        worldId,
+        worldName: info.worldName,
+        worldMeta: { createdAt: world ? world.createdAt : null, lastPlayedAt: world ? world.lastPlayedAt : null },
+        port,
+        memoryGb: info.estimate.assignedMemoryGb,
+        protected: Boolean(payload.protected),
+        createdAt: now,
+        startedAt: now,
+        pausedByWatchdog: false,
+        pausedAt: null,
+        pauseReason: null,
+        containerName: `bc-secondary-${id}`,
+        engine: info.estimate.engineLabel,
+        engineType: info.estimate.engineType,
+        state: 'running',
+        running: true,
+        status: 'running',
+        memUsageGb: Math.round(info.estimate.estimatedGb * 0.72 * 10) / 10,
+        containerLimitGb: info.estimate.containerLimitGb,
+        oomKilled: false,
+        exists: true,
+        role: 'secondary',
+      };
+      this.state.instances.items.push(item);
+      this.state.worlds.items = this.state.worlds.items.filter((w) => w.id !== worldId);
+      if (info.risk.level === 'risk') {
+        this._log('warn', `Instancia secundaria «${item.name}» iniciada con riesgo de RAM (forzado por el usuario). ${this._ramRiskMessage()}`);
+      } else {
+        this._log('warn', `Instancia secundaria «${item.name}» creada en el puerto ${port} (RAM asignada ${item.memoryGb} GB, estimado ${info.estimate.estimatedGb} GB).`);
+      }
+      this._emit();
+      return {};
+    }
+
+    async startInstance(id, force = false) {
+      await delay(350);
+      const item = this.state.instances.items.find((i) => i.id === String(id ?? ''));
+      if (!item) throw new Error('La instancia secundaria no existe.');
+      if (item.running) throw new Error('La instancia secundaria ya está en ejecución.');
+      const info = this._estimateMock(item.worldId, item.memoryGb);
+      if (info.risk.level === 'risk' && !force) throw new Error(info.risk.message);
+      item.running = true;
+      item.state = 'running';
+      item.status = 'running';
+      item.pausedByWatchdog = false;
+      item.pausedAt = null;
+      item.pauseReason = null;
+      item.startedAt = new Date().toISOString();
+      item.memUsageGb = Math.round(info.estimate.estimatedGb * 0.72 * 10) / 10;
+      if (this.state.watchdog.alert && this.state.watchdog.alert.instanceId === item.id) this.state.watchdog.alert = null;
+      this._log(info.risk.level === 'risk' ? 'warn' : 'info', info.risk.level === 'risk'
+        ? `Instancia «${item.name}» iniciada con riesgo de RAM (forzado por el usuario). ${this._ramRiskMessage()}`
+        : `Instancia secundaria «${item.name}» iniciada en el puerto ${item.port} (RAM asignada ${item.memoryGb} GB).`);
+      this._emit();
+      return {};
+    }
+
+    async stopInstance(id) {
+      await delay(250);
+      const item = this.state.instances.items.find((i) => i.id === String(id ?? ''));
+      if (!item) throw new Error('La instancia secundaria no existe.');
+      item.running = false;
+      item.state = 'stopped';
+      item.status = 'exited';
+      item.memUsageGb = 0;
+      item.pausedByWatchdog = false;
+      item.pausedAt = null;
+      item.pauseReason = null;
+      this._log('info', `Instancia secundaria «${item.name}» detenida.`);
+      this._emit();
+      return {};
+    }
+
+    async updateInstance(id, payload = {}) {
+      await delay(180);
+      const item = this.state.instances.items.find((i) => i.id === String(id ?? ''));
+      if (!item) throw new Error('La instancia secundaria no existe.');
+      if (payload.memoryGb !== undefined && payload.memoryGb !== null && payload.memoryGb !== '') {
+        if (item.running) throw new Error('Detén la instancia secundaria para cambiar su RAM asignada.');
+        const memory = Math.round(Number(payload.memoryGb) * 2) / 2;
+        if (!Number.isFinite(memory) || memory < 0.5 || memory > 64) throw new Error('La RAM asignada debe estar entre 0.5 y 64 GB.');
+        item.memoryGb = memory;
+      }
+      if (payload.protected !== undefined) item.protected = Boolean(payload.protected);
+      this._log('info', `Instancia secundaria «${item.name}» actualizada (RAM ${item.memoryGb} GB, protegida: ${item.protected ? 'sí' : 'no'}).`);
+      this._emit();
+      return {};
+    }
+
+    async deleteInstance(id) {
+      await delay(350);
+      const item = this.state.instances.items.find((i) => i.id === String(id ?? ''));
+      if (!item) throw new Error('La instancia secundaria no existe.');
+      this.state.instances.items = this.state.instances.items.filter((i) => i.id !== item.id);
+      if (!this.state.worlds.items.some((w) => w.id === item.id)) {
+        this.state.worlds.items.push({
+          id: item.id,
+          name: item.worldName || item.name,
+          createdAt: item.worldMeta ? item.worldMeta.createdAt : null,
+          lastPlayedAt: new Date().toISOString(),
+        });
+      }
+      if (this.state.watchdog.alert && this.state.watchdog.alert.instanceId === item.id) this.state.watchdog.alert = null;
+      this._log('info', `Instancia secundaria «${item.name}» eliminada; el mundo volvió al almacén.`);
+      this._emit();
+      return {};
+    }
+
+    async syncInstance(id) {
+      await delay(250);
+      const item = this.state.instances.items.find((i) => i.id === String(id ?? ''));
+      if (!item) throw new Error('La instancia secundaria no existe.');
+      if (item.running) throw new Error('Detén la instancia secundaria para sincronizar mods y configuración.');
+      this._log('info', `Instancia secundaria «${item.name}» sincronizada desde el servidor principal (mods/, config/).`);
+      this._emit();
+      return { copied: ['mods/', 'plugins/', 'config/'] };
+    }
+
+    async setPrimaryMemory(memoryGb) {
+      await delay(150);
+      const memory = Math.round(Number(memoryGb) * 2) / 2;
+      if (!Number.isFinite(memory) || memory < 0.5 || memory > 64) throw new Error('La RAM del servidor principal debe estar entre 0.5 y 64 GB.');
+      this.state.instances.settings.primaryMemoryGb = memory;
+      this.state.instances.primary.memoryGb = memory;
+      this._log('info', `Presupuesto declarado del servidor principal actualizado a ${memory.toFixed(1)} GB (valor mostrado en el panel).`);
+      this._emit();
+      return {};
+    }
+
+    async dismissWatchdog() {
+      await delay(100);
+      this.state.watchdog.alert = null;
+      this._emit();
+      return {};
+    }
+
+    /* ----------------------------------------------------------------------
        Métricas "en vivo" (app.js las actualiza cada 2 s sin re-renderizar todo)
        ---------------------------------------------------------------------- */
 
@@ -678,6 +999,15 @@
         player.sessionSeconds += 2;
       }
       if (s.playit && s.playit.agentRunning) s.playit.uptimeSeconds += 2;
+      if (s.instances && Array.isArray(s.instances.items)) {
+        for (const item of s.instances.items) {
+          if (item.running) {
+            const current = Number(item.memUsageGb) || 1.5;
+            const limit = Math.max(1.5, Number(item.containerLimitGb || 3) * 0.8);
+            item.memUsageGb = Math.round(Math.min(limit, Math.max(1.1, current + (Math.random() - 0.5) * 0.08)) * 10) / 10;
+          }
+        }
+      }
       return this.getState();
     }
 

@@ -12,6 +12,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 - **Jugadores**: lista de conectados, administradores OP (dar OP por nombre o quitar con confirmación) y lista blanca (activar/desactivar, añadir y quitar).
 - **Mundo**: hora del mundo (`time set`), clima (`weather`) y dificultad (`difficulty`) con descripciones.
 - **Mundos**: biblioteca de mundos guardados: crear mundos nuevos (semilla aleatoria), alternar entre ellos y borrar los que no estén activos (con confirmación escribiendo el nombre); el servidor guarda el mundo actual, se reinicia con el elegido y los jugadores se reconectan.
+- **Instancias y watchdog de RAM**: crea servidores secundarios (un contenedor por mundo, puertos `25566+`), con estimado de RAM antes de crearlos, aviso de riesgo, y watchdog que pausa la secundaria más reciente si la RAM del host se acerca al límite (nunca el servidor principal). Los túneles de playit.gg se enrutan por su `local_port`.
 - **Consola**: salida en vivo con los logs reales del contenedor y ejecución de comandos con **allowlist**: `list`, `tps`, `save-all`, `time set …`, `difficulty …`, `weather …`, `say …`, `op …`, `deop …`, `whitelist …`. Comandos como `stop` se rechazan.
 - **Reiniciar**: confirmación, modal con progreso (`save-all` → `stop` → Docker levanta de nuevo el contenedor → espera a que RCON responda) y reconexión de jugadores.
 - **Modo demo local**: si abres `bloque-central/app/static/index.html` como archivo, el panel funciona con datos simulados y sin backend.
@@ -52,6 +53,9 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 | `data_dir` | `/share/servidor` | Carpeta de datos de Minecraft tal como la ve el add-on (el add-on monta `/share`). Solo se usa para la gestión de varios mundos |
 | `playit_container` | `playit-agent` | Nombre del contenedor Docker del agente de playit.gg |
 | `playit_api_key` | *(vacío)* | API key de cuenta de playit.gg (opcional, campo tipo contraseña). Se usa para intentar leer `/tunnels/list`; si la key no tiene permiso, el panel lo avisa y sigue usando los datos del agente |
+| `watchdog_enabled` | `true` | Activa la pausa automática de instancias secundarias cuando la RAM del host está en nivel crítico |
+| `ha_reserve_gb` | `2.0` | RAM (GB) que se reserva para Home Assistant al calcular la RAM utilizable para Minecraft |
+| `watchdog_critical_gb` | `1.0` | Umbral crítico (GB disponibles en el host) para que el watchdog pause la instancia secundaria más reciente; el umbral efectivo es `max(valor, 6 % de la RAM total)` |
 
 ## Qué hace en modo real
 
@@ -76,7 +80,7 @@ La pestaña **Playit** del panel muestra el estado del túnel público y permite
 - **Resumen**: si hay un túnel activo con dominio, aparece un chip con la dirección pública `.ply.gg` que se copia con un clic.
 - **Privacidad**: ni `SECRET_KEY` ni `playit_api_key` se envían al navegador, no aparecen en `/api/state` ni en los logs. La clave del agente solo se usa en la cabecera de la petición al API de playit.gg; la API key de cuenta solo se guarda en las opciones del add-on.
 - **Refresco**: se consulta cada 15 s en segundo plano, sin bloquear el resto del panel. Si el contenedor no existe o la red falla, se muestra un aviso y el resto del panel sigue funcionando.
-- **Qué no hace (todavía)**: no crea ni borra túneles, no edita firewalls y no inicia/detiene el agente (solo lo reinicia). Esto es monitorización + copiar dominio + reinicio local.
+- **Qué no hace (todavía)**: no crea ni borra túneles, no edita firewalls, no cambia el `local_port` de un túnel y no inicia/detiene el agente (solo lo reinicia). Esto es monitorización + copiar dominio + reinicio local. El enrutado hacia instancias secundarias se hace por `local_port` (ver sección de instancias).
 
 ## Perfil del servidor (descripción e icono)
 
@@ -100,6 +104,18 @@ La pestaña **Mundos** del panel permite tener varios mundos guardados en el mis
 - **Límites**: hasta 24 mundos. Solo hay un mundo activo a la vez.
 - **Importante**: los mods, plugins, configuraciones y ajustes del servidor son globales; al alternar solo cambian las carpetas del mundo. Los mundos nuevos se crean con la configuración actual (dificultad, modo de juego, etc.). Haz copia de seguridad antes de cambiar de motor o de versión.
 
+## Instancias secundarias y watchdog de RAM
+
+La pestaña **Instancias** permite tener varios mundos en línea a la vez, cada uno en su propio contenedor Docker:
+
+- **Instancia principal**: `mc-server` (puerto `25565`), la que ya tienes. El watchdog nunca la pausa ni la modifica. En el panel se puede editar su RAM declarada como presupuesto informativo; la RAM real se ajusta con `MEMORY` en el contenedor.
+- **Instancias secundarias**: contenedores `bc-secondary-<id>` con la misma imagen (`itzg/minecraft-server`), motor (`TYPE`/`VERSION`) y mods/plugins que el principal. Cada una usa un mundo guardado inactivo (se elige al crearla), un puerto local (`25566`, `25567`…), su propia contraseña RCON y un límite de memoria Docker (`Memory`/`MemorySwap`) acorde a la RAM asignada.
+- **Datos**: cada secundaria guarda su mundo y archivos en `/share/mc-instances/<id>/data` (el add-on traduce la ruta a la vista por el daemon de Docker). Al crearla se copian mods, plugins y configuración del principal; el mundo elegido se mueve del almacén a la instancia. Al eliminarla, el mundo vuelve al almacén de mundos. Con la instancia detenida se puede pulsar **Sincronizar mods** para volver a copiar `mods/`, `plugins/`, `config/` y los archivos de configuración sin tocar el mundo. La RAM asignada se edita con la instancia detenida; las marcadas como **protegidas** se saltan en la pausa automática.
+- **Túneles de playit.gg**: el enrutado es por `local_port`: `25565` va a la instancia principal (mundo activo) y `25566`, `25567`… a las secundarias. La API pública de playit.gg no permite cambiar `local_port`, así que el puerto destino de cada túnel se edita en el panel de playit.gg; el add-on detecta el cambio en menos de 15 s y muestra a qué instancia va cada túnel. Si un túnel apunta a un puerto sin instancia, aparece un aviso con botón para crear una instancia en ese puerto.
+- **Estimado de RAM**: al crear una instancia (o al editar su RAM) se muestra un desglose con la base del motor, coste de mods/plugins, factor del mundo, overhead de la JVM, rango estimado, máximo reservado, RAM utilizable (`MemAvailable − ha_reserve_gb`) y margen. El semáforo puede ser verde, ámbar (cabe justo) o rojo. En rojo se muestra el aviso de riesgo, la creación queda bloqueada hasta marcar la casilla de confirmación y el backend también rechaza la petición si no se confirma.
+- **Watchdog**: hilo en segundo plano cada 2 s que lee `/proc/meminfo` del host (`MemTotal`, `MemAvailable`, swap). Aviso por debajo de `max(crítico + 0,75 GB, 18 % de la RAM total)`; crítico por debajo de `max(watchdog_critical_gb, 6 % de la RAM total)` durante 3 muestras seguidas. En crítico guarda y detiene de forma ordenada (`save-all` → `stop` por RCON → `docker stop` → `docker kill`) la **secundaria más reciente no protegida** (nunca la principal), la deja en estado **Pausada por RAM** y muestra un aviso persistente en el panel y en la actividad reciente. No se reanuda sola: hay que pulsar **Reanudar**, que vuelve a calcular el riesgo. Si Docker marca una secundaria como `OOMKilled`, se registra como evento.
+- **Datos persistentes**: las definiciones de instancias se guardan en `bloque-central/instances.json` (dentro de `data_dir`).
+
 ## Compatibilidad con Forge / NeoForge
 
 El panel también funciona si cambias el motor de Paper a **Forge** o **NeoForge** (por ejemplo `TYPE=FORGE` o `TYPE=NEOFORGE` en `itzg/minecraft-server`):
@@ -122,6 +138,7 @@ Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true
 - No se imprime ni se expone la contraseña de RCON: los comandos se ejecutan con `rcon-cli` dentro del contenedor de Minecraft.
 - Las claves de playit.gg (`SECRET_KEY` del agente y `playit_api_key` opcional) nunca se devuelven al navegador ni se escriben en logs; solo se usan en el backend para consultar la API de playit.gg con operaciones de lectura.
 - La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
+- El add-on solo crea, detiene o elimina contenedores con prefijo `bc-secondary-` y etiquetas `bloque-central.managed=true` / `bloque-central.role=secondary`; nunca detiene ni modifica `homeassistant`, `mc-server` ni `playit-agent` (salvo el reinicio explícito de `playit-agent`). Las contraseñas RCON de las secundarias se generan aleatoriamente y no salen del contenedor.
 
 ## Solución de problemas
 
@@ -162,7 +179,7 @@ bloque-central/
 
 - Abre `bloque-central/app/static/index.html` en un navegador para ver la demo con datos simulados.
 - El backend usa solo la librería estándar de Python 3.12: `DockerClient` habla por `/var/run/docker.sock` y el panel se sirve con `ThreadingHTTPServer`.
-- Endpoints: `GET api/health`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`.
+- Endpoints: `GET api/health`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`, `POST api/instances/estimate`, `POST api/instances/create`, `POST api/instances/start`, `POST api/instances/stop`, `POST api/instances/update`, `POST api/instances/delete`, `POST api/instances/sync`, `POST api/instances/primary-memory`, `POST api/watchdog/dismiss`.
 
 ## Licencia
 

@@ -103,6 +103,11 @@
           <svg class="icon"><use href="#i-layers"></use></svg>
           <span>Mundos</span>
         </button>
+        <button type="button" class="nav-btn" data-action="nav" data-view="instances">
+          <svg class="icon"><use href="#i-server"></use></svg>
+          <span>Instancias</span>
+          <span class="nav-badge nav-badge-alert" id="nav-instances-badge" hidden>0</span>
+        </button>
         <button type="button" class="nav-btn" data-action="nav" data-view="playit">
           <svg class="icon"><use href="#i-wifi"></use></svg>
           <span>Playit</span>
@@ -163,10 +168,12 @@
       </header>
 
       <main class="main" id="main">
+        <div id="ram-banner-root"></div>
         <section class="view active" id="view-overview" data-view-panel="overview"></section>
         <section class="view" id="view-players" data-view-panel="players" hidden></section>
         <section class="view" id="view-world" data-view-panel="world" hidden></section>
         <section class="view" id="view-worlds" data-view-panel="worlds" hidden></section>
+        <section class="view" id="view-instances" data-view-panel="instances" hidden></section>
         <section class="view" id="view-playit" data-view-panel="playit" hidden></section>
         <section class="view" id="view-console" data-view-panel="console" hidden></section>
       </main>
