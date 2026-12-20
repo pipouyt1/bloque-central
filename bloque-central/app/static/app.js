@@ -110,6 +110,26 @@
     { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
   ];
 
+  const PROFILE_FALLBACK_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'apply', label: 'Aplicando descripción e icono', detail: 'Editando server.properties y server-icon.png' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando que RCON responda' },
+  ];
+
+  const SERVER_ICON_FALLBACK_SVG = `<svg viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true">
+    <rect x="4" y="7" width="24" height="19" fill="#8a5a34"/>
+    <rect x="4" y="7" width="24" height="8" fill="#67c84a"/>
+    <rect x="4" y="15" width="6" height="4" fill="#67c84a"/>
+    <rect x="17" y="15" width="5" height="4" fill="#67c84a"/>
+    <rect x="27" y="15" width="1" height="3" fill="#67c84a"/>
+    <rect x="4" y="7" width="24" height="2" fill="#8be66b"/>
+    <rect x="9" y="20" width="5" height="4" fill="#6f4627"/>
+    <rect x="20" y="18" width="4" height="4" fill="#9a683f"/>
+    <rect x="14" y="24" width="4" height="2" fill="#6f4627"/>
+    <rect x="25" y="22" width="3" height="3" fill="#75502e"/>
+  </svg>`;
+
   /* ------------------------------------------------------------------------
      Estado de la interfaz
      ------------------------------------------------------------------------ */
@@ -215,6 +235,27 @@
     const active = getActiveWorld(s);
     if (active) return active.name;
     return (s && s.world && s.world.name) || 'world';
+  }
+
+  function stripMinecraftColors(text) {
+    return String(text ?? '').replace(/§[0-9a-fk-orx]/gi, '');
+  }
+
+  function motdDisplay(motd) {
+    return stripMinecraftColors(String(motd ?? '').replace(/\r/g, ''))
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join(' · ');
+  }
+
+  function serverIconMarkup(s, sizeClass = '') {
+    const url = s && s.server ? s.server.iconUrl : null;
+    const cls = `server-icon${sizeClass ? ` ${sizeClass}` : ''}`;
+    if (url) {
+      return `<span class="${cls}"><img src="${escapeHtml(url)}" alt="Icono del servidor" loading="lazy" /></span>`;
+    }
+    return `<span class="${cls} is-fallback" aria-hidden="true">${SERVER_ICON_FALLBACK_SVG}</span>`;
   }
 
   function isDemoState(s) {
@@ -806,6 +847,225 @@
     });
   }
 
+  function runProfileUpdateFlow(payload) {
+    runProgressFlow({
+      runningTitle: 'Aplicando cambios del servidor…',
+      subtitle: 'Se reiniciará el servidor para aplicar la nueva descripción y el icono. Los jugadores podrán reconectarse en unos segundos.',
+      successTitle: 'Perfil actualizado',
+      successSubtitle: 'La descripción y el icono ya están aplicados. El servidor está en línea de nuevo.',
+      successNote: 'Cambios aplicados.',
+      errorTitle: 'No se pudo actualizar el perfil',
+      successToast: 'Perfil del servidor actualizado',
+      errorToast: 'No se pudo actualizar el perfil del servidor',
+      fallbackSteps: PROFILE_FALLBACK_STEPS,
+      execute: (onStep) => api.updateServerProfile(payload, onStep),
+    });
+  }
+
+  function resizeImageFileToPng(file, size = 64) {
+    return new Promise((resolve, reject) => {
+      if (!file || !/^image\/(png|jpeg|webp)$/i.test(file.type || '')) {
+        reject(new Error('Formato no soportado. Usa una imagen PNG, JPG o WebP.'));
+        return;
+      }
+      if (file.size > 8 * 1024 * 1024) {
+        reject(new Error('La imagen es demasiado grande (máximo 8 MB).'));
+        return;
+      }
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const width = img.naturalWidth || img.width;
+          const height = img.naturalHeight || img.height;
+          if (!width || !height) throw new Error('La imagen no es válida.');
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('No se pudo procesar la imagen.');
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          const side = Math.min(width, height);
+          const sx = Math.floor((width - side) / 2);
+          const sy = Math.floor((height - side) / 2);
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+          const dataUrl = canvas.toDataURL('image/png');
+          URL.revokeObjectURL(objectUrl);
+          resolve(dataUrl);
+        } catch (err) {
+          URL.revokeObjectURL(objectUrl);
+          reject(err instanceof Error ? err : new Error('No se pudo procesar la imagen.'));
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('No se pudo leer la imagen.'));
+      };
+      img.src = objectUrl;
+    });
+  }
+
+  function openEditServerModal() {
+    if (!ui.state || ui.state.server.state !== 'online') return;
+    const s = ui.state;
+    const currentIcon = s.server.iconUrl || null;
+    let iconChange = { type: 'keep', dataUrl: null };
+
+    const normalizeDraft = (value) => {
+      const lines = String(value ?? '').replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim());
+      while (lines.length && !lines[0]) lines.shift();
+      while (lines.length && !lines[lines.length - 1]) lines.pop();
+      return lines.join('\n');
+    };
+    const initialMotd = normalizeDraft(s.server.motd || '');
+    const iconPreviewInner = (url) => (url
+      ? `<img src="${escapeHtml(url)}" alt="Vista previa del icono del servidor" />`
+      : SERVER_ICON_FALLBACK_SVG);
+
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="profile-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-green">${icon('image')}</div>
+          <h3 id="profile-title">Perfil del servidor</h3>
+          <p>Cambia la descripción que ven los jugadores en la lista de servidores y el icono del servidor. Al guardar, el servidor se reiniciará para aplicar los cambios.</p>
+          <form class="modal-form" id="server-profile-form" novalidate autocomplete="off">
+            <label class="form-label" for="motd-input">Descripción del servidor (MOTD)</label>
+            <textarea class="textarea" id="motd-input" rows="2" maxlength="122" placeholder="Escribe una descripción para tu servidor" spellcheck="false">${escapeHtml(initialMotd)}</textarea>
+            <div class="char-count" id="motd-count"></div>
+            <p class="form-hint">Hasta 2 líneas de 60 caracteres. Puedes usar códigos de color de Minecraft con <code>§</code> (por ejemplo <code>§aVerde</code>).</p>
+
+            <div class="profile-icon-row">
+              <div class="profile-icon-preview" id="profile-icon-preview">${iconPreviewInner(currentIcon)}</div>
+              <div class="profile-icon-controls">
+                <span class="form-label">Icono del servidor</span>
+                <div class="profile-icon-buttons">
+                  <button type="button" class="btn btn-ghost btn-sm" id="profile-icon-pick">${icon('upload')} Elegir imagen</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="profile-icon-remove">${icon('trash')} Quitar icono</button>
+                </div>
+                <input type="file" id="profile-icon-input" accept="image/png,image/jpeg,image/webp" hidden />
+                <p class="form-hint" id="profile-icon-status">PNG, JPG o WebP. Se recorta en cuadrado y se guarda como 64×64 (<code>server-icon.png</code>).</p>
+              </div>
+            </div>
+
+            <p class="form-error" id="server-profile-error" role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-primary" id="profile-save-btn">${icon('check')} Guardar y aplicar</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#server-profile-form', root);
+    const motdInput = $('#motd-input', root);
+    const motdCount = $('#motd-count', root);
+    const error = $('#server-profile-error', root);
+    const preview = $('#profile-icon-preview', root);
+    const pickBtn = $('#profile-icon-pick', root);
+    const removeBtn = $('#profile-icon-remove', root);
+    const fileInput = $('#profile-icon-input', root);
+    const status = $('#profile-icon-status', root);
+
+    if (motdInput && document.contains(motdInput)) motdInput.focus({ preventScroll: true });
+
+    const showError = (message) => {
+      error.textContent = message;
+      error.hidden = false;
+    };
+    const updateCount = () => {
+      const len = motdInput.value.replace(/\r/g, '').length;
+      motdCount.textContent = `${len} / 120`;
+      motdCount.classList.toggle('is-near', len > 108);
+    };
+    const updateButtons = () => {
+      const noIconNow = iconChange.type === 'remove' || (iconChange.type === 'keep' && !currentIcon);
+      removeBtn.disabled = noIconNow;
+    };
+
+    updateCount();
+    updateButtons();
+
+    motdInput.addEventListener('input', () => {
+      updateCount();
+      error.hidden = true;
+    });
+
+    pickBtn.addEventListener('click', () => {
+      if (!pickBtn.disabled) fileInput.click();
+    });
+
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      fileInput.value = '';
+      if (!file) return;
+      error.hidden = true;
+      pickBtn.disabled = true;
+      status.textContent = 'Procesando imagen…';
+      try {
+        const dataUrl = await resizeImageFileToPng(file, 64);
+        iconChange = { type: 'write', dataUrl };
+        preview.innerHTML = iconPreviewInner(dataUrl);
+        status.textContent = `${file.name} · se guardará como icono de 64×64.`;
+      } catch (err) {
+        showError(err && err.message ? err.message : 'No se pudo procesar la imagen.');
+        status.textContent = 'PNG, JPG o WebP. Se recorta en cuadrado y se guarda como 64×64 (server-icon.png).';
+      } finally {
+        pickBtn.disabled = false;
+        updateButtons();
+      }
+    });
+
+    removeBtn.addEventListener('click', () => {
+      if (removeBtn.disabled) return;
+      iconChange = { type: 'remove', dataUrl: null };
+      preview.innerHTML = iconPreviewInner(null);
+      status.textContent = 'Se quitará el icono del servidor al guardar.';
+      error.hidden = true;
+      updateButtons();
+    });
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const raw = motdInput.value.replace(/\r\n?/g, '\n');
+      const lines = raw.split('\n').map((line) => line.trim());
+      while (lines.length && !lines[0]) lines.shift();
+      while (lines.length && !lines[lines.length - 1]) lines.pop();
+      if (!lines.length) {
+        showError('Escribe una descripción para el servidor.');
+        motdInput.focus();
+        return;
+      }
+      if (lines.length > 2) {
+        showError('La descripción admite como máximo 2 líneas.');
+        motdInput.focus();
+        return;
+      }
+      if (lines.some((line) => line.length > 60)) {
+        showError('Cada línea puede tener como máximo 60 caracteres.');
+        motdInput.focus();
+        return;
+      }
+      const motd = lines.join('\n');
+      const motdChanged = motd !== initialMotd;
+      const iconChanged = iconChange.type !== 'keep';
+      if (!motdChanged && !iconChanged) {
+        closeModal();
+        showToast('No hay cambios que guardar.', 'info');
+        return;
+      }
+      const payload = {
+        motd,
+        removeIcon: iconChange.type === 'remove',
+        iconBase64: iconChange.type === 'write' ? iconChange.dataUrl.split(',')[1] : null,
+      };
+      closeModal();
+      runProfileUpdateFlow(payload);
+    });
+  }
+
   function handleToggleOp(rawName) {
     const name = String(rawName || '');
     if (!name || !ui.state) return;
@@ -969,7 +1229,7 @@
     const uptimeText = formatDuration(s.server.uptimeSeconds);
 
     const heroTitle = online ? 'Tu servidor está en línea' : st.busy ? (s.server.state === 'restarting' ? 'Reiniciando el servidor…' : 'Levantando el servidor…') : 'El servidor está detenido';
-    const subtitleParts = [s.server.motd, s.server.version, s.server.runtime]
+    const subtitleParts = [motdDisplay(s.server.motd), s.server.version, s.server.runtime]
       .filter((part) => part !== null && part !== undefined && String(part).trim() !== '')
       .map((part) => escapeHtml(String(part)));
     const heroSub = online
@@ -998,11 +1258,16 @@
     return `
       <section class="card hero">
         <div class="hero-content">
-          <div class="hero-eyebrow ${st.hero}">
-            <span class="pulse-dot"></span>
-            <span>${escapeHtml(st.label)}</span>
+          <div class="hero-title-row">
+            ${serverIconMarkup(s, 'icon-lg')}
+            <div class="hero-title-text">
+              <div class="hero-eyebrow ${st.hero}">
+                <span class="pulse-dot"></span>
+                <span>${escapeHtml(st.label)}</span>
+              </div>
+              <h2>${escapeHtml(heroTitle)}</h2>
+            </div>
           </div>
-          <h2>${escapeHtml(heroTitle)}</h2>
           <p class="hero-sub">${heroSub}</p>
           <div class="hero-chips">
             <span class="chip">${icon('server')} ${escapeHtml(s.server.name)}</span>
@@ -1020,6 +1285,9 @@
                 ${icon('moon')} Noche
               </button>
             </div>
+            <button type="button" class="btn btn-ghost btn-sm hero-edit-btn" data-action="edit-server-profile" ${disabled} title="Editar la descripción y el icono del servidor">
+              ${icon('pencil')} Editar perfil
+            </button>
           </div>
         </div>
         ${renderScene(s, 'hero')}
@@ -1907,6 +2175,9 @@
         break;
       case 'switch-world':
         openSwitchWorldConfirm(target.dataset.worldId);
+        break;
+      case 'edit-server-profile':
+        openEditServerModal();
         break;
       case 'cmd-chip':
         executeConsole(target.dataset.cmd);

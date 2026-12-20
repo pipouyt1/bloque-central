@@ -6,6 +6,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 
 ## Funciones
 
+- **Perfil del servidor**: editar desde el panel la descripción (MOTD) y el icono del servidor (se recorta a 64×64 y se guarda como `server-icon.png`), con vista previa y reinicio automático para aplicarlo.
 - **Resumen**: estado del servidor, uptime, RAM/CPU, TPS (en Paper/Spigot; en Forge se muestra sin datos), jugadores conectados, escena CSS animada del mundo (día/mediodía/noche/medianoche y despejado/lluvia/tormenta), cambio rápido Día/Noche, dificultad, guardar mundo, anunciar y actividad reciente.
 - **Jugadores**: lista de conectados, administradores OP (dar OP por nombre o quitar con confirmación) y lista blanca (activar/desactivar, añadir y quitar).
 - **Mundo**: hora del mundo (`time set`), clima (`weather`) y dificultad (`difficulty`) con descripciones.
@@ -62,6 +63,16 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 - **Reinicio**: `save-all` → `stop` por RCON → espera a que Docker relance el contenedor (tiene `restart=unless-stopped`; si no lo hace, el add-on llama a iniciar) → espera a que RCON responda.
 - **Comandos**: se ejecutan por RCON con una allowlist validada en el backend; el panel nunca ejecuta una consola arbitraria.
 
+## Perfil del servidor (descripción e icono)
+
+En la tarjeta principal del **Resumen** hay un botón **Editar perfil** que abre un formulario para cambiar lo que se ve en la lista de servidores de Minecraft:
+
+- **Descripción (MOTD)**: hasta 2 líneas de 60 caracteres. Admite códigos de color de Minecraft con `§` (por ejemplo `§aVerde`). El panel guarda el valor en `server.properties` con los escapes de Java (`\n`, `\uXXXX`), sin tocar el resto de propiedades. En el panel la descripción se muestra sin los códigos de color y con las líneas separadas por `·`.
+- **Icono del servidor**: se elige una imagen PNG, JPG o WebP desde el navegador (máximo 8 MB). El propio navegador la recorta en cuadrado, la redimensiona a 64×64 y la envía como PNG; el backend valida que sea un PNG de 64×64 y la guarda como `server-icon.png` en la carpeta de datos. También se puede quitar el icono.
+- **Aplicación**: los cambios de MOTD e icono se leen al arrancar el servidor, así que al guardar el add-on hace el mismo ciclo controlado que al cambiar de mundo: `save-all` + `stop`, pausa la política de reinicio del contenedor, escribe los archivos con el servidor detenido, restaura la política, arranca el contenedor y espera a que RCON responda. Si algo falla antes de arrancar, restaura los archivos anteriores.
+- **Vista previa**: la vista previa del icono aparece en el propio modal; al terminar, el icono y la descripción se actualizan en la cabecera del panel. El icono se sirve en `GET api/server-icon` y el estado incluye `server.iconUrl` con un parámetro de versión para evitar caché.
+- El modal avisa de que el servidor se reiniciará y los jugadores se reconectarán. Si no cambias nada, no reinicia.
+
 ## Varios mundos
 
 La pestaña **Mundos** del panel permite tener varios mundos guardados en el mismo servidor y alternar entre ellos:
@@ -91,7 +102,7 @@ Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true
 
 - El add-on usa **ingress**: se abre dentro de Home Assistant con la autenticación de HA y **no publica ningún puerto** en la red local ni en internet.
 - `docker_api: true` requiere desactivar el **Modo protección** del add-on. El add-on es local y de código abierto; revísalo antes de instalarlo.
-- Para la gestión de varios mundos, el add-on monta `/share` con lectura y escritura (`map: share`) y accede a la carpeta de datos de Minecraft (`data_dir`). No expone esa carpeta por red; solo la usa internamente para mover las carpetas de los mundos.
+- Para la gestión de varios mundos y del perfil, el add-on monta `/share` con lectura y escritura (`map: share`) y accede a la carpeta de datos de Minecraft (`data_dir`). No expone esa carpeta por red; solo la usa internamente para mover las carpetas de los mundos y escribir `server.properties` / `server-icon.png`.
 - No se imprime ni se expone la contraseña de RCON: los comandos se ejecutan con `rcon-cli` dentro del contenedor de Minecraft.
 - La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
 
@@ -134,7 +145,7 @@ bloque-central/
 
 - Abre `bloque-central/app/static/index.html` en un navegador para ver la demo con datos simulados.
 - El backend usa solo la librería estándar de Python 3.12: `DockerClient` habla por `/var/run/docker.sock` y el panel se sirve con `ThreadingHTTPServer`.
-- Endpoints: `GET api/health`, `GET api/state`, `POST api/action`, `POST api/restart`.
+- Endpoints: `GET api/health`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/server/profile`.
 
 ## Licencia
 

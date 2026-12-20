@@ -11,6 +11,7 @@ No usa dependencias externas: solo la librería estándar de Python.
 """
 from __future__ import annotations
 
+import base64
 import copy
 import http.client
 import json
@@ -29,7 +30,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -75,6 +76,13 @@ MAX_WORLDS = 24
 WORLD_NAME_RE = re.compile(r"^[\w \-]{2,32}$", re.UNICODE)
 WORLD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 LEVEL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+
+# Perfil del servidor (descripción/MOTD e icono server-icon.png)
+SERVER_ICON_FILENAME = "server-icon.png"
+PROFILE_MOTD_MAX_LINES = 2
+PROFILE_MOTD_MAX_LINE_LEN = 60
+PROFILE_ICON_MAX_BYTES = 256 * 1024
+_PROP_ESCAPE_RE = re.compile(r"\\(u[0-9a-fA-F]{4}|[ntr\\:= ])")
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +298,103 @@ def decode_properties_unicode(value: str) -> str:
             return match.group(0)
 
     return re.sub(r"\\u([0-9a-fA-F]{4})", _repl, str(value or ""))
+
+
+def decode_properties_text(value: str) -> str:
+    """Decodifica escapes de Java properties (\\uXXXX, \\n, \\t, \\\\, etc.)."""
+    def _repl(match):
+        token = match.group(1)
+        if token.startswith("u"):
+            try:
+                return chr(int(token[1:], 16))
+            except ValueError:
+                return match.group(0)
+        return {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", ":": ":", "=": "=", " ": " "}.get(token, token)
+
+    return _PROP_ESCAPE_RE.sub(_repl, str(value or ""))
+
+
+def encode_properties_motd(motd: str) -> str:
+    """Codifica el MOTD como valor seguro de server.properties (ASCII + escapes)."""
+    out = []
+    for ch in str(motd or ""):
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\\":
+            out.append("\\\\")
+        elif 32 <= ord(ch) <= 126:
+            out.append(ch)
+        else:
+            out.append(f"\\u{ord(ch):04x}")
+    return "".join(out)
+
+
+def update_server_properties_motd(text: str, motd: str) -> str:
+    """Reemplaza (o añade) la línea motd= en server.properties conservando el resto."""
+    encoded = encode_properties_motd(motd)
+    newline = "\r\n" if "\r\n" in (text or "") else "\n"
+    ends_with_newline = (text or "").endswith(("\n", "\r"))
+    lines = (text or "").splitlines()
+    replaced = False
+    for index, line in enumerate(lines):
+        stripped = line.lstrip()
+        if stripped.startswith("#") or stripped.startswith("!"):
+            continue
+        match = re.match(r"^(\s*)motd\s*[=:]", line)
+        if match:
+            lines[index] = f"{match.group(1)}motd={encoded}"
+            replaced = True
+            break
+    if not replaced:
+        lines.append(f"motd={encoded}")
+    result = newline.join(lines)
+    if ends_with_newline or not text:
+        result += newline
+    return result
+
+
+def clean_motd(raw) -> str:
+    text = str(raw if raw is not None else "").replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(ch for ch in text if ch in ("\n", "\t") or ord(ch) >= 32)
+    lines = [re.sub(r"[ \t]+$", "", line.strip()) for line in text.split("\n")]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    if not lines:
+        raise ActionError("Escribe una descripción para el servidor.")
+    if len(lines) > PROFILE_MOTD_MAX_LINES:
+        raise ActionError(f"La descripción admite como máximo {PROFILE_MOTD_MAX_LINES} líneas.")
+    for line in lines:
+        if len(line) > PROFILE_MOTD_MAX_LINE_LEN:
+            raise ActionError(f"Cada línea puede tener como máximo {PROFILE_MOTD_MAX_LINE_LEN} caracteres.")
+    return "\n".join(lines)
+
+
+def decode_server_icon(raw) -> bytes:
+    if raw is None:
+        raise ActionError("No se recibió ninguna imagen.")
+    text = str(raw).strip()
+    if not text:
+        raise ActionError("La imagen está vacía.")
+    if text.lower().startswith("data:") and "," in text:
+        text = text.split(",", 1)[1]
+    text = re.sub(r"\s+", "", text)
+    try:
+        data = base64.b64decode(text, validate=True)
+    except Exception as exc:
+        raise ActionError("La imagen no es un base64 válido.") from exc
+    if len(data) > PROFILE_ICON_MAX_BYTES:
+        raise ActionError("La imagen del icono es demasiado grande.")
+    if len(data) < 24 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ActionError("El icono debe ser una imagen PNG de 64×64 píxeles.")
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    if width != 64 or height != 64:
+        raise ActionError("El icono debe medir exactamente 64×64 píxeles.")
+    return data
 
 
 def parse_env(inspect: dict) -> dict:
@@ -649,6 +754,7 @@ class MinecraftBridge:
             "runtime": "",
             "memory": 6.0,
             "maxPlayers": 20,
+            "iconUrl": None,
             "state": "offline",
             "uptimeSeconds": 0,
             "tps": None,
@@ -676,6 +782,7 @@ class MinecraftBridge:
         self._worlds_active_id = "principal"
         self._worlds_items: list[dict] = []
         self._world_op = None
+        self._profile_op = None
 
         self._version_cache = ""
         self._version_full = False
@@ -703,6 +810,7 @@ class MinecraftBridge:
             "error": self._meta_error,
             "restart": copy.deepcopy(self._restart) if self._restart else None,
             "worldOp": copy.deepcopy(self._world_op) if self._world_op else None,
+            "profileOp": copy.deepcopy(self._profile_op) if self._profile_op else None,
             "updatedAt": utc_now_iso(),
         }
         return {
@@ -761,6 +869,21 @@ class MinecraftBridge:
                 self._world_op["step"] = int(step)
             self._apply_world_override_locked()
 
+    def _apply_profile_override_locked(self) -> None:
+        if not self._profile_op or not self._profile_op.get("active"):
+            return
+        step = int(self._profile_op.get("step") or 0)
+        if step in (0, 1):
+            self._server_cache["state"] = "restarting"
+        elif step in (2, 3):
+            self._server_cache["state"] = "starting"
+
+    def _set_profile_step(self, step: int) -> None:
+        with self._state_lock:
+            if self._profile_op and self._profile_op.get("active"):
+                self._profile_op["step"] = int(step)
+            self._apply_profile_override_locked()
+
     # ----------------------------- Docker helpers -------------------------
     def _rcon_safe(self, command: str, timeout: float = 8.0):
         try:
@@ -811,7 +934,7 @@ class MinecraftBridge:
         if props_text is not None:
             props = parse_properties(props_text)
             if props:
-                motd = decode_properties_unicode(props.get("motd", "").strip()) or "Minecraft Server"
+                motd = decode_properties_text(props.get("motd", "")).strip() or "Minecraft Server"
                 raw_level = (props.get("level-name") or "world").strip() or "world"
                 level_name = raw_level if LEVEL_NAME_RE.match(raw_level) else "world"
                 with self._state_lock:
@@ -827,6 +950,17 @@ class MinecraftBridge:
                         max_players = 0
                     if max_players > 0 and not self._players:
                         self._server_cache["maxPlayers"] = max_players
+
+        # Icono del servidor (server-icon.png en la carpeta de datos).
+        icon_url = None
+        icon_path = os.path.join(self.data_dir, SERVER_ICON_FILENAME)
+        try:
+            if os.path.isfile(icon_path):
+                icon_url = f"api/server-icon?v={os.stat(icon_path).st_mtime_ns}"
+        except OSError:
+            icon_url = None
+        with self._state_lock:
+            self._server_cache["iconUrl"] = icon_url
 
         ops_text = self._exec_safe(["cat", "/data/ops.json"])
         if ops_text is not None:
@@ -1039,6 +1173,7 @@ class MinecraftBridge:
                     self._sessions = {}
                     self._apply_restart_override_locked()
                     self._apply_world_override_locked()
+                    self._apply_profile_override_locked()
                 self._refresh_logs_safe()
                 return
 
@@ -1068,6 +1203,7 @@ class MinecraftBridge:
                     self._sessions = {}
                     self._apply_restart_override_locked()
                     self._apply_world_override_locked()
+                    self._apply_profile_override_locked()
                 self._refresh_logs_safe()
                 return
 
@@ -1171,6 +1307,7 @@ class MinecraftBridge:
                 self._server_cache["ramUsed"] = round(float(self._stats_cache["ram"]), 2) if rcon_ok else 0.0
                 self._apply_restart_override_locked()
                 self._apply_world_override_locked()
+                self._apply_profile_override_locked()
 
     def _refresh_after_action(self, force_files: bool = False) -> None:
         try:
@@ -1187,6 +1324,9 @@ class MinecraftBridge:
             world_op = self._world_op
             if world_op and world_op.get("active"):
                 raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
+            profile_op = self._profile_op
+            if profile_op and profile_op.get("active"):
+                raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
             if self._server_cache.get("state") != "online":
                 raise ActionError("El servidor no está en línea en este momento.", 409)
 
@@ -1542,6 +1682,8 @@ class MinecraftBridge:
                     raise ActionError("Ya hay un reinicio en curso.", 409)
                 if self._world_op and self._world_op.get("active"):
                     raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
+                if self._profile_op and self._profile_op.get("active"):
+                    raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
                 if self._server_cache.get("state") != "online":
                     raise ActionError("El servidor no está en línea en este momento.", 409)
                 self._restart = {"active": True, "step": 0, "done": False, "error": None}
@@ -1940,6 +2082,150 @@ class MinecraftBridge:
             except Exception:
                 pass
 
+    # ----------------------------- perfil del servidor --------------------
+    def _write_file_atomic(self, path: str, data: bytes) -> None:
+        tmp_path = path + ".bc.tmp"
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(tmp_path, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, path)
+
+    def start_profile_update(self, raw_motd, icon_base64=None, remove_icon=False) -> None:
+        with self._action_lock:
+            self._assert_ready()
+            motd = clean_motd(raw_motd)
+            remove = bool(remove_icon)
+            icon_bytes = None
+            icon_mode = "keep"
+            if remove:
+                icon_mode = "remove"
+            elif icon_base64 is not None and str(icon_base64).strip() != "":
+                icon_bytes = decode_server_icon(icon_base64)
+                icon_mode = "write"
+            with self._state_lock:
+                self._profile_op = {"active": True, "step": 0, "done": False, "error": None}
+                self._apply_profile_override_locked()
+            self._add_action_log("warn", "Actualizando el perfil del servidor (descripción e icono)…")
+            threading.Thread(
+                target=self._profile_worker,
+                args=(motd, icon_bytes, icon_mode),
+                name="mc-profile",
+                daemon=True,
+            ).start()
+
+    def _profile_worker(self, motd: str, icon_bytes, icon_mode: str) -> None:
+        step = 0
+        old_policy = "unless-stopped"
+        policy_changed = False
+        props_path = os.path.join(self.data_dir, "server.properties")
+        icon_path = os.path.join(self.data_dir, SERVER_ICON_FILENAME)
+        old_props_bytes = None
+        old_icon_bytes = None
+        icon_existed = False
+        props_changed = False
+        icon_changed = False
+        try:
+            # Paso 0: guardar y detener el servidor de forma controlada.
+            step = 0
+            self._set_profile_step(0)
+            self._add_action_log("rcon", "save-all")
+            try:
+                self._rcon_or_raise("save-all", timeout=12.0)
+            except ActionError:
+                pass
+            old_policy = self._get_restart_policy() or "unless-stopped"
+            self._update_restart_policy("no")
+            policy_changed = True
+            self._add_action_log("rcon", "stop")
+            try:
+                self._rcon_safe("stop", timeout=8.0)
+            except Exception:
+                pass
+            if not self._wait_container_running(False, timeout=30.0):
+                raise RuntimeError("El servidor no se detuvo a tiempo.")
+            self._add_action_log("info", "Servidor detenido.")
+            self.refresh_state()
+
+            # Paso 1: aplicar cambios en server.properties y server-icon.png.
+            step = 1
+            self._set_profile_step(1)
+            try:
+                with open(props_path, "rb") as handle:
+                    old_props_bytes = handle.read()
+            except OSError as exc:
+                raise RuntimeError(
+                    f"No se pudo leer server.properties en {props_path}. Revisa la opción data_dir: {exc}"
+                ) from exc
+            old_props_text = old_props_bytes.decode("utf-8", "replace")
+            icon_existed = os.path.isfile(icon_path)
+            if icon_existed:
+                try:
+                    with open(icon_path, "rb") as handle:
+                        old_icon_bytes = handle.read()
+                except OSError:
+                    old_icon_bytes = None
+
+            new_props_text = update_server_properties_motd(old_props_text, motd)
+            self._write_file_atomic(props_path, new_props_text.encode("utf-8"))
+            props_changed = True
+            self._add_action_log("info", "Descripción del servidor actualizada.")
+
+            if icon_mode == "write" and icon_bytes is not None:
+                self._write_file_atomic(icon_path, icon_bytes)
+                icon_changed = True
+                self._add_action_log("info", "Icono del servidor actualizado (64×64).")
+            elif icon_mode == "remove":
+                if os.path.isfile(icon_path):
+                    os.remove(icon_path)
+                    icon_changed = True
+                self._add_action_log("info", "Icono del servidor eliminado.")
+
+            # Paso 2: restaurar la política de reinicio y arrancar el contenedor.
+            step = 2
+            self._set_profile_step(2)
+            self._restore_policy_and_start(old_policy)
+            policy_changed = False
+            self._add_action_log("info", "Contenedor mc-server iniciado. Cargando el servidor…")
+            self.refresh_state(force_files=True)
+
+            # Paso 3: esperar a que RCON responda.
+            step = 3
+            self._set_profile_step(3)
+            if not self._wait_rcon_ready(RCON_READY_TIMEOUT):
+                raise RuntimeError("El servidor no respondió por RCON después de iniciar.")
+            self.refresh_state(force_files=True)
+
+            with self._state_lock:
+                self._profile_op = {"active": False, "step": 4, "done": True, "error": None}
+            self._add_action_log("ok", "Perfil del servidor actualizado y aplicado.")
+            self.refresh_state(force_files=True)
+        except Exception as exc:
+            message = str(exc) or "Error inesperado al actualizar el perfil del servidor."
+            # Si el fallo fue antes de arrancar el servidor, restauramos los archivos.
+            if step <= 2:
+                try:
+                    if props_changed and old_props_bytes is not None:
+                        self._write_file_atomic(props_path, old_props_bytes)
+                    if icon_changed:
+                        if icon_existed and old_icon_bytes is not None:
+                            self._write_file_atomic(icon_path, old_icon_bytes)
+                        elif not icon_existed and os.path.isfile(icon_path):
+                            os.remove(icon_path)
+                except Exception:
+                    pass
+            if policy_changed:
+                try:
+                    self._restore_policy_and_start(old_policy)
+                except Exception:
+                    pass
+            with self._state_lock:
+                self._profile_op = {"active": False, "step": step, "done": True, "error": message}
+            self._add_action_log("error", f"No se pudo actualizar el perfil del servidor: {message}")
+            try:
+                self.refresh_state(force_files=True)
+            except Exception:
+                pass
+
     # ----------------------------- bucles de fondo ------------------------
     def _monitor_loop(self) -> None:
         # Esperamos un poco antes del primer ciclo: main() ya hizo una carga inicial.
@@ -2053,6 +2339,26 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _send_server_icon(self) -> None:
+        icon_path = os.path.join(self.bridge.data_dir, SERVER_ICON_FILENAME)
+        try:
+            with open(icon_path, "rb") as handle:
+                body = handle.read()
+        except OSError:
+            self._send_json(404, {"ok": False, "error": "El servidor no tiene icono."})
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _read_json_body(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -2087,6 +2393,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             except Exception as exc:  # pragma: no cover - defensivo
                 self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
             return
+        if path == "/api/server-icon":
+            self._send_server_icon()
+            return
 
         if path in ("", "/"):
             self._send_static("index.html")
@@ -2097,6 +2406,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         path = _normalize_request_path(self.path)
         if path == "/api/health":
             self._send_json(200, {"ok": True, "app": "bloque-central", "version": APP_VERSION})
+            return
+        if path == "/api/server-icon":
+            self._send_server_icon()
             return
         if path in ("", "/"):
             self._send_static("index.html")
@@ -2111,6 +2423,21 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 self._read_json_body()
                 self.bridge.start_restart()
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
+        if path == "/api/server/profile":
+            try:
+                payload = self._read_json_body()
+                self.bridge.start_profile_update(
+                    payload.get("motd"),
+                    payload.get("iconBase64"),
+                    bool(payload.get("removeIcon")),
+                )
                 self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})

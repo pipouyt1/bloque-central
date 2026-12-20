@@ -43,6 +43,12 @@
     { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
     { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
   ];
+  const PROFILE_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'apply', label: 'Aplicando descripción e icono', detail: 'Editando server.properties y server-icon.png' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando que RCON responda' },
+  ];
 
   let nextLogId = 1;
 
@@ -66,6 +72,7 @@
           runtime: 'Java 25',
           memory: 6,              // GB
           maxPlayers: 20,
+          iconUrl: null,
           state: 'online',        // online | restarting | offline | starting
           uptimeSeconds: 2 * 3600 + 14 * 60,
           tps: 20.0,
@@ -509,6 +516,65 @@
       this._emit();
       notify({ index: steps.length, steps, done: true });
       return { id, name };
+    }
+
+    /* ----------------------------------------------------------------------
+       Perfil del servidor (descripción/MOTD e icono) — simulación
+       ---------------------------------------------------------------------- */
+    _cleanMotd(raw) {
+      const text = String(raw ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '');
+      const lines = text.split('\n').map((line) => line.trim()).filter((line, index, arr) => {
+        if (line !== '') return true;
+        const before = arr.slice(0, index).some((item) => item.trim() !== '');
+        const after = arr.slice(index + 1).some((item) => item.trim() !== '');
+        return before && after;
+      });
+      while (lines.length && !lines[0]) lines.shift();
+      while (lines.length && !lines[lines.length - 1]) lines.pop();
+      if (!lines.length) throw new Error('Escribe una descripción para el servidor.');
+      if (lines.length > 2) throw new Error('La descripción admite como máximo 2 líneas.');
+      for (const line of lines) {
+        if (line.length > 60) throw new Error('Cada línea puede tener como máximo 60 caracteres.');
+      }
+      return lines.join('\n');
+    }
+
+    async updateServerProfile(payload, onStep) {
+      this._assertOnline();
+      const data = payload || {};
+      const motd = this._cleanMotd(data.motd);
+      const removeIcon = Boolean(data.removeIcon);
+      const iconBase64 = !removeIcon && data.iconBase64 ? String(data.iconBase64) : null;
+      const steps = PROFILE_STEPS;
+      const notify = (stepPayload) => {
+        try { onStep?.(stepPayload); } catch (err) { console.error('[mock-api] onStep error:', err); }
+      };
+      const playersBackup = this.state.players.map((player) => ({ ...player }));
+
+      this._log('rcon', 'save-all');
+      this._log('warn', 'Actualizando el perfil del servidor (descripción e icono)…');
+      for (let i = 0; i < steps.length; i++) {
+        notify({ index: i, steps, done: false });
+        await delay(320);
+      }
+
+      this.state.server.motd = motd;
+      if (removeIcon) {
+        this.state.server.iconUrl = null;
+        this._log('info', 'Icono del servidor eliminado.');
+      } else if (iconBase64) {
+        this.state.server.iconUrl = `data:image/png;base64,${iconBase64}`;
+        this._log('info', 'Icono del servidor actualizado (64×64).');
+      }
+      this._log('info', 'Descripción del servidor actualizada.');
+      this._log('rcon', 'stop');
+      this.state.server.uptimeSeconds = 3;
+      this.state.players = playersBackup;
+      for (const player of this.state.players) this._log('join', `${player.name} se ha reconectado.`);
+      this._log('ok', 'Perfil del servidor actualizado y aplicado.');
+      this._emit();
+      notify({ index: steps.length, steps, done: true });
+      return true;
     }
 
     /* ----------------------------------------------------------------------

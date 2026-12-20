@@ -9,6 +9,8 @@
        POST api/restart
        POST api/worlds/create
        POST api/worlds/switch
+       POST api/server/profile
+       GET  api/server-icon
    Al servirse dentro del add-on (ingress), las rutas relativas funcionan sin
    saber el token ni el prefijo del ingress.
    ========================================================================== */
@@ -38,6 +40,13 @@
     { key: 'create', label: 'Preparando mundo nuevo', detail: 'Se generará con semilla aleatoria al arrancar' },
     { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
     { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
+  ];
+
+  const PROFILE_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'apply', label: 'Aplicando descripción e icono', detail: 'Editando server.properties y server-icon.png' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando que RCON responda' },
   ];
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -142,6 +151,12 @@
         error: meta.worldOp.error || null,
         targetId: meta.worldOp.targetId || '',
       } : null;
+      const profileOp = meta.profileOp ? {
+        active: Boolean(meta.profileOp.active),
+        step: meta.profileOp.step,
+        done: Boolean(meta.profileOp.done),
+        error: meta.profileOp.error || null,
+      } : null;
       const worlds = s.worlds || {};
 
       return JSON.stringify({
@@ -154,6 +169,7 @@
           runtime: server.runtime,
           memory: server.memory,
           maxPlayers: server.maxPlayers,
+          iconUrl: server.iconUrl || null,
         },
         world: {
           name: world.name,
@@ -176,6 +192,7 @@
           error: meta.error || null,
           restart,
           worldOp,
+          profileOp,
         },
       });
     }
@@ -364,6 +381,54 @@
 
     async switchWorld(worldId, onStep) {
       return this._runWorldOp('worlds/switch', { id: String(worldId ?? '') }, WORLD_SWITCH_STEPS, onStep);
+    }
+
+    async updateServerProfile(payload, onStep) {
+      const steps = PROFILE_STEPS;
+      const notify = (payloadStep) => {
+        try { onStep?.(payloadStep); } catch (err) { console.error('[http-api] onStep error:', err); }
+      };
+      const body = { motd: String((payload && payload.motd) ?? '') };
+      if (payload && payload.removeIcon) body.removeIcon = true;
+      else if (payload && payload.iconBase64) body.iconBase64 = payload.iconBase64;
+
+      const data = await this._request('server/profile', { method: 'POST', body: JSON.stringify(body) });
+      if (data && data.state) this._applyState(data.state, true);
+
+      const deadline = Date.now() + 330000;
+      let lastStep = -1;
+      let networkFailures = 0;
+
+      while (Date.now() < deadline) {
+        const state = this._state;
+        const op = state && state.meta ? state.meta.profileOp : null;
+        if (op) {
+          if (op.error) throw new Error(op.error);
+          if (op.active) {
+            const index = Number.isFinite(Number(op.step)) ? Number(op.step) : 0;
+            if (index !== lastStep) {
+              lastStep = index;
+              notify({ index, steps, done: false });
+            }
+          } else if (op.done) {
+            try { await this._refresh(true); } catch (_) { /* usamos el último estado */ }
+            notify({ index: steps.length, steps, done: true });
+            return true;
+          }
+        }
+        await sleep(400);
+        try {
+          await this._refresh(false);
+          networkFailures = 0;
+        } catch (_) {
+          networkFailures += 1;
+          if (networkFailures > 40) {
+            throw new Error('Se perdió la conexión con el panel durante la actualización del perfil.');
+          }
+        }
+      }
+
+      throw new Error('La actualización del perfil tardó demasiado. Revisa la consola del servidor.');
     }
 
     async restartServer(onStep) {
