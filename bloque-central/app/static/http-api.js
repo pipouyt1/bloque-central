@@ -290,6 +290,7 @@
           memory: server.memory,
           maxPlayers: server.maxPlayers,
           iconUrl: server.iconUrl || null,
+          broadcastRconToOps: server.broadcastRconToOps === undefined ? null : server.broadcastRconToOps,
         },
         world: {
           name: world.name,
@@ -708,6 +709,7 @@
       const body = { motd: String((payload && payload.motd) ?? '') };
       if (payload && payload.removeIcon) body.removeIcon = true;
       else if (payload && payload.iconBase64) body.iconBase64 = payload.iconBase64;
+      if (payload && typeof payload.quietRconChat === 'boolean') body.quietRconChat = payload.quietRconChat;
 
       const data = await this._request('server/profile', { method: 'POST', body: JSON.stringify(body) });
       if (data && data.state) this._applyState(data.state, true);

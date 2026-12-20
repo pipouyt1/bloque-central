@@ -130,6 +130,10 @@ El modal **Anunciar** del Resumen permite elegir entre:
 
 Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundido de 0,5 s), `title @a subtitle {"text":"..."}` si hay subtítulo y `title @a title {"text":"..."}`. El texto va como componente JSON de Minecraft, por lo que comillas y caracteres especiales funcionan; queda en la actividad reciente como `Pantalla completa: título — subtítulo`.
 
+## Ocultar los logs de RCON en el chat
+
+Por defecto Minecraft envía a los operadores el resultado de los comandos de RCON y consola (`broadcast-rcon-to-ops=true` y `broadcast-console-to-ops=true`), lo que hace que acciones del panel como cambiar la hora, el clima, una barra de jefe o transferir jugadores dejen mensajes tipo log en el chat global. En **Resumen → Editar perfil** hay una casilla **«Ocultar los logs de RCON en el chat de operadores»**: al marcarla y guardar, el add-on pone `broadcast-rcon-to-ops=false` y `broadcast-console-to-ops=false` en `server.properties` y reinicia el servidor para aplicarlo. Se puede desmarcar para volver a mostrarlos. Las instancias secundarias se configuran automáticamente con ambos valores en `false`. Los anuncios, títulos y barras de jefe siguen funcionando igual.
+
 ## Apagado suave y barra de jefe
 
 En la tarjeta de la instancia principal de **Instancias** hay un botón **Apagado suave** para apagar `mc-server` sin dejar tirados a los jugadores:

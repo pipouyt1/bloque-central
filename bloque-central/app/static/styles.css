@@ -3429,3 +3429,28 @@ code {
 @media (max-width: 720px) {
   .soft-banner { flex-direction: column; }
 }
+
+/* --------------------------------------------------------------------------
+   Perfil: ocultar logs de RCON en el chat de operadores
+   -------------------------------------------------------------------------- */
+.profile-quiet-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 16px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, .08);
+  background: rgba(0, 0, 0, .16);
+  cursor: pointer;
+}
+.profile-quiet-check input { margin: 2px 0 0; flex: none; accent-color: var(--green); }
+.profile-quiet-check > span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.profile-quiet-check strong { color: #eef7f0; font-size: .78rem; font-weight: 750; line-height: 1.35; }
+.profile-quiet-check small { color: var(--muted); font-size: .7rem; line-height: 1.5; }
+.profile-quiet-check code {
+  font-family: var(--font-mono);
+  font-size: .67rem;
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+}

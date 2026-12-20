@@ -37,7 +37,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.12.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -1201,8 +1201,9 @@ def properties_flag_is_true(properties_path: str, key: str) -> bool:
     return False
 
 
-def ensure_accepts_transfers(properties_path: str) -> bool:
-    """Pone accepts-transfers=true en server.properties (lo necesita /transfer). Devuelve True si cambió."""
+def ensure_server_property(properties_path: str, key: str, value: str) -> bool:
+    """Fija key=value en server.properties. Devuelve True si el archivo cambió."""
+    wanted = f"{key}={value}"
     try:
         with open(properties_path, "r", encoding="utf-8", errors="replace") as handle:
             lines = handle.read().splitlines()
@@ -1216,17 +1217,17 @@ def ensure_accepts_transfers(properties_path: str) -> bool:
     found = False
     changed = False
     for line in lines:
-        if line.strip().startswith("accepts-transfers="):
+        if line.strip().startswith(key + "="):
             found = True
-            if line.strip() != "accepts-transfers=true":
-                new_lines.append("accepts-transfers=true")
+            if line.strip() != wanted:
+                new_lines.append(wanted)
                 changed = True
             else:
                 new_lines.append(line)
         else:
             new_lines.append(line)
     if not found:
-        new_lines.append("accepts-transfers=true")
+        new_lines.append(wanted)
         changed = True
     if changed or not existed:
         try:
@@ -1239,6 +1240,19 @@ def ensure_accepts_transfers(properties_path: str) -> bool:
             raise RuntimeError(f"No se pudo actualizar {properties_path}: {exc}") from exc
         return True
     return False
+
+
+def ensure_accepts_transfers(properties_path: str) -> bool:
+    """Pone accepts-transfers=true en server.properties (lo necesita /transfer)."""
+    return ensure_server_property(properties_path, "accepts-transfers", "true")
+
+
+def ensure_quiet_rcon_properties(properties_path: str, quiet: bool = True) -> bool:
+    """Oculta (o muestra) los logs de comandos de RCON/consola en el chat de operadores."""
+    value = "false" if quiet else "true"
+    changed = ensure_server_property(properties_path, "broadcast-rcon-to-ops", value)
+    changed = ensure_server_property(properties_path, "broadcast-console-to-ops", value) or changed
+    return changed
 
 
 # ---------------------------------------------------------------------------
@@ -1837,6 +1851,7 @@ class MinecraftBridge:
             "memory": 6.0,
             "maxPlayers": 20,
             "iconUrl": None,
+            "broadcastRconToOps": True,
             "state": "offline",
             "uptimeSeconds": 0,
             "tps": None,
@@ -2062,6 +2077,8 @@ class MinecraftBridge:
                         max_players = 0
                     if max_players > 0 and not self._players:
                         self._server_cache["maxPlayers"] = max_players
+                    broadcast_rcon = str(props.get("broadcast-rcon-to-ops", "true")).strip().lower()
+                    self._server_cache["broadcastRconToOps"] = broadcast_rcon != "false"
 
         # Icono del servidor (server-icon.png en la carpeta de datos).
         icon_url = None
@@ -3357,11 +3374,12 @@ class MinecraftBridge:
             handle.write(data)
         os.replace(tmp_path, path)
 
-    def start_profile_update(self, raw_motd, icon_base64=None, remove_icon=False) -> None:
+    def start_profile_update(self, raw_motd, icon_base64=None, remove_icon=False, quiet_rcon_chat=None) -> None:
         with self._action_lock:
             self._assert_ready()
             motd = clean_motd(raw_motd)
             remove = bool(remove_icon)
+            quiet = None if quiet_rcon_chat is None else bool(quiet_rcon_chat)
             icon_bytes = None
             icon_mode = "keep"
             if remove:
@@ -3375,12 +3393,12 @@ class MinecraftBridge:
             self._add_action_log("warn", "Actualizando el perfil del servidor (descripción e icono)…")
             threading.Thread(
                 target=self._profile_worker,
-                args=(motd, icon_bytes, icon_mode),
+                args=(motd, icon_bytes, icon_mode, quiet),
                 name="mc-profile",
                 daemon=True,
             ).start()
 
-    def _profile_worker(self, motd: str, icon_bytes, icon_mode: str) -> None:
+    def _profile_worker(self, motd: str, icon_bytes, icon_mode: str, quiet_rcon_chat=None) -> None:
         step = 0
         old_policy = "unless-stopped"
         policy_changed = False
@@ -3436,6 +3454,12 @@ class MinecraftBridge:
             self._write_file_atomic(props_path, new_props_text.encode("utf-8"))
             props_changed = True
             self._add_action_log("info", "Descripción del servidor actualizada.")
+            if quiet_rcon_chat is not None:
+                ensure_quiet_rcon_properties(props_path, bool(quiet_rcon_chat))
+                if quiet_rcon_chat:
+                    self._add_action_log("info", "Logs de RCON/consola en el chat de operadores: ocultos.")
+                else:
+                    self._add_action_log("info", "Logs de RCON/consola en el chat de operadores: visibles.")
 
             if icon_mode == "write" and icon_bytes is not None:
                 self._write_file_atomic(icon_path, icon_bytes)
@@ -4015,7 +4039,9 @@ class MinecraftBridge:
             },
         }
         try:
-            ensure_accepts_transfers(os.path.join(self._secondary_data_dir(defn["id"]), "server.properties"))
+            props_path = os.path.join(self._secondary_data_dir(defn["id"]), "server.properties")
+            ensure_accepts_transfers(props_path)
+            ensure_quiet_rcon_properties(props_path, True)
         except Exception as exc:
             raise ActionError(f"No se pudo preparar server.properties de la instancia: {exc}", 500) from exc
         try:
@@ -4363,7 +4389,9 @@ class MinecraftBridge:
                     if os.path.isfile(src_file):
                         shutil.copy2(src_file, os.path.join(dst, filename))
                         copied.append(filename)
-                ensure_accepts_transfers(os.path.join(dst, "server.properties"))
+                dest_props = os.path.join(dst, "server.properties")
+                ensure_accepts_transfers(dest_props)
+                ensure_quiet_rcon_properties(dest_props, True)
             except OSError as exc:
                 raise ActionError(f"No se pudo sincronizar la instancia: {exc}", 500) from exc
             label = defn.get("worldName") or defn.get("name") or instance_id
@@ -5556,6 +5584,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     payload.get("motd"),
                     payload.get("iconBase64"),
                     bool(payload.get("removeIcon")),
+                    payload.get("quietRconChat") if isinstance(payload.get("quietRconChat"), bool) else None,
                 )
                 self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
             except ActionError as exc:

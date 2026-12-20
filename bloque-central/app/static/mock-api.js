@@ -77,6 +77,7 @@
           memory: 6,              // GB
           maxPlayers: 20,
           iconUrl: null,
+          broadcastRconToOps: true,
           state: 'online',        // online | restarting | offline | starting
           uptimeSeconds: 2 * 3600 + 14 * 60,
           tps: 20.0,
@@ -772,6 +773,12 @@
         this._log('info', 'Icono del servidor actualizado (64×64).');
       }
       this._log('info', 'Descripción del servidor actualizada.');
+      if (typeof data.quietRconChat === 'boolean') {
+        this.state.server.broadcastRconToOps = !data.quietRconChat;
+        this._log('info', data.quietRconChat
+          ? 'Logs de RCON/consola en el chat de operadores: ocultos.'
+          : 'Logs de RCON/consola en el chat de operadores: visibles.');
+      }
       this._log('rcon', 'stop');
       this.state.server.uptimeSeconds = 3;
       this.state.players = playersBackup;

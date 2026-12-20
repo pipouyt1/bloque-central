@@ -1137,6 +1137,7 @@
       return lines.join('\n');
     };
     const initialMotd = normalizeDraft(s.server.motd || '');
+    const initialQuietRcon = s.server.broadcastRconToOps === false;
     const iconPreviewInner = (url) => (url
       ? `<img src="${escapeHtml(url)}" alt="Vista previa del icono del servidor" />`
       : SERVER_ICON_FALLBACK_SVG);
@@ -1167,6 +1168,14 @@
               </div>
             </div>
 
+            <label class="profile-quiet-check" for="profile-quiet-rcon">
+              <input type="checkbox" id="profile-quiet-rcon" ${initialQuietRcon ? 'checked' : ''} />
+              <span>
+                <strong>Ocultar los logs de RCON en el chat de operadores</strong>
+                <small>Evita que las acciones del panel (hora, clima, barra de jefe, anuncios, transferencias…) muestren la respuesta de los comandos en el chat global de los operadores. Pone <code>broadcast-rcon-to-ops=false</code> y <code>broadcast-console-to-ops=false</code> en <code>server.properties</code>. Los anuncios, títulos y barras de jefe siguen funcionando igual.</small>
+              </span>
+            </label>
+
             <p class="form-error" id="server-profile-error" role="alert" hidden></p>
             <div class="modal-actions">
               <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
@@ -1186,6 +1195,7 @@
     const removeBtn = $('#profile-icon-remove', root);
     const fileInput = $('#profile-icon-input', root);
     const status = $('#profile-icon-status', root);
+    const quietCheck = $('#profile-quiet-rcon', root);
 
     if (motdInput && document.contains(motdInput)) motdInput.focus({ preventScroll: true });
 
@@ -1205,6 +1215,7 @@
 
     updateCount();
     updateButtons();
+    quietCheck.addEventListener('change', () => { error.hidden = true; });
 
     motdInput.addEventListener('input', () => {
       updateCount();
@@ -1269,7 +1280,9 @@
       const motd = lines.join('\n');
       const motdChanged = motd !== initialMotd;
       const iconChanged = iconChange.type !== 'keep';
-      if (!motdChanged && !iconChanged) {
+      const quietNow = Boolean(quietCheck.checked);
+      const quietChanged = quietNow !== initialQuietRcon;
+      if (!motdChanged && !iconChanged && !quietChanged) {
         closeModal();
         showToast('No hay cambios que guardar.', 'info');
         return;
@@ -1279,6 +1292,7 @@
         removeIcon: iconChange.type === 'remove',
         iconBase64: iconChange.type === 'write' ? iconChange.dataUrl.split(',')[1] : null,
       };
+      if (quietChanged) payload.quietRconChat = quietNow;
       closeModal();
       runProfileUpdateFlow(payload);
     });
