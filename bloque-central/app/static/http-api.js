@@ -9,6 +9,7 @@
        POST api/restart
        POST api/worlds/create
        POST api/worlds/switch
+       POST api/worlds/delete
        POST api/server/profile
        GET  api/server-icon
    Al servirse dentro del add-on (ingress), las rutas relativas funcionan sin
@@ -40,6 +41,11 @@
     { key: 'create', label: 'Preparando mundo nuevo', detail: 'Se generará con semilla aleatoria al arrancar' },
     { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
     { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
+  ];
+
+  const DELETE_STEPS = [
+    { key: 'check', label: 'Comprobando mundo', detail: 'Verificando que no esté activo' },
+    { key: 'delete', label: 'Borrando archivos del mundo', detail: 'Eliminando sus carpetas del almacén' },
   ];
 
   const PROFILE_STEPS = [
@@ -381,6 +387,15 @@
 
     async switchWorld(worldId, onStep) {
       return this._runWorldOp('worlds/switch', { id: String(worldId ?? '') }, WORLD_SWITCH_STEPS, onStep);
+    }
+
+    async deleteWorld(worldId, confirmName, onStep) {
+      return this._runWorldOp(
+        'worlds/delete',
+        { id: String(worldId ?? ''), confirmName: String(confirmName ?? '') },
+        DELETE_STEPS,
+        onStep
+      );
     }
 
     async updateServerProfile(payload, onStep) {

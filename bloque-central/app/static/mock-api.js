@@ -43,6 +43,10 @@
     { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
     { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
   ];
+  const DELETE_STEPS = [
+    { key: 'check', label: 'Comprobando mundo', detail: 'Verificando que no esté activo' },
+    { key: 'delete', label: 'Borrando archivos del mundo', detail: 'Eliminando sus carpetas del almacén' },
+  ];
   const PROFILE_STEPS = [
     { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
     { key: 'apply', label: 'Aplicando descripción e icono', detail: 'Editando server.properties y server-icon.png' },
@@ -516,6 +520,33 @@
       this._emit();
       notify({ index: steps.length, steps, done: true });
       return { id, name };
+    }
+
+    async deleteWorld(worldId, confirmName, onStep) {
+      this._assertOnline();
+      const worlds = this.state.worlds;
+      const target = worlds.items.find((world) => world.id === worldId);
+      if (!target) throw new Error('El mundo seleccionado no existe.');
+      if (worlds.activeId === worldId) throw new Error('No puedes borrar el mundo activo. Activa otro mundo primero.');
+      if (String(confirmName ?? '').trim().toLowerCase() !== target.name.toLowerCase()) {
+        throw new Error('El nombre de confirmación no coincide con el del mundo.');
+      }
+      const steps = DELETE_STEPS;
+      const notify = (payload) => {
+        try { onStep?.(payload); } catch (err) { console.error('[mock-api] onStep error:', err); }
+      };
+
+      this._log('warn', `Borrando mundo «${target.name}»…`);
+      for (let i = 0; i < steps.length; i++) {
+        notify({ index: i, steps, done: false });
+        await delay(340);
+      }
+      worlds.items = worlds.items.filter((world) => world.id !== worldId);
+      this._log('info', 'Eliminando las carpetas guardadas del mundo…');
+      this._log('ok', `Mundo «${target.name}» borrado del almacén.`);
+      this._emit();
+      notify({ index: steps.length, steps, done: true });
+      return true;
     }
 
     /* ----------------------------------------------------------------------

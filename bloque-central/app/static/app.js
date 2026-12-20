@@ -110,6 +110,11 @@
     { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
   ];
 
+  const WORLD_DELETE_FALLBACK_STEPS = [
+    { key: 'check', label: 'Comprobando mundo', detail: 'Verificando que no esté activo' },
+    { key: 'delete', label: 'Borrando archivos del mundo', detail: 'Eliminando sus carpetas del almacén' },
+  ];
+
   const PROFILE_FALLBACK_STEPS = [
     { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
     { key: 'apply', label: 'Aplicando descripción e icono', detail: 'Editando server.properties y server-icon.png' },
@@ -1066,6 +1071,88 @@
     });
   }
 
+  function runWorldDeleteFlow(world, confirmName) {
+    runProgressFlow({
+      runningTitle: `Borrando «${world.name}»…`,
+      subtitle: 'Se eliminarán las carpetas guardadas de este mundo. El servidor no se reinicia.',
+      successTitle: 'Mundo borrado',
+      successSubtitle: `«${world.name}» se eliminó del almacén de mundos.`,
+      successNote: 'Borrado completado.',
+      errorTitle: 'No se pudo borrar el mundo',
+      successToast: `Mundo «${world.name}» borrado`,
+      errorToast: 'No se pudo borrar el mundo',
+      fallbackSteps: WORLD_DELETE_FALLBACK_STEPS,
+      execute: (onStep) => api.deleteWorld(world.id, confirmName, onStep),
+    });
+  }
+
+  function openDeleteWorldModal(worldId) {
+    if (!ui.state || ui.state.server.state !== 'online') return;
+    const worlds = ui.state.worlds || { activeId: null, items: [] };
+    const target = (worlds.items || []).find((world) => world.id === worldId);
+    if (!target) return;
+    if (worlds.activeId === worldId) {
+      showToast('No puedes borrar el mundo activo. Activa otro mundo primero.', 'info');
+      return;
+    }
+    const safeName = escapeHtml(target.name);
+
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="delete-world-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-danger">${icon('trash')}</div>
+          <h3 id="delete-world-title">Borrar «${safeName}»</h3>
+          <p>Se eliminarán <strong>permanentemente</strong> las carpetas guardadas de este mundo en el almacén. <strong>Esta acción no se puede deshacer.</strong> El servidor no se reinicia y el mundo activo no se puede borrar.</p>
+          <form class="modal-form" id="delete-world-form" novalidate autocomplete="off">
+            <label class="form-label" for="delete-world-confirm">Escribe <strong>${safeName}</strong> para confirmar</label>
+            <input class="input" id="delete-world-confirm" type="text" placeholder="${safeName}" autocomplete="off" spellcheck="false" />
+            <p class="form-error" id="delete-world-error" role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-danger-solid" id="delete-world-submit" disabled>${icon('trash')} Borrar mundo</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#delete-world-form', root);
+    const input = $('#delete-world-confirm', root);
+    const error = $('#delete-world-error', root);
+    const submit = $('#delete-world-submit', root);
+    if (input && document.contains(input)) input.focus({ preventScroll: true });
+
+    const matches = () => input.value.trim().toLowerCase() === String(target.name).toLowerCase();
+    const showError = (message) => {
+      error.textContent = message;
+      error.hidden = false;
+    };
+
+    input.addEventListener('input', () => {
+      error.hidden = true;
+      submit.disabled = !matches();
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!matches()) {
+        showError(`Escribe «${target.name}» exactamente para confirmar el borrado.`);
+        input.focus();
+        return;
+      }
+      const confirmName = input.value.trim();
+      closeModal();
+      runWorldDeleteFlow({ id: target.id, name: target.name }, confirmName);
+    });
+  }
+
   function handleToggleOp(rawName) {
     const name = String(rawName || '');
     if (!name || !ui.state) return;
@@ -1661,9 +1748,12 @@
               : `<p class="world-note">${icon('layers')} <span>Guardado en el almacén de mundos. Actívalo para jugar en él.</span></p>`}
           </div>
           <div class="world-card-foot">
-            ${isActive
-              ? `<button type="button" class="btn btn-ghost world-active-btn" disabled>${icon('check')} Mundo activo</button>`
-              : `<button type="button" class="btn btn-gold" data-action="switch-world" data-world-id="${escapeHtml(world.id)}" ${disabled}>${icon('rotate')} Activar mundo</button>`}
+            <div class="world-card-actions">
+              ${isActive
+                ? `<button type="button" class="btn btn-ghost world-active-btn" disabled>${icon('check')} Mundo activo</button>`
+                : `<button type="button" class="btn btn-gold" data-action="switch-world" data-world-id="${escapeHtml(world.id)}" ${disabled}>${icon('rotate')} Activar mundo</button>
+                   <button type="button" class="btn btn-ghost world-delete-btn" data-action="delete-world" data-world-id="${escapeHtml(world.id)}" ${disabled} title="Borrar mundo" aria-label="Borrar mundo ${escapeHtml(world.name)}">${icon('trash')}</button>`}
+            </div>
           </div>
         </article>`;
     }).join('');
@@ -1696,7 +1786,7 @@
 
       <p class="worlds-footnote">
         ${icon('info')}
-        <span>Los mundos se guardan dentro de la carpeta de datos de Minecraft, en <code>bloque-central/worlds</code>. Los mods, plugins y la configuración son globales del servidor; al alternar solo cambian las carpetas del mundo. Crear o activar un mundo reinicia el servidor.</span>
+        <span>Los mundos se guardan dentro de la carpeta de datos de Minecraft, en <code>bloque-central/worlds</code>. Los mods, plugins y la configuración son globales del servidor; al alternar solo cambian las carpetas del mundo. Crear o activar un mundo reinicia el servidor; borrar un mundo inactivo no lo reinicia.</span>
       </p>`;
   }
 
@@ -2175,6 +2265,9 @@
         break;
       case 'switch-world':
         openSwitchWorldConfirm(target.dataset.worldId);
+        break;
+      case 'delete-world':
+        openDeleteWorldModal(target.dataset.worldId);
         break;
       case 'edit-server-profile':
         openEditServerModal();

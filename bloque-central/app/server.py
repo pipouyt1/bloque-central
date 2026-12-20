@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -856,6 +856,9 @@ class MinecraftBridge:
 
     def _apply_world_override_locked(self) -> None:
         if not self._world_op or not self._world_op.get("active"):
+            return
+        # Borrar un mundo inactivo no detiene ni reinicia el servidor.
+        if self._world_op.get("type") == "delete":
             return
         step = int(self._world_op.get("step") or 0)
         if step in (0, 1, 2):
@@ -1911,6 +1914,95 @@ class MinecraftBridge:
                 daemon=True,
             ).start()
 
+    def start_world_delete(self, raw_id, raw_confirm) -> None:
+        world_id = str(raw_id if raw_id is not None else "").strip()
+        confirm = str(raw_confirm if raw_confirm is not None else "").strip()
+        with self._action_lock:
+            self._assert_ready()
+            with self._state_lock:
+                if not self._worlds_items:
+                    raise ActionError(
+                        "La lista de mundos aún no está disponible. Espera un momento e inténtalo de nuevo.",
+                        409,
+                    )
+                if world_id == self._worlds_active_id:
+                    raise ActionError("No puedes borrar el mundo activo. Activa otro mundo primero.", 409)
+                target = next((w for w in self._worlds_items if w.get("id") == world_id), None)
+                if target is None:
+                    raise ActionError("El mundo seleccionado no existe.", 404)
+                target_name = str(target.get("name") or world_id)
+                if confirm.casefold() != target_name.casefold():
+                    raise ActionError("El nombre de confirmación no coincide con el del mundo.", 400)
+                self._world_op = {
+                    "active": True,
+                    "type": "delete",
+                    "step": 0,
+                    "done": False,
+                    "error": None,
+                    "targetId": world_id,
+                    "targetName": target_name,
+                }
+            self._add_action_log("warn", f"Borrando mundo «{target_name}»…")
+            threading.Thread(
+                target=self._delete_worker,
+                args=(world_id, target_name),
+                name="mc-world-delete",
+                daemon=True,
+            ).start()
+
+    def _delete_worker(self, world_id: str, target_name: str) -> None:
+        step = 0
+        storage = os.path.join(self._worlds_storage_root(), world_id)
+        try:
+            # Paso 0: comprobar (el mundo ya está inactivo en el almacén).
+            step = 0
+            self._set_world_step(0)
+            self.refresh_state()
+
+            # Paso 1: borrar las carpetas guardadas y actualizar la lista.
+            step = 1
+            self._set_world_step(1)
+            self._add_action_log("info", "Eliminando las carpetas guardadas del mundo…")
+            try:
+                if os.path.lexists(storage):
+                    self._remove_path(storage)
+            except OSError as exc:
+                raise RuntimeError(f"No se pudieron borrar los archivos del mundo: {exc}") from exc
+
+            with self._state_lock:
+                active_id = self._worlds_active_id
+                new_items = [copy.deepcopy(w) for w in self._worlds_items if w.get("id") != world_id]
+            self._persist_worlds_meta(active_id, new_items)
+            self._add_action_log("ok", f"Mundo «{target_name}» borrado del almacén.")
+            with self._state_lock:
+                self._world_op = {
+                    "active": False,
+                    "type": "delete",
+                    "step": 2,
+                    "done": True,
+                    "error": None,
+                    "targetId": world_id,
+                    "targetName": target_name,
+                }
+            self.refresh_state()
+        except Exception as exc:
+            message = str(exc) or "Error inesperado al borrar el mundo."
+            with self._state_lock:
+                self._world_op = {
+                    "active": False,
+                    "type": "delete",
+                    "step": step,
+                    "done": True,
+                    "error": message,
+                    "targetId": world_id,
+                    "targetName": target_name,
+                }
+            self._add_action_log("error", f"No se pudo borrar el mundo «{target_name}»: {message}")
+            try:
+                self.refresh_state()
+            except Exception:
+                pass
+
     def _world_worker(self, op_type: str, target_id: str, new_name) -> None:
         step = 0
         level = self._safe_level_name()
@@ -2460,6 +2552,17 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 payload = self._read_json_body()
                 self.bridge.start_world_switch(payload.get("id"))
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
+        if path == "/api/worlds/delete":
+            try:
+                payload = self._read_json_body()
+                self.bridge.start_world_delete(payload.get("id"), payload.get("confirmName"))
                 self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})

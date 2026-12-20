@@ -1890,7 +1890,20 @@ code {
   border-top: 1px solid rgba(255, 255, 255, .06);
 }
 
-.world-card-foot .btn { width: 100%; }
+.world-card-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+}
+
+.world-card-actions .btn { flex: 1; width: auto; }
+.world-card-actions .world-delete-btn { flex: none; width: 38px; padding: 7px 9px; }
+.world-delete-btn:hover:not(:disabled) {
+  background: rgba(240, 104, 92, .12);
+  border-color: rgba(240, 104, 92, .28);
+  color: #ff9c94;
+}
 
 .world-active-btn {
   cursor: default;
