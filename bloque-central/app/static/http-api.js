@@ -72,9 +72,9 @@
   ];
 
   const SOFT_RETURN_STEPS = [
-    { key: 'start', label: 'Iniciando el servidor principal', detail: 'Arrancando mc-server y esperando RCON' },
-    { key: 'notice', label: 'Avisando en el mundo destino', detail: 'Barra de jefe con la cuenta atrás' },
-    { key: 'transfer', label: 'Devolviendo a todos', detail: 'Transfiriendo jugadores al mundo original' },
+    { key: 'prepare', label: 'Preparando la devolución', detail: 'Reconectando a los jugadores con el dominio del mundo de espera' },
+    { key: 'start', label: 'Iniciando el servidor principal', detail: 'Deteniendo mantenimiento, arrancando mc-server y esperando RCON' },
+    { key: 'transfer', label: 'Avisando y devolviendo a todos', detail: 'Barra de jefe en el mundo destino y transferencia al mundo original' },
     { key: 'finish', label: 'Finalizando', detail: 'Servidor principal de vuelta en línea' },
   ];
 

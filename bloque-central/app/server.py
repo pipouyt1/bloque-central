@@ -37,7 +37,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.13.1"
+APP_VERSION = "0.13.2"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -72,6 +72,7 @@ BOSSBAR_COLORS = ("blue", "green", "pink", "purple", "red", "yellow", "white")
 BOSSBAR_DEFAULT_COLOR = "yellow"
 BOSSBAR_MAX_LENGTH = 160
 SOFT_DEFAULT_DELAY = 5.0
+SOFT_DEST_RECONNECT_WAIT = 3.5
 TRANSFER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
 MAINTENANCE_CONTAINER_NAME = "bc-maintenance"
 MAINTENANCE_SCRIPT_NAME = "maintenance_gateway.py"
@@ -5219,9 +5220,55 @@ class MinecraftBridge:
     def _soft_return_worker(self, soft_snapshot, primary_target, text, color, delay) -> None:
         step = 0
         old_policy = soft_snapshot.get("primaryOldPolicy") or "unless-stopped"
+        dest_id = soft_snapshot.get("destinationId")
         try:
-            # Paso 0: quitar la pasarela de mantenimiento y arrancar el servidor principal.
+            with self._instances_lock:
+                dest_defn = next((copy.deepcopy(d) for d in self._instances_items if d.get("id") == dest_id), None)
+            dest_name = (
+                soft_snapshot.get("destinationName")
+                or (dest_defn.get("worldName") if dest_defn else None)
+                or dest_id
+                or "el mundo alternativo"
+            )
+
+            # Paso 0: los jugadores que entraron por la dirección original durante el Apagado Suave
+            # están conectados a través de la pasarela de mantenimiento. Antes de apagarla hay que
+            # reconectarlos al dominio propio del mundo de espera para no expulsarlos.
             step = 0
+            if self._maintenance_is_running():
+                self._set_soft_step(step, "Reconectando a los jugadores con el dominio del mundo de espera…")
+                if dest_defn is None or not self._secondary_is_running(dest_defn):
+                    raise RuntimeError(
+                        "El mundo de espera no está en ejecución; no se puede reconectar a los jugadores antes de volver."
+                    )
+                dest_cname = self._secondary_container_name(dest_defn)
+                players_text = self._rcon_in(dest_cname, "list", timeout=4.0, required=False)
+                parsed_players = parse_player_list(players_text) if players_text else None
+                if parsed_players is not None and parsed_players[0] == 0:
+                    self._add_action_log(
+                        "info",
+                        "No hay jugadores conectados en el mundo de espera; no hace falta reconectar antes de retirar el mantenimiento.",
+                    )
+                else:
+                    dest_target = self._target_from_tunnel_for_port(dest_defn["port"])
+                    if not dest_target:
+                        raise RuntimeError(
+                            "El mundo de espera necesita un túnel de playit activo (su propio dominio) para reconectar a los jugadores antes de volver al mundo original."
+                        )
+                    reconnect_cmd = f"transfer {dest_target['host']} {int(dest_target['port'])} @a"
+                    self._rcon_in(dest_cname, reconnect_cmd, required=True)
+                    self._add_action_log("rcon", reconnect_cmd)
+                    self._add_action_log(
+                        "info",
+                        f"Reconectando jugadores al dominio del mundo de espera ({dest_target['host']}:{dest_target['port']}) antes de retirar el mantenimiento…",
+                    )
+                    if self._stop_event.wait(SOFT_DEST_RECONNECT_WAIT):
+                        pass
+            else:
+                self._set_soft_step(step, "Preparando la devolución al mundo original…")
+
+            # Paso 1: quitar la pasarela de mantenimiento y arrancar el servidor principal.
+            step = 1
             self._set_soft_step(step, "Deteniendo el mantenimiento e iniciando el servidor principal…")
             self._stop_maintenance_gateway(remove=True)
             ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
@@ -5243,12 +5290,8 @@ class MinecraftBridge:
             self.refresh_state()
             self._add_action_log("ok", "Servidor principal de nuevo en línea.")
 
-            # Paso 1: avisar en la instancia destino y devolver a todos los jugadores.
-            step = 1
-            dest_id = soft_snapshot.get("destinationId")
-            with self._instances_lock:
-                dest_defn = next((copy.deepcopy(d) for d in self._instances_items if d.get("id") == dest_id), None)
-            dest_name = soft_snapshot.get("destinationName") or (dest_defn.get("worldName") if dest_defn else None) or dest_id or "el mundo alternativo"
+            # Paso 2: avisar en la instancia destino y devolver a todos los jugadores al mundo original.
+            step = 2
             if dest_defn is not None and self._secondary_is_running(dest_defn):
                 cname = self._secondary_container_name(dest_defn)
                 self._set_soft_step(step, f"Devolviendo jugadores desde «{dest_name}»…")
@@ -5265,8 +5308,8 @@ class MinecraftBridge:
             else:
                 self._add_action_log("warn", "La instancia destino no está en ejecución; no había jugadores que devolver.")
 
-            # Paso 2: limpiar el estado de apagado suave.
-            step = 2
+            # Paso 3: limpiar el estado de apagado suave.
+            step = 3
             self._set_soft_step(step, "Finalizando la devolución…")
             now = utc_now_iso()
             with self._state_lock:
@@ -5283,7 +5326,7 @@ class MinecraftBridge:
                 self._soft_op = {
                     "active": False,
                     "type": "return",
-                    "step": 3,
+                    "step": 4,
                     "done": True,
                     "error": None,
                     "message": "Jugadores devueltos al mundo original.",
