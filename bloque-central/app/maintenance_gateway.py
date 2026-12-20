@@ -23,7 +23,13 @@ import sys
 import threading
 import time
 
-CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+DRAIN_FLAG = os.path.join(BASE_DIR, "drain.flag")
+DRAINED_FLAG = os.path.join(BASE_DIR, "drained.flag")
+
+_active_lock = threading.Lock()
+_active_clients = 0
 
 COLOR_CODES = {
     "0": "black", "1": "dark_blue", "2": "dark_green", "3": "dark_aqua",
@@ -293,6 +299,9 @@ def proxy_login(conn: socket.socket, raw_handshake: bytes, config: dict) -> None
 
 
 def handle_client(conn: socket.socket) -> None:
+    global _active_clients
+    with _active_lock:
+        _active_clients += 1
     try:
         conn.settimeout(10.0)
         config = read_config()
@@ -303,7 +312,8 @@ def handle_client(conn: socket.socket) -> None:
             return
         if next_state == 1:
             serve_status(conn, config, protocol)
-        elif next_state == 2:
+        elif next_state in (2, 3):
+            # 2 = login normal, 3 = login por transferencia (/transfer)
             proxy_login(conn, raw_handshake, config)
     except OSError:
         pass
@@ -312,6 +322,8 @@ def handle_client(conn: socket.socket) -> None:
             conn.close()
         except OSError:
             pass
+        with _active_lock:
+            _active_clients -= 1
 
 
 def serve() -> None:
@@ -325,18 +337,42 @@ def serve() -> None:
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((host, port))
     server.listen(128)
+    server.settimeout(0.3)
     print(
         f"[maintenance] escuchando en {host}:{port} -> standby {config.get('standbyHost', '127.0.0.1')}:{config.get('standbyPort', 25566)}",
         flush=True,
     )
     try:
-        while True:
-            conn, _addr = server.accept()
+        while not os.path.exists(DRAIN_FLAG):
+            try:
+                conn, _addr = server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
             threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
     except KeyboardInterrupt:
         pass
     finally:
-        server.close()
+        try:
+            server.close()
+        except OSError:
+            pass
+    if os.path.exists(DRAIN_FLAG):
+        # Drenaje: se libera el puerto para el servidor principal sin cortar las
+        # conexiones que ya están pasando por la pasarela hacia el mundo de espera.
+        try:
+            with open(DRAINED_FLAG, "w", encoding="utf-8") as handle:
+                handle.write("1")
+        except OSError:
+            pass
+        print("[maintenance] drenando: puerto liberado, esperando conexiones activas…", flush=True)
+        while True:
+            with _active_lock:
+                active = _active_clients
+            if active <= 0:
+                break
+            time.sleep(0.2)
 
 
 if __name__ == "__main__":

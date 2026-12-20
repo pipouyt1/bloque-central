@@ -37,7 +37,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.13.2"
+APP_VERSION = "0.13.3"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -72,7 +72,6 @@ BOSSBAR_COLORS = ("blue", "green", "pink", "purple", "red", "yellow", "white")
 BOSSBAR_DEFAULT_COLOR = "yellow"
 BOSSBAR_MAX_LENGTH = 160
 SOFT_DEFAULT_DELAY = 5.0
-SOFT_DEST_RECONNECT_WAIT = 3.5
 TRANSFER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
 MAINTENANCE_CONTAINER_NAME = "bc-maintenance"
 MAINTENANCE_SCRIPT_NAME = "maintenance_gateway.py"
@@ -4689,8 +4688,38 @@ class MinecraftBridge:
                 return image
         return None
 
+    def _maintenance_flag_path(self, name: str) -> str:
+        return os.path.join(self._maintenance_bundle_dir(), name)
+
+    def _drain_maintenance_gateway(self, timeout: float = 4.0) -> bool:
+        """Pide a la pasarela que cierre el puerto de escucha pero mantenga las conexiones activas."""
+        if not self._maintenance_is_running():
+            return False
+        drain = self._maintenance_flag_path("drain.flag")
+        drained = self._maintenance_flag_path("drained.flag")
+        try:
+            if os.path.exists(drained):
+                os.remove(drained)
+            with open(drain, "w", encoding="utf-8") as handle:
+                handle.write("1")
+        except OSError:
+            return False
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self._stop_event.is_set():
+            if os.path.isfile(drained):
+                return True
+            time.sleep(0.1)
+        return os.path.isfile(drained)
+
     def _start_maintenance_gateway(self, standby_port: int, prefs: dict) -> None:
         self._write_maintenance_bundle(standby_port, prefs)
+        for flag in ("drain.flag", "drained.flag"):
+            try:
+                flag_path = self._maintenance_flag_path(flag)
+                if os.path.exists(flag_path):
+                    os.remove(flag_path)
+            except OSError:
+                pass
         host_bundle = self._maintenance_host_bundle_dir()
         # La imagen del add-on ya está en el Docker local (está basada en python:3.12-alpine)
         # y trae Python; así no hace falta descargar ni tener la etiqueta python:3.12-alpine.
@@ -4710,7 +4739,7 @@ class MinecraftBridge:
                 "bloque-central.role": "maintenance",
             },
             "HostConfig": {
-                "Binds": [f"{host_bundle}:/app:ro"],
+                "Binds": [f"{host_bundle}:/app:rw"],
                 "NetworkMode": "host",
                 "Memory": MAINTENANCE_MEMORY_BYTES,
                 "MemorySwap": MAINTENANCE_MEMORY_BYTES,
@@ -5231,46 +5260,31 @@ class MinecraftBridge:
                 or "el mundo alternativo"
             )
 
-            # Paso 0: los jugadores que entraron por la dirección original durante el Apagado Suave
-            # están conectados a través de la pasarela de mantenimiento. Antes de apagarla hay que
-            # reconectarlos al dominio propio del mundo de espera para no expulsarlos.
+            # Paso 0: drenar la pasarela de mantenimiento. Cierra su puerto de escucha para
+            # que el servidor principal pueda arrancar en 25565, pero mantiene vivas las
+            # conexiones de los jugadores que entraron por la dirección original hasta que
+            # reciban la transferencia al mundo original.
             step = 0
             if self._maintenance_is_running():
-                self._set_soft_step(step, "Reconectando a los jugadores con el dominio del mundo de espera…")
-                if dest_defn is None or not self._secondary_is_running(dest_defn):
-                    raise RuntimeError(
-                        "El mundo de espera no está en ejecución; no se puede reconectar a los jugadores antes de volver."
-                    )
-                dest_cname = self._secondary_container_name(dest_defn)
-                players_text = self._rcon_in(dest_cname, "list", timeout=4.0, required=False)
-                parsed_players = parse_player_list(players_text) if players_text else None
-                if parsed_players is not None and parsed_players[0] == 0:
+                self._set_soft_step(step, "Liberando el puerto original sin cortar a los jugadores conectados…")
+                drained = self._drain_maintenance_gateway(timeout=4.0)
+                if drained:
                     self._add_action_log(
                         "info",
-                        "No hay jugadores conectados en el mundo de espera; no hace falta reconectar antes de retirar el mantenimiento.",
+                        "Pasarela de mantenimiento en drenaje: puerto original liberado; las conexiones existentes siguen activas.",
                     )
                 else:
-                    dest_target = self._target_from_tunnel_for_port(dest_defn["port"])
-                    if not dest_target:
-                        raise RuntimeError(
-                            "El mundo de espera necesita un túnel de playit activo (su propio dominio) para reconectar a los jugadores antes de volver al mundo original."
-                        )
-                    reconnect_cmd = f"transfer {dest_target['host']} {int(dest_target['port'])} @a"
-                    self._rcon_in(dest_cname, reconnect_cmd, required=True)
-                    self._add_action_log("rcon", reconnect_cmd)
                     self._add_action_log(
-                        "info",
-                        f"Reconectando jugadores al dominio del mundo de espera ({dest_target['host']}:{dest_target['port']}) antes de retirar el mantenimiento…",
+                        "warn",
+                        "La pasarela de mantenimiento no confirmó el drenaje; se detendrá para liberar el puerto.",
                     )
-                    if self._stop_event.wait(SOFT_DEST_RECONNECT_WAIT):
-                        pass
+                    self._stop_maintenance_gateway(remove=True)
             else:
                 self._set_soft_step(step, "Preparando la devolución al mundo original…")
 
-            # Paso 1: quitar la pasarela de mantenimiento y arrancar el servidor principal.
+            # Paso 1: arrancar el servidor principal (la pasarela sigue viva con las conexiones existentes).
             step = 1
-            self._set_soft_step(step, "Deteniendo el mantenimiento e iniciando el servidor principal…")
-            self._stop_maintenance_gateway(remove=True)
+            self._set_soft_step(step, "Iniciando el servidor principal…")
             ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
             self._update_restart_policy(old_policy)
             try:
@@ -5307,6 +5321,10 @@ class MinecraftBridge:
                     pass
             else:
                 self._add_action_log("warn", "La instancia destino no está en ejecución; no había jugadores que devolver.")
+
+            # La pasarela en drenaje ya no escucha; ahora que las transferencias se han
+            # entregado y las conexiones antiguas se han cerrado, se elimina del todo.
+            self._stop_maintenance_gateway(remove=True)
 
             # Paso 3: limpiar el estado de apagado suave.
             step = 3

@@ -137,7 +137,7 @@ Durante el Apagado Suave, el add-on arranca un contenedor mínimo (`bc-maintenan
 - **Ping de la lista de servidores**: responde con un **mensaje de mantenimiento editable de 2 líneas** (colores `§`), **icono opcional 64×64** (si no se elige, usa el icono actual del servidor) y versión «Mantenimiento». La dirección original de playit.gg se ve **en línea** con ese mensaje en lugar del cartel «Offline» de Playit.
 - **Entrar a jugar**: reenvía el TCP en bruto al mundo de espera (`127.0.0.1:<puerto de la instancia>`); el login, online-mode y los mods los gestiona la instancia de espera. Si no está disponible, envía un mensaje de desconexión editable.
 - **Edición**: el mensaje y el icono se editan antes de confirmar el Apagado Suave y también en caliente con el botón **Mantenimiento** (el gateway lee la configuración en cada conexión).
-- **Devolver a todos**: primero reconecta a los jugadores que entraron por la pasarela al dominio propio del mundo de espera (para no expulsarlos al retirar el mantenimiento), luego detiene y elimina la pasarela, arranca `mc-server`, espera a RCON y transfiere a todos de vuelta al mundo original. Mientras el apagado suave está activo, el watchdog no pausa la instancia de espera.
+- **Devolver a todos**: pone la pasarela en **drenaje** (cierra el puerto de escucha para liberar `25565` pero mantiene vivas las conexiones existentes), arranca `mc-server`, espera a RCON, avisa con la barra de jefe en el mundo de espera y transfiere a todos al dominio original; después elimina la pasarela. Mientras el apagado suave está activo, el watchdog no pausa la instancia de espera.
 
 ## Ocultar los logs de RCON en el chat
 
