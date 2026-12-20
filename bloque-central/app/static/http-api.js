@@ -276,7 +276,8 @@
       const data = await this._request('restart', { method: 'POST', body: JSON.stringify({}) });
       if (data && data.state) this._applyState(data.state, true);
 
-      const deadline = Date.now() + 150000;
+      // El backend espera hasta 300 s a que RCON responda tras reiniciar (Forge con mods).
+      const deadline = Date.now() + 330000;
       let lastStep = -1;
       let networkFailures = 0;
 

@@ -6,7 +6,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 
 ## Funciones
 
-- **Resumen**: estado del servidor, uptime, RAM/CPU, TPS de Paper, jugadores conectados, escena CSS animada del mundo (día/mediodía/noche/medianoche y despejado/lluvia/tormenta), cambio rápido Día/Noche, dificultad, guardar mundo, anunciar y actividad reciente.
+- **Resumen**: estado del servidor, uptime, RAM/CPU, TPS (en Paper/Spigot; en Forge se muestra sin datos), jugadores conectados, escena CSS animada del mundo (día/mediodía/noche/medianoche y despejado/lluvia/tormenta), cambio rápido Día/Noche, dificultad, guardar mundo, anunciar y actividad reciente.
 - **Jugadores**: lista de conectados, administradores OP (dar OP por nombre o quitar con confirmación) y lista blanca (activar/desactivar, añadir y quitar).
 - **Mundo**: hora del mundo (`time set`), clima (`weather`) y dificultad (`difficulty`) con descripciones.
 - **Consola**: salida en vivo con los logs reales del contenedor y ejecución de comandos con **allowlist**: `list`, `tps`, `save-all`, `time set …`, `difficulty …`, `weather …`, `say …`, `op …`, `deop …`, `whitelist …`. Comandos como `stop` se rechazan.
@@ -51,14 +51,28 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 
 - **Estado, uptime, RAM y CPU**: se leen de Docker (`inspect` y `stats`).
 - **Jugadores**: del comando RCON `list`. RCON no da el ping de cada jugador, así que en modo real se muestra solo el tiempo de sesión (contado desde que el panel lo detecta).
-- **TPS**: del comando `tps` de Paper.
-- **Hora del mundo**: de `time query day` (se muestra el reloj real del juego).
+- **TPS**: del comando `tps` de Paper/Spigot. En Forge/Vanilla ese comando no existe: se muestra `—` / *Sin datos* y el resto del panel funciona igual.
+- **Hora del mundo**: de `time query day` o `time query daytime` según la versión (se muestra el reloj real del juego).
 - **Dificultad**: del comando `difficulty`.
 - **Clima**: RCON no permite consultarlo; empieza en *Despejado* y se actualiza al cambiarlo desde el panel.
 - **OP y lista blanca**: se leen de `/data/ops.json`, `/data/whitelist.json` y `server.properties` dentro del contenedor.
 - **Consola y actividad**: se leen los logs del contenedor y se filtran las líneas internas de RCON.
 - **Reinicio**: `save-all` → `stop` por RCON → espera a que Docker relance el contenedor (tiene `restart=unless-stopped`; si no lo hace, el add-on llama a iniciar) → espera a que RCON responda.
 - **Comandos**: se ejecutan por RCON con una allowlist validada en el backend; el panel nunca ejecuta una consola arbitraria.
+
+## Compatibilidad con Forge / NeoForge
+
+El panel también funciona si cambias el motor de Paper a **Forge** o **NeoForge** (por ejemplo `TYPE=FORGE` o `TYPE=NEOFORGE` en `itzg/minecraft-server`):
+
+- `list`, `op`, `deop`, `whitelist`, `save-all`, `stop`, `say`, `weather`, `time set` y `difficulty` son comandos vanilla y funcionan igual por RCON.
+- **TPS**: `tps` es un comando de Paper/Spigot; en Forge/Vanilla no existe. El backend lo detecta, deja de consultarlo cada 4 s y el panel muestra `—` / *Sin datos* (lo reintenta cada 60 s por si algún mod lo añade). Nada más se rompe.
+- **Hora del mundo**: soporta el formato moderno (`time query day` → `... at N tick(s)`) y el antiguo (`time query daytime` → `The time is N`).
+- **Logs**: se limpian también los prefijos de Forge/Vanilla (`[12:34:56] [Server thread/INFO] [minecraft/...]: ...`) y se sigue filtrando el ruido de RCON.
+- **Reinicio**: el backend espera hasta 300 s a que RCON responda tras arrancar, porque Forge con mods tarda más que Paper.
+- **Versión**: si el comando `version` no está disponible, se usa el tipo y la versión del contenedor (por ejemplo `Forge 1.20.1`).
+- **Memoria**: se lee `MEMORY` del contenedor; si le das más RAM a Forge, la tarjeta de recursos se actualiza sola.
+
+Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true` (misma contraseña y puerto RCON), pon los mods en `/data/mods` (los plugins de Paper en `/data/plugins` no se cargan en Forge) y ajusta `MEMORY` según los mods. En tu HA no hay que cambiar nada en el add-on: sigue apuntando al mismo contenedor `mc-server`.
 
 ## Seguridad
 
@@ -83,7 +97,7 @@ Revisa la pestaña **Registro / Log** del add-on **Bloque Central** en Home Assi
 - **La instalación (build) falla**:
   - Hace falta conexión a internet en HA para descargar `python:3.12-alpine`. El registro de instalación indica el motivo exacto.
 - **El reinicio falla**:
-  - Mira el registro del add-on y la consola de `mc-server`. El add-on espera hasta 25 s a que se detenga, hasta 35 s a que arranque y hasta 120 s a que RCON responda.
+  - Mira el registro del add-on y la consola de `mc-server`. El add-on espera hasta 25 s a que se detenga, hasta 35 s a que arranque y hasta 300 s a que RCON responda (Forge con mods puede tardar bastante).
 
 ## Estructura del repositorio
 

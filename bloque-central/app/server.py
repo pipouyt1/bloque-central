@@ -2,12 +2,12 @@
 """Bloque Central - puente local entre el panel HTML y mc-server.
 
 Se ejecuta como add-on local de Home Assistant (ingress en el puerto 8099).
-No usa dependencias externas: solo la librerÃ­a estÃ¡ndar de Python.
+No usa dependencias externas: solo la librería estándar de Python.
 
 - Habla con Docker por el socket Unix (/var/run/docker.sock).
 - Ejecuta RCON dentro del contenedor mc-server con `rcon-cli` (itzg/minecraft-server).
-- Lee ops.json, whitelist.json y server.properties con `cat` vÃ­a Docker exec.
-- Sirve el panel estÃ¡tico y una API JSON que consume `http-api.js`.
+- Lee ops.json, whitelist.json y server.properties con `cat` vía Docker exec.
+- Sirve el panel estático y una API JSON que consume `http-api.js`.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -45,6 +45,20 @@ PAPER_PREFIX_RES = (
     re.compile(r"^\[[0-9:]+(?: (INFO|WARN|ERROR|DEBUG|TRACE))?\]\s*\[[^\]]+\]\s*:\s*"),
     re.compile(r"^\[[0-9:]+(?: (INFO|WARN|ERROR|DEBUG|TRACE))?\]\s*:\s*"),
 )
+# Formato típico de Forge / Vanilla:
+#   [12:34:56] [Server thread/INFO] [minecraft/DedicatedServer]: mensaje
+#   [12:34:56] [main/INFO] [cpw.mods.modlauncher.Launcher/MODLAUNCHER]: mensaje
+FORGE_PREFIX_RES = (
+    re.compile(
+        r"^\[[0-9:]+\]\s*\[[^\]]+/(INFO|WARN|ERROR|DEBUG|TRACE|FATAL)\]\s*(?:\[[^\]]+\]\s*)*:\s*"
+    ),
+    re.compile(
+        r"^\[[^\]]+/(INFO|WARN|ERROR|DEBUG|TRACE|FATAL)\]\s*(?:\[[^\]]+\]\s*)*:\s*"
+    ),
+)
+LOG_PREFIX_RES = PAPER_PREFIX_RES + FORGE_PREFIX_RES
+# Los servidores Forge con mods pueden tardar bastante en abrir RCON tras un reinicio.
+RCON_READY_TIMEOUT = 300.0
 
 
 # ---------------------------------------------------------------------------
@@ -55,7 +69,7 @@ class DockerError(Exception):
 
 
 class ActionError(Exception):
-    """Error de validaciÃ³n o de ejecuciÃ³n de una acciÃ³n del panel."""
+    """Error de validación o de ejecución de una acción del panel."""
 
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
@@ -63,7 +77,7 @@ class ActionError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Cliente Docker mÃ­nimo por socket Unix (stdlib)
+# Cliente Docker mínimo por socket Unix (stdlib)
 # ---------------------------------------------------------------------------
 class _UnixHTTPConnection(http.client.HTTPConnection):
     def __init__(self, socket_path: str, timeout: float = 12.0):
@@ -132,7 +146,7 @@ class DockerClient:
                     message = str(obj.get("message") or obj.get("error") or "")
             except Exception:
                 message = data.decode("utf-8", "replace").strip()
-            raise DockerError(message or f"Docker respondiÃ³ HTTP {status}")
+            raise DockerError(message or f"Docker respondió HTTP {status}")
         return data, content_type
 
     def _json(self, method: str, path: str, body=None, timeout: float = 12.0):
@@ -142,7 +156,7 @@ class DockerClient:
         try:
             return json.loads(data.decode("utf-8", "replace"))
         except Exception as exc:
-            raise DockerError(f"Respuesta JSON invÃ¡lida de Docker: {exc}") from exc
+            raise DockerError(f"Respuesta JSON inválida de Docker: {exc}") from exc
 
     def inspect(self, name: str) -> dict:
         return self._json("GET", f"/containers/{quote(name, safe='')}/json", timeout=8.0)
@@ -157,7 +171,7 @@ class DockerClient:
         )
         exec_id = created.get("Id") or created.get("id")
         if not exec_id:
-            raise DockerError("Docker no devolviÃ³ un ID de exec.")
+            raise DockerError("Docker no devolvió un ID de exec.")
         data, _ = self._raw(
             "POST",
             f"/exec/{exec_id}/start",
@@ -167,14 +181,14 @@ class DockerClient:
         text = demux_docker_stream(data).decode("utf-8", "replace")
         text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
         # Docker exec devuelve HTTP 200 aunque el proceso salga con error;
-        # consultamos el cÃ³digo de salida para no confundir un fallo con Ã©xito.
+        # consultamos el código de salida para no confundir un fallo con éxito.
         try:
             info = self._json("GET", f"/exec/{exec_id}/json", timeout=5.0)
         except DockerError:
             info = {}
         exit_code = info.get("ExitCode") if isinstance(info, dict) else None
         if exit_code not in (None, 0):
-            raise DockerError(text or f"El comando terminÃ³ con cÃ³digo {exit_code}.")
+            raise DockerError(text or f"El comando terminó con código {exit_code}.")
         return text
 
     def logs(self, name: str, tail: int = 400) -> str:
@@ -322,8 +336,21 @@ def parse_difficulty(text: str):
 
 
 def parse_ticks(text: str):
+    """Formato moderno (1.21+/Paper/Forge): '... is at 6000 tick(s)'."""
     clean = strip_ansi(text)
     match = re.search(r"at\s+(-?\d+)\s+tick", clean, re.I)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def parse_legacy_ticks(text: str):
+    """Formato antiguo de `time query daytime`: 'The time is 6000'."""
+    clean = strip_ansi(text)
+    match = re.search(r"The time is\s+(-?\d+)", clean, re.I)
     if not match:
         return None
     try:
@@ -375,7 +402,7 @@ def clean_player_name(raw) -> str:
         raise ActionError("Escribe un nombre de jugador.")
     if not PLAYER_NAME_RE.match(name):
         raise ActionError(
-            "Nombre invÃ¡lido: usa entre 3 y 16 caracteres (letras, nÃºmeros o guion bajo)."
+            "Nombre inválido: usa entre 3 y 16 caracteres (letras, números o guion bajo)."
         )
     return name
 
@@ -430,7 +457,7 @@ def compute_stats(stats: dict) -> tuple[float, float]:
 
 
 def _clean_docker_log_line(rest: str):
-    """Limpia prefijos de Paper y clasifica una lÃ­nea. Devuelve (nivel, texto) o None."""
+    """Limpia prefijos de Paper/Forge/Vanilla y clasifica una línea. Devuelve (nivel, texto) o None."""
     text = strip_ansi(rest).strip()
     if not text:
         return None
@@ -438,7 +465,7 @@ def _clean_docker_log_line(rest: str):
     changed = True
     while changed:
         changed = False
-        for pattern in PAPER_PREFIX_RES:
+        for pattern in LOG_PREFIX_RES:
             match = pattern.match(text)
             if match:
                 if match.group(1) and not prefix_level:
@@ -453,7 +480,7 @@ def _clean_docker_log_line(rest: str):
     low = text.lower()
     if re.match(r"^<[^>]+>\s", text):
         level = "chat"
-    elif prefix_level == "error" or "error" in low or "exception" in low or "fatal" in low or "caused by:" in low:
+    elif prefix_level in ("error", "fatal") or "error" in low or "exception" in low or "fatal" in low or "caused by:" in low:
         level = "error"
     elif prefix_level == "warn" or "warn" in low:
         level = "warn"
@@ -591,6 +618,7 @@ class MinecraftBridge:
         self._files_ts = 0.0
         self._world_query_ts = 0.0
         self._tps_ts = 0.0
+        self._tps_supported = True  # Paper/Spigot tienen `tps`; Forge/Vanilla no.
         self._log_initialized = False
         self._log_ring = deque(maxlen=self.max_logs)
         self._action_logs = deque(maxlen=110)
@@ -658,7 +686,7 @@ class MinecraftBridge:
         text = self._rcon_safe(command, timeout=timeout)
         if text is None:
             raise ActionError(
-                "No se pudo ejecutar el comando por RCON. Revisa que el servidor estÃ© en lÃ­nea.",
+                "No se pudo ejecutar el comando por RCON. Revisa que el servidor esté en línea.",
                 502,
             )
         return text
@@ -743,7 +771,12 @@ class MinecraftBridge:
         self._version_ts = time.time()
         output = self._rcon_safe("version", timeout=15.0) or ""
         with self._state_lock:
-            candidate, full = parse_version(output, env.get("TYPE", ""))
+            env_type = env.get("TYPE", "")
+            candidate, full = parse_version(output, env_type)
+            if not full:
+                env_version = str(env.get("VERSION") or "").strip()
+                if env_version and env_version.upper() not in ("LATEST", "SNAPSHOT", "RELEASE"):
+                    candidate = f"{candidate} {env_version}"
             if candidate:
                 self._version_cache = candidate
                 self._server_cache["version"] = candidate
@@ -816,7 +849,7 @@ class MinecraftBridge:
                 except Exception as exc:  # pragma: no cover - defensivo
                     print(f"[bloque-central] Error leyendo archivos: {exc}", flush=True)
 
-            # La versiÃ³n se consulta un poco despuÃ©s de arrancar y luego muy de vez.
+            # La versión se consulta un poco después de arrancar y luego muy de vez.
             version_due = (
                 (self._version_ts == 0.0 and now - self._started_at > 3.0)
                 or (self._version_ts > 0.0 and now - self._version_ts > (600.0 if self._version_full else 20.0))
@@ -855,18 +888,30 @@ class MinecraftBridge:
                             self._server_cache["maxPlayers"] = max_players
 
             if rcon_ok:
-                # TPS cada 4 s y hora/dificultad cada 10 s: suficiente para el panel
-                # y reduce las conexiones RCON (cada `rcon-cli` genera ruido en los logs).
-                if self._tps_ts == 0.0 or now - self._tps_ts > 4.0:
+                # TPS cada 4 s (Paper) y hora/dificultad cada 10 s: suficiente para
+                # el panel y reduce las conexiones RCON (cada `rcon-cli` genera ruido).
+                # En Forge/Vanilla el comando `tps` no existe: se reintenta cada 60 s
+                # y el panel muestra "—" / "Sin datos".
+                tps_interval = 4.0 if self._tps_supported else 60.0
+                if self._tps_ts == 0.0 or now - self._tps_ts > tps_interval:
                     tps_text = self._rcon_safe("tps")
                     tps_value = parse_tps(tps_text) if tps_text is not None else None
+                    self._tps_supported = tps_value is not None
                     with self._state_lock:
                         self._server_cache["tps"] = round(tps_value, 2) if tps_value is not None else None
                     self._tps_ts = now
 
                 if self._world_query_ts == 0.0 or now - self._world_query_ts > 10.0:
-                    ticks_text = self._rcon_safe("time query day")
-                    ticks = parse_ticks(ticks_text) if ticks_text is not None else None
+                    # Formato moderno: `time query day` -> "... at N tick(s)".
+                    # Formato antiguo (Forge/Vanilla <= 1.20): `time query daytime` -> "The time is N".
+                    ticks = None
+                    timeline_text = self._rcon_safe("time query day")
+                    if timeline_text is not None:
+                        ticks = parse_ticks(timeline_text)
+                    if ticks is None:
+                        legacy_text = self._rcon_safe("time query daytime")
+                        if legacy_text is not None:
+                            ticks = parse_legacy_ticks(legacy_text)
                     diff_text = self._rcon_safe("difficulty")
                     difficulty = parse_difficulty(diff_text) if diff_text is not None else None
                     with self._state_lock:
@@ -889,7 +934,7 @@ class MinecraftBridge:
                     base_state = "starting"
                 else:
                     base_state = "offline"
-                    self._meta_error = "El servidor estÃ¡ arrancado pero RCON no responde."
+                    self._meta_error = "El servidor está arrancado pero RCON no responde."
                 self._server_cache["state"] = base_state
                 self._server_cache["uptimeSeconds"] = uptime
                 self._server_cache["cpu"] = int(round(self._stats_cache["cpu"])) if rcon_ok else 0
@@ -900,7 +945,7 @@ class MinecraftBridge:
         try:
             self.refresh_state(force_files=force_files)
         except Exception as exc:  # pragma: no cover - defensivo
-            print(f"[bloque-central] Error refrescando tras acciÃ³n: {exc}", flush=True)
+            print(f"[bloque-central] Error refrescando tras acción: {exc}", flush=True)
 
     # ----------------------------- validaciones ---------------------------
     def _assert_ready(self) -> None:
@@ -909,13 +954,13 @@ class MinecraftBridge:
             if restart and restart.get("active"):
                 raise ActionError("Hay un reinicio en curso. Espera a que termine.", 409)
             if self._server_cache.get("state") != "online":
-                raise ActionError("El servidor no estÃ¡ en lÃ­nea en este momento.", 409)
+                raise ActionError("El servidor no está en línea en este momento.", 409)
 
     # ----------------------------- acciones -------------------------------
     def action_set_time(self, preset) -> dict:
         preset = str(preset or "").strip().lower()
         if preset not in TIME_PRESETS:
-            raise ActionError("Hora del mundo no vÃ¡lida.")
+            raise ActionError("Hora del mundo no válida.")
         with self._action_lock:
             self._assert_ready()
             self._rcon_or_raise(f"time set {preset}")
@@ -931,7 +976,7 @@ class MinecraftBridge:
     def action_set_difficulty(self, level) -> dict:
         level = str(level or "").strip().lower()
         if level not in DIFFICULTIES:
-            raise ActionError("Dificultad no vÃ¡lida.")
+            raise ActionError("Dificultad no válida.")
         with self._action_lock:
             self._assert_ready()
             self._rcon_or_raise(f"difficulty {level}")
@@ -946,7 +991,7 @@ class MinecraftBridge:
     def action_set_weather(self, kind) -> dict:
         kind = str(kind or "").strip().lower()
         if kind not in WEATHERS:
-            raise ActionError("Clima no vÃ¡lido.")
+            raise ActionError("Clima no válido.")
         with self._action_lock:
             self._assert_ready()
             self._rcon_or_raise(f"weather {kind}")
@@ -984,7 +1029,7 @@ class MinecraftBridge:
                 raise ActionError(f"{name or 'Ese jugador'} no es administrador.", 409)
             self._rcon_or_raise(f"deop {existing}")
             self._add_action_log("rcon", f"deop {existing}")
-            self._add_action_log("info", f"Se quitÃ³ el OP a {existing}.")
+            self._add_action_log("info", f"Se quitó el OP a {existing}.")
             with self._state_lock:
                 self._ops = [item for item in self._ops if item.lower() != existing.lower()]
             self._refresh_after_action(force_files=True)
@@ -1008,12 +1053,12 @@ class MinecraftBridge:
             name = clean_player_name(raw_name)
             existing = next((item for item in self._whitelist["names"] if item.lower() == name.lower()), None)
             if existing:
-                raise ActionError(f"{existing} ya estÃ¡ en la lista blanca.", 409)
+                raise ActionError(f"{existing} ya está en la lista blanca.", 409)
             online = next((p["name"] for p in self._players if p["name"].lower() == name.lower()), None)
             final = online or name
             self._rcon_or_raise(f"whitelist add {final}")
             self._add_action_log("rcon", f"whitelist add {final}")
-            self._add_action_log("info", f"{final} aÃ±adido a la lista blanca.")
+            self._add_action_log("info", f"{final} añadido a la lista blanca.")
             with self._state_lock:
                 if not any(item.lower() == final.lower() for item in self._whitelist["names"]):
                     self._whitelist["names"].append(final)
@@ -1026,7 +1071,7 @@ class MinecraftBridge:
             name = str(raw_name if raw_name is not None else "").strip()
             existing = next((item for item in self._whitelist["names"] if item.lower() == name.lower()), None)
             if not existing:
-                raise ActionError(f"{name or 'Ese jugador'} no estÃ¡ en la lista blanca.", 409)
+                raise ActionError(f"{name or 'Ese jugador'} no está en la lista blanca.", 409)
             self._rcon_or_raise(f"whitelist remove {existing}")
             self._add_action_log("rcon", f"whitelist remove {existing}")
             self._add_action_log("info", f"{existing} eliminado de la lista blanca.")
@@ -1185,7 +1230,7 @@ class MinecraftBridge:
                         raise ActionError(f"{name or 'Ese jugador'} no es administrador.")
                     self._rcon_or_raise(f"deop {existing}")
                     self._add_action_log("rcon", f"deop {existing}")
-                    self._add_action_log("info", f"Se quitÃ³ el OP a {existing}.")
+                    self._add_action_log("info", f"Se quitó el OP a {existing}.")
                     with self._state_lock:
                         self._ops = [item for item in self._ops if item.lower() != existing.lower()]
                     permissions_changed = True
@@ -1209,24 +1254,24 @@ class MinecraftBridge:
                         name = clean_player_name(rest[1])
                         existing = next((item for item in self._whitelist["names"] if item.lower() == name.lower()), None)
                         if existing:
-                            raise ActionError(f"{existing} ya estÃ¡ en la lista blanca.")
+                            raise ActionError(f"{existing} ya está en la lista blanca.")
                         online = next((p["name"] for p in self._players if p["name"].lower() == name.lower()), None)
                         final = online or name
                         self._rcon_or_raise(f"whitelist add {final}")
                         self._add_action_log("rcon", f"whitelist add {final}")
-                        self._add_action_log("info", f"{final} aÃ±adido a la lista blanca.")
+                        self._add_action_log("info", f"{final} añadido a la lista blanca.")
                         self._add_action_log("out", f"Added {final} to the whitelist")
                         with self._state_lock:
                             if not any(item.lower() == final.lower() for item in self._whitelist["names"]):
                                 self._whitelist["names"].append(final)
                         permissions_changed = True
                         self._refresh_after_action(force_files=True)
-                        return {"ok": True, "output": f"{final} aÃ±adido a la lista blanca."}
+                        return {"ok": True, "output": f"{final} añadido a la lista blanca."}
                     if sub == "remove" and len(rest) == 2:
                         name = rest[1].strip()
                         existing = next((item for item in self._whitelist["names"] if item.lower() == name.lower()), None)
                         if not existing:
-                            raise ActionError(f"{name or 'Ese jugador'} no estÃ¡ en la lista blanca.")
+                            raise ActionError(f"{name or 'Ese jugador'} no está en la lista blanca.")
                         self._rcon_or_raise(f"whitelist remove {existing}")
                         self._add_action_log("rcon", f"whitelist remove {existing}")
                         self._add_action_log("info", f"{existing} eliminado de la lista blanca.")
@@ -1242,7 +1287,7 @@ class MinecraftBridge:
 
                 raise ActionError(
                     "Comando no permitido desde el panel. Prueba con: list, tps, save-all, "
-                    "time set â€¦, difficulty â€¦, weather â€¦, say â€¦, op â€¦, deop â€¦ o whitelist â€¦"
+                    "time set …, difficulty …, weather …, say …, op …, deop … o whitelist …"
                 )
         except ActionError as exc:
             message = str(exc)
@@ -1262,11 +1307,11 @@ class MinecraftBridge:
                 if self._restart and self._restart.get("active"):
                     raise ActionError("Ya hay un reinicio en curso.", 409)
                 if self._server_cache.get("state") != "online":
-                    raise ActionError("El servidor no estÃ¡ en lÃ­nea en este momento.", 409)
+                    raise ActionError("El servidor no está en línea en este momento.", 409)
                 self._restart = {"active": True, "step": 0, "done": False, "error": None}
                 self._apply_restart_override_locked()
             self._add_action_log("rcon", "save-all")
-            self._add_action_log("warn", "Reinicio solicitado desde el panel. Guardando mundoâ€¦")
+            self._add_action_log("warn", "Reinicio solicitado desde el panel. Guardando mundo…")
             threading.Thread(target=self._restart_worker, name="mc-restart", daemon=True).start()
 
     def _wait_container_running(self, expected: bool, timeout: float) -> bool:
@@ -1291,7 +1336,7 @@ class MinecraftBridge:
             try:
                 self._rcon_or_raise("save-all", timeout=12.0)
             except ActionError:
-                pass  # si falla, el stop de abajo fallarÃ¡ y se reportarÃ¡ el error
+                pass  # si falla, el stop de abajo fallará y se reportará el error
             time.sleep(0.5)
             self.refresh_state()
 
@@ -1303,7 +1348,7 @@ class MinecraftBridge:
                 self._rcon_safe("stop", timeout=8.0)
             except Exception:
                 pass
-            self._add_action_log("info", "Servidor detenido. Reiniciando contenedor mc-serverâ€¦")
+            self._add_action_log("info", "Servidor detenido. Reiniciando contenedor mc-server…")
             if not self._wait_container_running(False, timeout=25.0):
                 raise RuntimeError("El servidor no se detuvo a tiempo.")
             self.refresh_state()
@@ -1319,15 +1364,15 @@ class MinecraftBridge:
                     pass
                 started = self._wait_container_running(True, timeout=35.0)
             if not started:
-                raise RuntimeError("El contenedor mc-server no volviÃ³ a iniciarse.")
-            self._add_action_log("info", "Contenedor mc-server iniciado. Cargando el servidorâ€¦")
+                raise RuntimeError("El contenedor mc-server no volvió a iniciarse.")
+            self._add_action_log("info", "Contenedor mc-server iniciado. Cargando el servidor…")
             self.refresh_state()
 
             # Paso 3: esperar a que RCON responda
             current_step = 3
             self._set_restart_step(3)
             ready = False
-            deadline = time.time() + 120.0
+            deadline = time.time() + RCON_READY_TIMEOUT
             while time.time() < deadline and not self._stop_event.is_set():
                 text = self._rcon_safe("list", timeout=4.0)
                 if text is not None and parse_player_list(text) is not None:
@@ -1336,7 +1381,7 @@ class MinecraftBridge:
                 self.refresh_state()
                 time.sleep(1.5)
             if not ready:
-                raise RuntimeError("El servidor no respondiÃ³ por RCON despuÃ©s de iniciar.")
+                raise RuntimeError("El servidor no respondió por RCON después de iniciar.")
             self.refresh_state()
 
             with self._state_lock:
@@ -1392,11 +1437,11 @@ class MinecraftBridge:
 
 
 # ---------------------------------------------------------------------------
-# Servidor HTTP (estÃ¡tico + API)
+# Servidor HTTP (estático + API)
 # ---------------------------------------------------------------------------
 def _normalize_request_path(raw_path: str) -> str:
     path = unquote(urlparse(raw_path).path or "/")
-    # Si el proxy de ingress no quitÃ³ el prefijo, lo quitamos nosotros.
+    # Si el proxy de ingress no quitó el prefijo, lo quitamos nosotros.
     match = re.match(r"^/api/hassio_ingress/[^/]+(/.*)?$", path)
     if match:
         path = match.group(1) or "/"
@@ -1476,14 +1521,14 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             length = 0
         if length > 65536:
-            raise ActionError("El cuerpo de la peticiÃ³n es demasiado grande.", 413)
+            raise ActionError("El cuerpo de la petición es demasiado grande.", 413)
         raw = self.rfile.read(length) if length > 0 else b""
         if not raw:
             return {}
         try:
             data = json.loads(raw.decode("utf-8"))
         except Exception:
-            raise ActionError("JSON invÃ¡lido.", 400)
+            raise ActionError("JSON inválido.", 400)
         if not isinstance(data, dict):
             raise ActionError("Se esperaba un objeto JSON.", 400)
         return data
@@ -1576,7 +1621,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             return bridge.action_announce(payload.get("message"))
         if action_type == "run_command":
             return bridge.action_run_command(payload.get("command"))
-        raise ActionError("AcciÃ³n no reconocida.", 400)
+        raise ActionError("Acción no reconocida.", 400)
 
 
 class BridgeHTTPServer(ThreadingHTTPServer):
@@ -1603,14 +1648,14 @@ def main() -> None:
         port = 8099
 
     print(
-        f"[bloque-central] v{APP_VERSION} Â· contenedor={options['container_name']} Â· "
-        f"socket={socket_path} Â· static={static_dir}",
+        f"[bloque-central] v{APP_VERSION} · contenedor={options['container_name']} · "
+        f"socket={socket_path} · static={static_dir}",
         flush=True,
     )
 
     bridge = MinecraftBridge(DockerClient(socket_path), options)
 
-    # Primera carga sÃ­ncrona (sin consultar versiÃ³n aÃºn) para servir estado real cuanto antes.
+    # Primera carga síncrona (sin consultar versión aún) para servir estado real cuanto antes.
     try:
         bridge.refresh_state(force_files=True)
     except Exception as exc:
@@ -1620,7 +1665,7 @@ def main() -> None:
     httpd = BridgeHTTPServer(("0.0.0.0", port), bridge, static_dir)
 
     def _shutdown(signum, _frame):
-        print(f"[bloque-central] SeÃ±al {signum} recibida, cerrandoâ€¦", flush=True)
+        print(f"[bloque-central] Señal {signum} recibida, cerrando…", flush=True)
         bridge.stop()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
