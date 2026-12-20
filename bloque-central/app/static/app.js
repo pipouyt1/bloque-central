@@ -129,6 +129,7 @@
     { key: 'notice', label: 'Mostrando la barra de jefe', detail: 'Avisando a los jugadores conectados' },
     { key: 'transfer', label: 'Transfiriendo jugadores', detail: 'Enviando a todos al mundo destino' },
     { key: 'stop', label: 'Apagando el servidor principal', detail: 'Guardando el mundo y deteniendo mc-server' },
+    { key: 'maintenance', label: 'Activando el modo mantenimiento', detail: 'Mostrando el mensaje y redirigiendo la dirección original al mundo de espera' },
     { key: 'save', label: 'Guardando estado', detail: 'El servidor principal queda apagado suavemente' },
   ];
 
@@ -2398,10 +2399,11 @@
         <span class="soft-banner-ico">${icon('power')}</span>
         <div class="ram-banner-text">
           <strong>Servidor principal apagado suavemente</strong>
-          <span>Los jugadores están en <strong>«${destName}»</strong> (<code>${host}:${port}</code>). El mundo original está guardado; pulsa <strong>Devolver a todos</strong> para reactivarlo y traerlos de vuelta.</span>
+          <span>La dirección original muestra el <strong>mensaje de mantenimiento</strong> y redirige al mundo de espera. Los jugadores están en <strong>«${destName}»</strong> (<code>${host}:${port}</code>). Pulsa <strong>Devolver a todos</strong> para reactivar el mundo original y traerlos de vuelta.</span>
         </div>
         <div class="ram-banner-actions">
           <button type="button" class="btn btn-ghost btn-sm" data-action="open-bossbar-announce">${icon('bar-chart')} Barra de jefe</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="edit-maintenance">${icon('monitor')} Mantenimiento</button>
           <button type="button" class="btn btn-primary btn-sm" data-action="soft-return">${icon('rotate')} Devolver a todos</button>
         </div>
       </div>`;
@@ -2610,11 +2612,12 @@
                 ${icon('power')}
                 <div>
                   <strong>Apagado suave activo.</strong>
-                  <span>Los jugadores están en «${escapeHtml(soft.destinationName || 'el mundo alternativo')}» (${escapeHtml(String(soft.destinationHost || '—'))}:${escapeHtml(String(soft.destinationTransferPort || '—'))}). El servidor principal está apagado; pulsa «Devolver al mundo original» para arrancarlo y traerlos de vuelta.</span>
+                  <span>La dirección original muestra el mensaje de mantenimiento y redirige al mundo de espera. Los jugadores están en «${escapeHtml(soft.destinationName || 'el mundo alternativo')}» (${escapeHtml(String(soft.destinationHost || '—'))}:${escapeHtml(String(soft.destinationTransferPort || '—'))}). Pulsa «Devolver al mundo original» para arrancar el principal y traerlos de vuelta.</span>
                 </div>
               </div>
               <div class="instance-actions">
-                <button type="button" class="btn btn-ghost btn-sm" data-action="open-bossbar-announce">${icon('bar-chart')} Anuncio barra de jefe</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-action="open-bossbar-announce">${icon('bar-chart')} Barra de jefe</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-action="edit-maintenance">${icon('monitor')} Mantenimiento</button>
                 <button type="button" class="btn btn-primary btn-sm" data-action="soft-return">${icon('rotate')} Devolver al mundo original</button>
               </div>` : `
               <button type="button" class="btn btn-warn btn-sm primary-soft-btn" data-action="soft-shutdown" ${s.server.state === 'online' && items.length ? '' : 'disabled'} title="${items.length ? 'Apaga el servidor principal transfiriendo a los jugadores a otro mundo' : 'Crea primero una instancia secundaria (otro mundo)'}">${icon('power')} Apagado suave</button>
@@ -3094,6 +3097,130 @@
     return `El servidor principal se apaga. Te llevamos a «${destName}»…`;
   }
 
+  function maintenanceIconMarkup(url) {
+    return url
+      ? `<img src="${escapeHtml(url)}" alt="Icono de mantenimiento" />`
+      : SERVER_ICON_FALLBACK_SVG;
+  }
+
+  function renderMaintenanceEditor(prefix, prefs, currentIconUrl) {
+    const m1 = prefs && typeof prefs.message1 === 'string' && prefs.message1 ? prefs.message1 : '§c§lMANTENIMIENTO';
+    const m2 = prefs && typeof prefs.message2 === 'string' ? prefs.message2 : '§7Entra y te llevamos al mundo de espera';
+    const customUrl = prefs && prefs.iconBase64 ? `data:image/png;base64,${prefs.iconBase64}` : null;
+    const previewIcon = customUrl || currentIconUrl || null;
+    const plain1 = stripMinecraftColors(m1) || 'MANTENIMIENTO';
+    const plain2 = stripMinecraftColors(m2);
+    return `
+      <div class="maintenance-fields">
+        <div class="profile-icon-row maintenance-icon-row">
+          <div class="profile-icon-preview maintenance-icon-preview" id="${prefix}-icon-preview">${maintenanceIconMarkup(previewIcon)}</div>
+          <div class="profile-icon-controls">
+            <span class="form-label">Icono de mantenimiento (opcional)</span>
+            <div class="profile-icon-buttons">
+              <button type="button" class="btn btn-ghost btn-sm" id="${prefix}-icon-pick">${icon('upload')} Elegir icono</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="${prefix}-icon-remove">${icon('trash')} Quitar icono</button>
+            </div>
+            <input type="file" id="${prefix}-icon-input" accept="image/png,image/jpeg,image/webp" hidden />
+            <p class="form-hint" id="${prefix}-icon-status">Opcional (64×64). Si no eliges uno, se usa el icono actual del servidor.</p>
+          </div>
+        </div>
+        <label class="form-label" for="${prefix}-line1">Mensaje de mantenimiento · línea 1</label>
+        <input class="input" id="${prefix}-line1" type="text" maxlength="60" value="${escapeHtml(m1)}" placeholder="§c§lMANTENIMIENTO" spellcheck="false" />
+        <label class="form-label" for="${prefix}-line2">Línea 2 (opcional)</label>
+        <input class="input" id="${prefix}-line2" type="text" maxlength="60" value="${escapeHtml(m2)}" placeholder="§7Entra y te llevamos al mundo de espera" spellcheck="false" />
+        <p class="form-hint">Puedes usar colores de Minecraft con <code>§</code> (por ejemplo <code>§c§lMANTENIMIENTO</code>). Se muestra en la lista de servidores de la dirección original durante el Apagado Suave; al entrar, el jugador pasa al mundo de espera.</p>
+        <div class="maintenance-preview" aria-hidden="true">
+          <div class="maintenance-preview-icon" id="${prefix}-preview-icon">${maintenanceIconMarkup(previewIcon)}</div>
+          <div class="maintenance-preview-text">
+            <strong>Bloque Central</strong>
+            <span id="${prefix}-preview-line1">${escapeHtml(plain1)}</span>
+            <span id="${prefix}-preview-line2"${plain2 ? '' : ' hidden'}>${escapeHtml(plain2)}</span>
+          </div>
+          <span class="maintenance-preview-status">Mantenimiento</span>
+        </div>
+      </div>`;
+  }
+
+  function bindMaintenanceEditor(root, prefix, prefs, currentIconUrl, showError) {
+    const initialCustom = prefs && prefs.iconBase64 ? `data:image/png;base64,${prefs.iconBase64}` : null;
+    const fallbackIcon = currentIconUrl || null;
+    let iconChange = { type: 'keep', dataUrl: null };
+    const line1 = $(`#${prefix}-line1`, root);
+    const line2 = $(`#${prefix}-line2`, root);
+    const iconPreview = $(`#${prefix}-icon-preview`, root);
+    const previewIcon = $(`#${prefix}-preview-icon`, root);
+    const preview1 = $(`#${prefix}-preview-line1`, root);
+    const preview2 = $(`#${prefix}-preview-line2`, root);
+    const pickBtn = $(`#${prefix}-icon-pick`, root);
+    const removeBtn = $(`#${prefix}-icon-remove`, root);
+    const fileInput = $(`#${prefix}-icon-input`, root);
+    const iconStatus = $(`#${prefix}-icon-status`, root);
+    const defaultStatus = 'Opcional (64×64). Si no eliges uno, se usa el icono actual del servidor.';
+
+    const currentIcon = () => {
+      if (iconChange.type === 'write') return iconChange.dataUrl;
+      if (iconChange.type === 'remove') return fallbackIcon;
+      return initialCustom || fallbackIcon;
+    };
+    const updateIcon = () => {
+      const markup = maintenanceIconMarkup(currentIcon());
+      iconPreview.innerHTML = markup;
+      previewIcon.innerHTML = markup;
+      removeBtn.disabled = iconChange.type === 'remove' || (!initialCustom && iconChange.type !== 'write');
+    };
+    const updatePreview = () => {
+      preview1.textContent = stripMinecraftColors(line1.value) || 'MANTENIMIENTO';
+      const second = stripMinecraftColors(line2.value);
+      preview2.textContent = second;
+      preview2.hidden = !second;
+    };
+
+    updateIcon();
+    line1.addEventListener('input', updatePreview);
+    line2.addEventListener('input', updatePreview);
+    pickBtn.addEventListener('click', () => {
+      if (!pickBtn.disabled) fileInput.click();
+    });
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      fileInput.value = '';
+      if (!file) return;
+      pickBtn.disabled = true;
+      iconStatus.textContent = 'Procesando imagen…';
+      try {
+        const dataUrl = await resizeImageFileToPng(file, 64);
+        iconChange = { type: 'write', dataUrl };
+        updateIcon();
+        iconStatus.textContent = `${file.name} · se usará como icono de mantenimiento (64×64).`;
+        if (typeof showError === 'function') {
+          const errEl = root.querySelector('[data-error], #announce-error, #server-profile-error');
+          if (errEl) errEl.hidden = true;
+        }
+      } catch (err) {
+        if (typeof showError === 'function') showError(err && err.message ? err.message : 'No se pudo procesar la imagen.');
+        iconStatus.textContent = defaultStatus;
+      } finally {
+        pickBtn.disabled = false;
+        updateIcon();
+      }
+    });
+    removeBtn.addEventListener('click', () => {
+      if (removeBtn.disabled) return;
+      iconChange = { type: 'remove', dataUrl: null };
+      updateIcon();
+      iconStatus.textContent = 'Se usará el icono actual del servidor (o el predeterminado) si existe.';
+    });
+
+    return {
+      getPayload() {
+        const payload = { message1: line1.value.trim(), message2: line2.value.trim() };
+        if (iconChange.type === 'write' && iconChange.dataUrl) payload.iconBase64 = iconChange.dataUrl.split(',')[1];
+        else if (iconChange.type === 'remove') payload.removeIcon = true;
+        return payload;
+      },
+    };
+  }
+
   function runSoftShutdownFlow(payload) {
     runProgressFlow({
       runningTitle: 'Apagado suave en curso',
@@ -3198,9 +3325,10 @@
                 </select>
               </div>
             </div>
+            ${renderMaintenanceEditor('soft-maint', options.maintenance, ui.state.server.iconUrl)}
             <label class="protect-check">
               <input type="checkbox" id="soft-confirm-check" />
-              <span>Entiendo que el servidor principal se apagará y los jugadores serán transferidos al mundo destino.</span>
+              <span>Entiendo que el servidor principal se apagará, la dirección original mostrará el mensaje de mantenimiento y los jugadores serán transferidos al mundo destino.</span>
             </label>
             <p class="form-error" data-error role="alert" hidden></p>
             <div class="modal-actions">
@@ -3223,6 +3351,10 @@
     const delaySelect = $('#soft-delay', root);
     const confirmCheck = $('#soft-confirm-check', root);
     const error = form.querySelector('[data-error]');
+    const maintEditor = bindMaintenanceEditor(root, 'soft-maint', options.maintenance, ui.state.server.iconUrl, (msg) => {
+      error.textContent = msg;
+      error.hidden = false;
+    });
     let currentDefaultText = initialText;
 
     const updateTargetFields = (dest) => {
@@ -3288,6 +3420,14 @@
         confirmCheck.focus();
         return;
       }
+      const maint = maintEditor.getPayload();
+      if (!maint.message1) {
+        error.textContent = 'Escribe la primera línea del mensaje de mantenimiento.';
+        error.hidden = false;
+        const firstLine = root.querySelector('#soft-maint-line1');
+        if (firstLine) firstLine.focus();
+        return;
+      }
       closeModal();
       runSoftShutdownFlow({
         destinationId: dest.id,
@@ -3296,6 +3436,10 @@
         bossbarText: text,
         bossbarColor: colorSelect.value || 'yellow',
         delaySeconds: Number(delaySelect.value) || 5,
+        maintenanceMessage1: maint.message1,
+        maintenanceMessage2: maint.message2,
+        maintenanceIconBase64: maint.iconBase64 || null,
+        maintenanceRemoveIcon: Boolean(maint.removeIcon),
       });
     });
   }
@@ -3376,6 +3520,69 @@
         bossbarColor: colorSelect.value || 'yellow',
         delaySeconds: Number(delaySelect.value) || 4,
       });
+    });
+  }
+
+  async function openMaintenanceModal() {
+    if (!ui.state || actionLock) return;
+    let options = null;
+    try {
+      options = await api.softOptions();
+    } catch (err) {
+      showToast(err && err.message ? err.message : 'No se pudo cargar el mensaje de mantenimiento.', 'error');
+      return;
+    }
+    const prefs = (options && options.maintenance) || {};
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="maintenance-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon('monitor')}</div>
+          <h3 id="maintenance-title">Mensaje de mantenimiento</h3>
+          <p>Este mensaje se muestra en la lista de servidores de la <strong>dirección original</strong> mientras el servidor principal está en Apagado Suave. Al intentar entrar, el jugador es redirigido al mundo de espera. Los cambios se aplican al instante.</p>
+          <form class="modal-form" id="maintenance-form" novalidate autocomplete="off">
+            ${renderMaintenanceEditor('maint-edit', prefs, ui.state.server.iconUrl)}
+            <p class="form-error" data-error role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-primary" id="maintenance-save-btn">${icon('save')} Guardar mensaje</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#maintenance-form', root);
+    const error = form.querySelector('[data-error]');
+    const submitBtn = $('#maintenance-save-btn', root);
+    const showError = (msg) => {
+      error.textContent = msg;
+      error.hidden = false;
+    };
+    const editor = bindMaintenanceEditor(root, 'maint-edit', prefs, ui.state.server.iconUrl, showError);
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      const payload = editor.getPayload();
+      if (!payload.message1) {
+        showError('Escribe la primera línea del mensaje de mantenimiento.');
+        root.querySelector('#maint-edit-line1')?.focus();
+        return;
+      }
+      if (actionLock) return;
+      const original = submitBtn.innerHTML;
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = `${icon('loader', 'spin')} Guardando…`;
+      try {
+        await api.updateMaintenance(payload);
+        closeModal();
+        showToast('Mensaje de mantenimiento actualizado', 'success');
+      } catch (err) {
+        showError(err && err.message ? err.message : 'No se pudo guardar el mensaje de mantenimiento.');
+        submitBtn.innerHTML = original;
+        submitBtn.disabled = false;
+      }
     });
   }
 
@@ -4010,6 +4217,9 @@
         break;
       case 'soft-return':
         openSoftReturnModal();
+        break;
+      case 'edit-maintenance':
+        openMaintenanceModal();
         break;
       case 'open-create-world':
         openCreateWorldModal();

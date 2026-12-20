@@ -3454,3 +3454,56 @@ code {
   color: var(--text-soft);
   overflow-wrap: anywhere;
 }
+
+/* --------------------------------------------------------------------------
+   Apagado suave: mensaje de mantenimiento y mini pasarela
+   -------------------------------------------------------------------------- */
+.soft-banner .ram-banner-actions { flex-wrap: wrap; justify-content: flex-end; }
+
+.maintenance-fields {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, .07);
+}
+.maintenance-icon-row { margin-top: 0; margin-bottom: 12px; }
+.maintenance-icon-preview { width: 58px; height: 58px; border-radius: 13px; }
+.maintenance-fields .form-label { display: block; margin-top: 10px; margin-bottom: 6px; }
+.maintenance-fields .input { margin-bottom: 0; }
+.maintenance-fields .form-hint { margin-top: 7px; }
+.maintenance-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 11px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, .07);
+  background: rgba(0, 0, 0, .22);
+}
+.maintenance-preview-icon {
+  width: 42px;
+  height: 42px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, .1);
+  background: rgba(0, 0, 0, .25);
+}
+.maintenance-preview-icon img { width: 100%; height: 100%; object-fit: cover; display: block; image-rendering: pixelated; }
+.maintenance-preview-icon svg { width: 80%; height: 80%; display: block; }
+.maintenance-preview-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; font-family: var(--font-mono); font-size: .7rem; line-height: 1.35; color: #b9c7bd; }
+.maintenance-preview-text strong { font-family: var(--font-sans); font-size: .76rem; color: #fff; font-weight: 750; }
+.maintenance-preview-text span { overflow-wrap: anywhere; }
+.maintenance-preview-status {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 99px;
+  border: 1px solid rgba(246, 196, 83, .25);
+  background: rgba(246, 196, 83, .08);
+  color: #ffd58a;
+  font-family: var(--font-mono);
+  font-size: .63rem;
+  white-space: nowrap;
+}

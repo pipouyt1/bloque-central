@@ -37,7 +37,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.12.0"
+APP_VERSION = "0.13.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -73,6 +73,12 @@ BOSSBAR_DEFAULT_COLOR = "yellow"
 BOSSBAR_MAX_LENGTH = 160
 SOFT_DEFAULT_DELAY = 5.0
 TRANSFER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
+MAINTENANCE_CONTAINER_NAME = "bc-maintenance"
+MAINTENANCE_SCRIPT_NAME = "maintenance_gateway.py"
+MAINTENANCE_MEMORY_BYTES = 48 * 1024 * 1024
+MAINTENANCE_DEFAULT_MESSAGE1 = "§c§lMANTENIMIENTO"
+MAINTENANCE_DEFAULT_MESSAGE2 = "§7Entra y te llevamos al mundo de espera"
+MAINTENANCE_DEFAULT_OFFLINE = "§cEl mundo de espera no está disponible ahora mismo.\n§7Inténtalo de nuevo en unos segundos."
 # --- Multiinstancia + watchdog de RAM ---
 MEMINFO_PATH = os.environ.get("BLOQUE_MEMINFO_PATH", "/proc/meminfo")
 INSTANCE_CONTAINER_PREFIX = "bc-secondary-"
@@ -1831,6 +1837,7 @@ class MinecraftBridge:
         # Apagado suave + barra de jefe
         self._soft_state = self._default_soft_state()
         self._soft_op = None
+        self._maintenance_prefs = self._default_maintenance_prefs()
 
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
@@ -1906,6 +1913,10 @@ class MinecraftBridge:
             self._refresh_soft_meta()
         except Exception as exc:
             print(f"[bloque-central] Aviso leyendo apagado suave: {exc}", flush=True)
+        try:
+            self._refresh_maintenance_meta()
+        except Exception as exc:
+            print(f"[bloque-central] Aviso leyendo mensaje de mantenimiento: {exc}", flush=True)
 
     # ----------------------------- estado ---------------------------------
     def _compose_state_locked(self) -> dict:
@@ -4477,6 +4488,221 @@ class MinecraftBridge:
             with self._state_lock:
                 self._soft_state = state
 
+    # --- mensaje de mantenimiento + mini pasarela host ---
+    def _default_maintenance_prefs(self) -> dict:
+        return {
+            "message1": MAINTENANCE_DEFAULT_MESSAGE1,
+            "message2": MAINTENANCE_DEFAULT_MESSAGE2,
+            "iconBase64": None,
+        }
+
+    def _maintenance_prefs_path(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, "maintenance.json")
+
+    def _maintenance_bundle_dir(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, "maintenance")
+
+    def _maintenance_host_bundle_dir(self) -> str:
+        with self._state_lock:
+            primary_host = self._primary_host_data_dir
+        if primary_host:
+            path = os.path.join(os.path.normpath(primary_host), WORLDS_STATE_SUBDIR, "maintenance")
+            return path.replace("\\", "/")
+        addon_path = self._maintenance_bundle_dir()
+        if addon_path.startswith("/share/"):
+            return "/mnt/data/supervisor/share/" + addon_path[len("/share/"):]
+        return addon_path
+
+    def _refresh_maintenance_meta(self) -> None:
+        prefs = self._default_maintenance_prefs()
+        try:
+            with open(self._maintenance_prefs_path(), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                for key in ("message1", "message2"):
+                    value = data.get(key)
+                    if isinstance(value, str):
+                        value = re.sub(r"[\r\n]+", " ", value).strip()
+                        if key == "message1" and not value:
+                            value = MAINTENANCE_DEFAULT_MESSAGE1
+                        if len(value) <= 60:
+                            prefs[key] = value
+                icon = data.get("iconBase64")
+                if isinstance(icon, str) and icon.strip() and len(icon) <= 500000:
+                    prefs["iconBase64"] = icon.strip()
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            print(f"[bloque-central] Aviso leyendo {self._maintenance_prefs_path()}: {exc}", flush=True)
+        with self._state_lock:
+            self._maintenance_prefs = prefs
+
+    def _persist_maintenance_prefs(self) -> None:
+        with self._state_lock:
+            payload = copy.deepcopy(self._maintenance_prefs)
+        path = self._maintenance_prefs_path()
+        tmp = path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo guardar {path}: {exc}") from exc
+
+    def _apply_maintenance_update_payload(self, payload: dict, base: dict) -> dict:
+        prefs = copy.deepcopy(base or self._default_maintenance_prefs())
+        if "message1" in payload and payload.get("message1") is not None:
+            line = re.sub(r"[\r\n]+", " ", str(payload.get("message1"))).strip()
+            if not line:
+                line = MAINTENANCE_DEFAULT_MESSAGE1
+            if len(line) > 60:
+                raise ActionError("La primera línea del mensaje de mantenimiento no puede superar los 60 caracteres.", 400)
+            prefs["message1"] = line
+        if "message2" in payload and payload.get("message2") is not None:
+            line = re.sub(r"[\r\n]+", " ", str(payload.get("message2"))).strip()
+            if len(line) > 60:
+                raise ActionError("La segunda línea del mensaje de mantenimiento no puede superar los 60 caracteres.", 400)
+            prefs["message2"] = line
+        if payload.get("removeIcon"):
+            prefs["iconBase64"] = None
+        elif payload.get("iconBase64") not in (None, ""):
+            icon_bytes = decode_server_icon(payload.get("iconBase64"))
+            prefs["iconBase64"] = base64.b64encode(icon_bytes).decode("ascii")
+        return prefs
+
+    def _write_maintenance_bundle(self, standby_port: int, prefs: dict) -> None:
+        bundle_dir = self._maintenance_bundle_dir()
+        os.makedirs(bundle_dir, exist_ok=True)
+        script_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), MAINTENANCE_SCRIPT_NAME)
+        if not os.path.isfile(script_src):
+            raise RuntimeError(f"No se encontró el script de mantenimiento: {script_src}")
+        script_dst = os.path.join(bundle_dir, MAINTENANCE_SCRIPT_NAME)
+        try:
+            shutil.copyfile(script_src, script_dst)
+            with open(script_dst, "r", encoding="utf-8") as handle:
+                script_text = handle.read()
+            with open(script_dst, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(script_text)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo preparar el script de mantenimiento: {exc}") from exc
+        icon_base64 = prefs.get("iconBase64")
+        if not icon_base64:
+            icon_path = os.path.join(self.data_dir, SERVER_ICON_FILENAME)
+            try:
+                if os.path.isfile(icon_path):
+                    with open(icon_path, "rb") as handle:
+                        icon_base64 = base64.b64encode(handle.read()).decode("ascii")
+            except OSError:
+                icon_base64 = None
+        config = {
+            "listenHost": "0.0.0.0",
+            "listenPort": int(self._primary_port or MINECRAFT_PORT),
+            "standbyHost": "127.0.0.1",
+            "standbyPort": int(standby_port or 25566),
+            "message1": prefs.get("message1") or MAINTENANCE_DEFAULT_MESSAGE1,
+            "message2": prefs.get("message2") if prefs.get("message2") is not None else MAINTENANCE_DEFAULT_MESSAGE2,
+            "iconBase64": icon_base64,
+            "versionName": "Mantenimiento",
+            "sampleName": "§7Mantenimiento",
+            "offlineMessage": MAINTENANCE_DEFAULT_OFFLINE,
+        }
+        config_path = os.path.join(bundle_dir, "config.json")
+        tmp = config_path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(config, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, config_path)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo escribir {config_path}: {exc}") from exc
+
+    def _maintenance_is_running(self) -> bool:
+        try:
+            inspect = self.docker.inspect(MAINTENANCE_CONTAINER_NAME)
+            return bool(((inspect.get("State") or {}).get("Running")))
+        except DockerError:
+            return False
+
+    def _stop_maintenance_gateway(self, remove: bool = True) -> None:
+        try:
+            inspect = self.docker.inspect(MAINTENANCE_CONTAINER_NAME)
+            if ((inspect.get("State") or {}).get("Running")):
+                self.docker.stop(MAINTENANCE_CONTAINER_NAME, timeout=4)
+        except DockerError:
+            pass
+        if remove:
+            try:
+                self.docker.remove(MAINTENANCE_CONTAINER_NAME, force=True)
+            except DockerError:
+                pass
+
+    def _start_maintenance_gateway(self, standby_port: int, prefs: dict) -> None:
+        self._write_maintenance_bundle(standby_port, prefs)
+        host_bundle = self._maintenance_host_bundle_dir()
+        body = {
+            "Image": "python:3.12-alpine",
+            "Cmd": ["python3", "-S", "-B", "/app/" + MAINTENANCE_SCRIPT_NAME],
+            "WorkingDir": "/app",
+            "Labels": {
+                "bloque-central.managed": "true",
+                "bloque-central.role": "maintenance",
+            },
+            "HostConfig": {
+                "Binds": [f"{host_bundle}:/app:ro"],
+                "NetworkMode": "host",
+                "Memory": MAINTENANCE_MEMORY_BYTES,
+                "MemorySwap": MAINTENANCE_MEMORY_BYTES,
+                "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0},
+            },
+        }
+        try:
+            self.docker.remove(MAINTENANCE_CONTAINER_NAME, force=True)
+        except DockerError:
+            pass
+        last_error = None
+        for _attempt in range(6):
+            try:
+                self.docker.create_container(MAINTENANCE_CONTAINER_NAME, body)
+                self.docker.start(MAINTENANCE_CONTAINER_NAME)
+            except DockerError as exc:
+                last_error = str(exc)
+                try:
+                    self.docker.remove(MAINTENANCE_CONTAINER_NAME, force=True)
+                except DockerError:
+                    pass
+                time.sleep(0.5)
+                continue
+            time.sleep(0.35)
+            if self._maintenance_is_running():
+                return
+            last_error = f"el contenedor se detuvo al arrancar (¿puerto {int(self._primary_port or MINECRAFT_PORT)} ocupado?)"
+            try:
+                self.docker.remove(MAINTENANCE_CONTAINER_NAME, force=True)
+            except DockerError:
+                pass
+            time.sleep(0.6)
+        raise RuntimeError(f"No se pudo iniciar la pasarela de mantenimiento: {last_error or 'error desconocido'}")
+
+    def update_maintenance_config(self, payload: dict) -> dict:
+        payload = payload if isinstance(payload, dict) else {}
+        with self._action_lock:
+            with self._state_lock:
+                base = copy.deepcopy(self._maintenance_prefs)
+                soft = copy.deepcopy(self._soft_state)
+            new_prefs = self._apply_maintenance_update_payload(payload, base)
+            with self._state_lock:
+                self._maintenance_prefs = new_prefs
+            self._persist_maintenance_prefs()
+            live = False
+            if soft.get("active") and self._maintenance_is_running():
+                self._write_maintenance_bundle(int(soft.get("destinationPort") or 0), new_prefs)
+                live = True
+            self._add_action_log(
+                "ok",
+                "Mensaje de mantenimiento actualizado" + (" y aplicado al instante." if live else "."),
+            )
+        return {"maintenance": copy.deepcopy(new_prefs), "live": live}
+
     def _persist_soft_state(self) -> None:
         with self._state_lock:
             payload = copy.deepcopy(self._soft_state)
@@ -4626,6 +4852,7 @@ class MinecraftBridge:
             runtime = copy.deepcopy(self._instances_runtime)
             tunnels = copy.deepcopy(self._playit_state.get("tunnels") or []) if isinstance(self._playit_state, dict) else []
             primary_port = int(self._primary_port or MINECRAFT_PORT)
+            maintenance = copy.deepcopy(self._maintenance_prefs)
         destinations = []
         for defn in items:
             target = self._target_from_tunnel_for_port(defn.get("port"), tunnels)
@@ -4640,7 +4867,13 @@ class MinecraftBridge:
                 "tunnel": target["tunnel"] if target else None,
             })
         primary_target = self._target_from_tunnel_for_port(primary_port, tunnels) or self._target_from_lan(primary_port)
-        return {"destinations": destinations, "primaryTarget": primary_target}
+        return {
+            "destinations": destinations,
+            "primaryTarget": primary_target,
+            "maintenance": maintenance,
+            "gatewayRunning": self._maintenance_is_running(),
+            "gatewayPort": primary_port,
+        }
 
     def _set_soft_step(self, step: int, message: str) -> None:
         with self._state_lock:
@@ -4661,6 +4894,10 @@ class MinecraftBridge:
         raw_host=None,
         raw_port=None,
         raw_delay=None,
+        maintenance_message1=None,
+        maintenance_message2=None,
+        maintenance_icon_base64=None,
+        maintenance_remove_icon=False,
     ) -> None:
         destination_id = str(raw_destination_id if raw_destination_id is not None else "").strip()
         with self._action_lock:
@@ -4698,6 +4935,21 @@ class MinecraftBridge:
                 target = fallback_target
             primary_target = self._target_from_tunnel_for_port(primary_port) or self._target_from_lan(primary_port)
             old_policy = self._get_restart_policy() or "unless-stopped"
+            update_payload = {}
+            if maintenance_message1 is not None:
+                update_payload["message1"] = maintenance_message1
+            if maintenance_message2 is not None:
+                update_payload["message2"] = maintenance_message2
+            if maintenance_icon_base64 not in (None, ""):
+                update_payload["iconBase64"] = maintenance_icon_base64
+            if maintenance_remove_icon:
+                update_payload["removeIcon"] = True
+            with self._state_lock:
+                base_prefs = copy.deepcopy(self._maintenance_prefs)
+            new_prefs = self._apply_maintenance_update_payload(update_payload, base_prefs)
+            with self._state_lock:
+                self._maintenance_prefs = new_prefs
+            self._persist_maintenance_prefs()
             with self._state_lock:
                 self._soft_op = {
                     "active": True,
@@ -4715,12 +4967,12 @@ class MinecraftBridge:
             )
             threading.Thread(
                 target=self._soft_shutdown_worker,
-                args=(defn, target, primary_target, text, color, delay, old_policy),
+                args=(defn, target, primary_target, text, color, delay, old_policy, new_prefs),
                 name="soft-shutdown",
                 daemon=True,
             ).start()
 
-    def _soft_shutdown_worker(self, defn, target, primary_target, text, color, delay, old_policy) -> None:
+    def _soft_shutdown_worker(self, defn, target, primary_target, text, color, delay, old_policy, maintenance_prefs) -> None:
         step = 0
         label = defn.get("worldName") or defn.get("name") or defn["id"]
         cname = self._secondary_container_name(defn)
@@ -4776,8 +5028,17 @@ class MinecraftBridge:
                 if not self._wait_container_running(False, timeout=10.0):
                     raise RuntimeError("El servidor principal no se detuvo a tiempo.")
 
-            # Paso 4: persistir el estado activo del apagado suave.
+            # Paso 4: activar la pasarela de mantenimiento en el puerto original.
             step = 4
+            self._set_soft_step(step, "Activando el modo mantenimiento en la dirección original…")
+            self._start_maintenance_gateway(int(defn.get("port") or 0), maintenance_prefs)
+            self._add_action_log(
+                "ok",
+                f"Modo mantenimiento activo en el puerto {int(self._primary_port or MINECRAFT_PORT)}: mensaje editable y redirección al mundo de espera.",
+            )
+
+            # Paso 5: persistir el estado activo del apagado suave.
+            step = 5
             self._set_soft_step(step, "Guardando el estado del apagado suave…")
             now = utc_now_iso()
             with self._state_lock:
@@ -4803,14 +5064,14 @@ class MinecraftBridge:
                 self._soft_op = {
                     "active": False,
                     "type": "shutdown",
-                    "step": 5,
+                    "step": 6,
                     "done": True,
                     "error": None,
                     "message": "Apagado suave completado.",
                     "destinationId": defn["id"],
                     "destinationName": label,
                 }
-            self._add_action_log("ok", f"Apagado suave completado: servidor principal apagado y jugadores en «{label}».")
+            self._add_action_log("ok", f"Apagado suave completado: servidor principal apagado, modo mantenimiento activo y jugadores en «{label}».")
         except Exception as exc:
             message = str(exc) or "Error inesperado durante el apagado suave."
             try:
@@ -4821,6 +5082,7 @@ class MinecraftBridge:
             with self._state_lock:
                 soft_active = bool(self._soft_state.get("active"))
             if not soft_active:
+                self._stop_maintenance_gateway(remove=True)
                 try:
                     inspect = self.docker.inspect(self.container)
                     primary_running = bool(((inspect.get("State") or {}).get("Running")))
@@ -4897,9 +5159,10 @@ class MinecraftBridge:
         step = 0
         old_policy = soft_snapshot.get("primaryOldPolicy") or "unless-stopped"
         try:
-            # Paso 0: preparar y arrancar el servidor principal (aceptando transfers).
+            # Paso 0: quitar la pasarela de mantenimiento y arrancar el servidor principal.
             step = 0
-            self._set_soft_step(step, "Iniciando el servidor principal…")
+            self._set_soft_step(step, "Deteniendo el mantenimiento e iniciando el servidor principal…")
+            self._stop_maintenance_gateway(remove=True)
             ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
             self._update_restart_policy(old_policy)
             try:
@@ -5114,8 +5377,12 @@ class MinecraftBridge:
                     self._oom_notified.discard(iid)
             if enabled and streak >= WATCHDOG_CRITICAL_SAMPLES:
                 candidates = []
+                with self._state_lock:
+                    soft_dest = self._soft_state.get("destinationId") if self._soft_state.get("active") else None
                 for defn in items:
                     rt = runtime.get(defn["id"], {})
+                    if soft_dest and defn.get("id") == soft_dest:
+                        continue  # el servidor de espera no se pausa durante el Apagado Suave
                     if rt.get("running") and not defn.get("protected"):
                         candidates.append(defn)
                 if candidates:
@@ -5648,12 +5915,17 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 p.get("destinationHost"),
                 p.get("destinationPort"),
                 p.get("delaySeconds"),
+                p.get("maintenanceMessage1"),
+                p.get("maintenanceMessage2"),
+                p.get("maintenanceIconBase64"),
+                bool(p.get("maintenanceRemoveIcon")),
             ),
             "/api/soft/return": lambda p: self.bridge.start_soft_return(
                 p.get("bossbarText"),
                 p.get("bossbarColor"),
                 p.get("delaySeconds"),
             ),
+            "/api/soft/maintenance": lambda p: self.bridge.update_maintenance_config(p),
             "/api/soft/bossbar": lambda p: self.bridge.action_bossbar_announce(
                 p.get("message"),
                 p.get("color") or p.get("bossbarColor"),

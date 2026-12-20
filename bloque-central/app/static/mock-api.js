@@ -166,6 +166,11 @@
           publicTunnel: null,
           publicUrl: '',
         },
+        maintenance: {
+          message1: '§c§lMANTENIMIENTO',
+          message2: '§7Entra y te llevamos al mundo de espera',
+          iconBase64: null,
+        },
         soft: {
           active: false,
           destinationId: null,
@@ -1085,7 +1090,37 @@
         };
       });
       const primaryTarget = this._mockTransferTarget(25565) || { host: '192.168.1.100', port: 25565, source: 'lan', tunnel: null };
-      return clone({ destinations, primaryTarget });
+      return clone({
+        destinations,
+        primaryTarget,
+        maintenance: this.state.maintenance,
+        gatewayRunning: Boolean(this.state.soft && this.state.soft.active),
+        gatewayPort: 25565,
+      });
+    }
+
+    async updateMaintenance(payload = {}) {
+      await delay(150);
+      const current = this.state.maintenance || { message1: '§c§lMANTENIMIENTO', message2: '', iconBase64: null };
+      const next = { ...current };
+      if (payload.message1 !== undefined && payload.message1 !== null) {
+        const line = String(payload.message1).trim();
+        if (!line) next.message1 = '§c§lMANTENIMIENTO';
+        else if (line.length > 60) throw new Error('La primera línea del mensaje de mantenimiento no puede superar los 60 caracteres.');
+        else next.message1 = line;
+      }
+      if (payload.message2 !== undefined && payload.message2 !== null) {
+        const line = String(payload.message2).trim();
+        if (line.length > 60) throw new Error('La segunda línea del mensaje de mantenimiento no puede superar los 60 caracteres.');
+        next.message2 = line;
+      }
+      if (payload.removeIcon) next.iconBase64 = null;
+      else if (payload.iconBase64) next.iconBase64 = String(payload.iconBase64);
+      this.state.maintenance = next;
+      const live = Boolean(this.state.soft && this.state.soft.active);
+      this._log('ok', 'Mensaje de mantenimiento actualizado' + (live ? ' y aplicado al instante.' : '.'));
+      this._emit();
+      return clone({ maintenance: next, live });
     }
 
     async startSoftShutdown(payload = {}, onStep) {
@@ -1099,6 +1134,14 @@
         await delay(220);
       }
       const label = dest.worldName || dest.name;
+      if (payload.maintenanceMessage1 !== undefined && payload.maintenanceMessage1 !== null) {
+        this.state.maintenance.message1 = String(payload.maintenanceMessage1).trim() || '§c§lMANTENIMIENTO';
+      }
+      if (payload.maintenanceMessage2 !== undefined && payload.maintenanceMessage2 !== null) {
+        this.state.maintenance.message2 = String(payload.maintenanceMessage2).trim();
+      }
+      if (payload.maintenanceRemoveIcon) this.state.maintenance.iconBase64 = null;
+      else if (payload.maintenanceIconBase64) this.state.maintenance.iconBase64 = String(payload.maintenanceIconBase64);
       const text = String(payload.bossbarText || `El servidor principal se apaga. Te llevamos a «${label}»…`).trim();
       const color = String(payload.bossbarColor || 'yellow').toLowerCase();
       const host = String(payload.destinationHost || this._mockTransferTarget(dest.port)?.host || '192.168.1.100');
@@ -1112,6 +1155,7 @@
       this._log('rcon', `transfer ${host} ${port} @a`);
       this._log('ok', `Jugadores transferidos a «${label}» (${host}:${port}).`);
       this._log('rcon', 'stop');
+      this._log('ok', 'Modo mantenimiento activo en el puerto 25565: mensaje editable y redirección al mundo de espera.');
       this._softPlayersBackup = clone(this.state.players);
       this.state.players = [];
       this.state.server.state = 'offline';

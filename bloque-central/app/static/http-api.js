@@ -67,6 +67,7 @@
     { key: 'notice', label: 'Mostrando la barra de jefe', detail: 'Avisando a los jugadores conectados' },
     { key: 'transfer', label: 'Transfiriendo jugadores', detail: 'Enviando a todos al mundo destino' },
     { key: 'stop', label: 'Apagando el servidor principal', detail: 'Guardando el mundo y deteniendo mc-server' },
+    { key: 'maintenance', label: 'Activando el modo mantenimiento', detail: 'Mostrando el mensaje y redirigiendo la dirección original al mundo de espera' },
     { key: 'save', label: 'Guardando estado', detail: 'El servidor principal queda apagado suavemente' },
   ];
 
@@ -699,6 +700,10 @@
 
     async sendBossbar(message, color = 'yellow') {
       return this._action({ type: 'bossbar_announce', message, color });
+    }
+
+    async updateMaintenance(payload) {
+      return this._post('soft/maintenance', payload || {});
     }
 
     async updateServerProfile(payload, onStep) {
