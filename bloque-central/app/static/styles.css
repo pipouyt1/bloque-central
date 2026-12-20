@@ -1970,6 +1970,119 @@ code {
 .worlds-footnote .icon { width: 14px; height: 14px; margin-top: 3px; color: var(--faint); flex: none; }
 
 /* --------------------------------------------------------------------------
+   Vista Playit.gg
+   -------------------------------------------------------------------------- */
+.chip-btn { font: inherit; cursor: pointer; }
+.chip-btn:hover { background: rgba(255, 255, 255, .065); border-color: var(--border-strong); color: var(--text); }
+
+.stats-grid.playit-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.stat-card[data-tone="red"] { --stat-glow: rgba(240, 104, 92, .13); }
+.stat-card[data-tone="red"] .stat-icon {
+  border-color: rgba(240, 104, 92, .2);
+  background: rgba(240, 104, 92, .09);
+  color: #ff9c94;
+}
+
+.playit-value { font-size: 1.34rem; letter-spacing: -.03em; }
+
+.playit-tunnels-card { margin-bottom: 14px; }
+.playit-tunnels-card .card-head { flex-wrap: wrap; }
+.playit-head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.playit-tunnel {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 15px 21px;
+  border-top: 1px solid rgba(255, 255, 255, .05);
+}
+
+.playit-tunnel.is-disabled { opacity: .82; }
+
+.playit-tunnel-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 12px;
+  border: 1px solid rgba(111, 211, 79, .2);
+  background: rgba(111, 211, 79, .09);
+  color: var(--green-bright);
+}
+.playit-tunnel-icon .icon { width: 19px; height: 19px; }
+.playit-tunnel.is-disabled .playit-tunnel-icon {
+  border-color: rgba(240, 104, 92, .22);
+  background: rgba(240, 104, 92, .09);
+  color: #ff9c94;
+}
+
+.playit-tunnel-main {
+  flex: 1;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.playit-tunnel-title { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+
+.playit-domain-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+
+.playit-domain {
+  font-family: var(--font-mono);
+  font-size: .88rem;
+  font-weight: 650;
+  color: #e9f7ec;
+  background: rgba(0, 0, 0, .26);
+  border: 1px solid var(--border);
+  padding: 6px 9px;
+  border-radius: 9px;
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+.playit-no-domain { font-size: .8rem; color: var(--muted); }
+
+.playit-tunnel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: auto;
+}
+
+.playit-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 21px 14px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(246, 196, 83, .2);
+  background: rgba(246, 196, 83, .07);
+  color: #e8cf9f;
+  font-size: .76rem;
+  line-height: 1.5;
+}
+.playit-warning .icon { width: 14px; height: 14px; margin-top: 2px; flex: none; }
+
+.badge-offline { color: #ff9c94; background: rgba(240, 104, 92, .1); border-color: rgba(240, 104, 92, .22); }
+
+@media (max-width: 640px) {
+  .playit-tunnel { padding: 13px 17px; }
+  .playit-warning { margin-left: 17px; margin-right: 17px; }
+  .playit-tunnel-actions { width: 100%; margin-left: 52px; }
+}
+
+/* --------------------------------------------------------------------------
    Vista Consola
    -------------------------------------------------------------------------- */
 .console-card { overflow: hidden; }
@@ -2549,6 +2662,7 @@ code {
   .server-icon.icon-lg { width: 46px; height: 46px; border-radius: 13px; }
   .profile-icon-row { gap: 11px; }
   .profile-icon-preview { width: 64px; height: 64px; border-radius: 14px; }
+  .stats-grid.playit-stats { grid-template-columns: minmax(0, 1fr); }
   .brand-name { font-size: .95rem; }
   .nav-btn { padding: 8px 8px; }
   .nav-btn > span:not(.nav-badge) { font-size: .74rem; }

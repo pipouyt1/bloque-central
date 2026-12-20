@@ -22,6 +22,7 @@
     players: { title: 'Jugadores', subtitle: 'Permisos, administradores y lista blanca' },
     world: { title: 'Mundo', subtitle: 'Hora, clima y dificultad en tiempo real' },
     worlds: { title: 'Mundos', subtitle: 'Crea, guarda y alterna entre tus mundos' },
+    playit: { title: 'Playit', subtitle: 'Estado del agente y de los túneles de playit.gg' },
     console: { title: 'Consola', subtitle: 'Salida del servidor y comandos permitidos' },
   };
 
@@ -1342,6 +1343,10 @@
       ? `<div class="log-list compact">${s.logs.slice(-5).map(renderLogLine).join('')}</div>`
       : emptyState('terminal', 'Sin actividad todavía', 'Los eventos del servidor y los comandos RCON aparecerán aquí.');
 
+    const playitTunnel = (s.playit && Array.isArray(s.playit.tunnels))
+      ? s.playit.tunnels.find((tunnel) => tunnel.active && tunnel.domain)
+      : null;
+
     return `
       <section class="card hero">
         <div class="hero-content">
@@ -1361,6 +1366,7 @@
             <span class="chip${tpsAvailable ? ' green' : ''}">${icon('activity')} TPS <strong data-live="tps">${tpsText}</strong></span>
             <span class="chip">${icon('users')} <strong>${count}</strong> / ${maxPlayers} jugadores</span>
             <span class="chip">${icon('clock')} <span data-live="world-date">${escapeHtml(worldDateLabel(s))}</span></span>
+            ${playitTunnel ? `<button type="button" class="chip chip-btn" data-action="copy-text" data-copy="${escapeHtml(playitTunnel.domain)}" title="Copiar dirección pública de playit.gg">${icon('wifi')} ${escapeHtml(playitTunnel.domain)} ${icon('copy')}</button>` : ''}
           </div>
           <div class="hero-controls">
             <span class="hero-controls-label">${icon('clock')} Hora del mundo</span>
@@ -1791,6 +1797,169 @@
   }
 
   /* ------------------------------------------------------------------------
+     Vista: Playit.gg
+     ------------------------------------------------------------------------ */
+  function renderPlayit(s) {
+    const p = s.playit || null;
+    if (!p) {
+      return `<section class="card">${emptyState('wifi', 'Sin datos de playit.gg', 'El add-on todavía no ha consultado el estado de playit.gg.')}</section>`;
+    }
+    const tunnels = Array.isArray(p.tunnels) ? p.tunnels : [];
+    const activeTunnel = tunnels.find((tunnel) => tunnel.active && tunnel.domain);
+    const agentStatus = String(p.agentStatus || 'unknown');
+    const agentExists = !['not_found', 'unknown'].includes(agentStatus);
+    let agentLabel = 'Comprobando…';
+    let agentTone = 'neutral';
+    let agentIcon = 'clock';
+    if (agentStatus === 'not_found') {
+      agentLabel = 'No encontrado';
+      agentTone = 'red';
+      agentIcon = 'alert';
+    } else if (p.agentRunning) {
+      agentLabel = 'En línea';
+      agentTone = 'green';
+      agentIcon = 'wifi';
+    } else if (agentStatus === 'unavailable') {
+      agentLabel = 'Sin acceso';
+      agentTone = 'red';
+      agentIcon = 'alert';
+    } else if (agentStatus !== 'unknown') {
+      agentLabel = 'Detenido';
+      agentTone = 'amber';
+      agentIcon = 'alert';
+    }
+
+    const agentKeyConfigured = Boolean(p.agentKeyConfigured);
+    const agentKeyLabel = !agentKeyConfigured ? 'No disponible' : p.agentKeyOk === true ? 'Conectada' : p.agentKeyOk === false ? 'Error' : 'Pendiente';
+    const agentKeyTone = !agentKeyConfigured ? 'neutral' : p.agentKeyOk === true ? 'green' : p.agentKeyOk === false ? 'red' : 'neutral';
+
+    const apiKeyConfigured = Boolean(p.apiKeyConfigured);
+    const apiKeyLabel = !apiKeyConfigured ? 'No configurada' : p.apiKeyOk === true ? 'Conectada' : p.apiKeyOk === false ? 'Error' : 'Pendiente';
+    const apiKeyTone = !apiKeyConfigured ? 'neutral' : p.apiKeyOk === true ? 'green' : p.apiKeyOk === false ? 'red' : 'neutral';
+
+    const restartDisabled = (!agentExists || agentStatus === 'unavailable') ? 'disabled' : '';
+    const updatedText = p.updatedAt ? `Actualizado ${formatLogTime(p.updatedAt)}` : 'Sin actualizar';
+
+    let warnings = '';
+    if (agentStatus === 'not_found') {
+      warnings += `<div class="playit-warning">${icon('alert')}<span>No se encontró el contenedor <code>${escapeHtml(p.container || 'playit-agent')}</code>. Revisa la opción <code>playit_container</code> en la configuración del add-on.</span></div>`;
+    } else if (p.containerError) {
+      warnings += `<div class="playit-warning">${icon('alert')}<span>${escapeHtml(p.containerError)}</span></div>`;
+    }
+    if (p.agentError) {
+      warnings += `<div class="playit-warning">${icon('alert')}<span>Clave del agente: ${escapeHtml(p.agentError)}</span></div>`;
+    }
+    if (p.apiError) {
+      warnings += `<div class="playit-warning">${icon('key')}<span>API key de cuenta: ${escapeHtml(p.apiError)}</span></div>`;
+    }
+
+    const tunnelsMarkup = tunnels.length
+      ? tunnels.map((tunnel) => {
+          const active = Boolean(tunnel.active);
+          const domain = String(tunnel.domain || '').trim();
+          const localTarget = `${tunnel.localIp || '127.0.0.1'}:${tunnel.localPort ?? '—'}`;
+          const proto = String(tunnel.proto || '').toUpperCase();
+          return `
+            <div class="playit-tunnel${active ? '' : ' is-disabled'}">
+              <div class="playit-tunnel-icon">${icon('globe')}</div>
+              <div class="playit-tunnel-main">
+                <div class="playit-tunnel-title">
+                  <span class="player-name">${escapeHtml(tunnel.name || 'Túnel')}</span>
+                  ${active
+                    ? `<span class="badge badge-online"><span class="badge-dot"></span>Activo</span>`
+                    : `<span class="badge badge-offline"><span class="badge-dot"></span>Deshabilitado</span>`}
+                  ${tunnel.tunnelType ? `<span class="badge badge-neutral">${escapeHtml(tunnel.tunnelType)}</span>` : ''}
+                </div>
+                <div class="playit-domain-line">
+                  ${domain
+                    ? `<code class="playit-domain">${escapeHtml(domain)}</code>
+                       <button type="button" class="icon-btn subtle" data-action="copy-text" data-copy="${escapeHtml(domain)}" title="Copiar dominio" aria-label="Copiar dominio ${escapeHtml(domain)}">${icon('copy')}</button>`
+                    : `<span class="playit-no-domain">Sin dominio asignado</span>`}
+                </div>
+                <div class="player-meta">
+                  <span>${icon('server')} ${escapeHtml(localTarget)}</span>
+                  ${proto ? `<span>${icon('wifi')} ${escapeHtml(proto)}</span>` : ''}
+                  ${tunnel.region ? `<span>${icon('globe')} ${escapeHtml(tunnel.region)}</span>` : ''}
+                  ${!active && tunnel.disabledReason ? `<span>${icon('alert')} Motivo: ${escapeHtml(tunnel.disabledReason)}</span>` : ''}
+                </div>
+              </div>
+              <div class="playit-tunnel-actions">
+                ${domain && active ? `<button type="button" class="btn btn-ghost btn-sm" data-action="copy-text" data-copy="${escapeHtml(domain)}">${icon('copy')} Copiar dirección</button>` : ''}
+              </div>
+            </div>`;
+        }).join('')
+      : emptyState('wifi', 'Sin túneles visibles', 'Comprueba que el agente playit-agent esté en marcha y que tu cuenta tenga un túnel configurado.');
+
+    return `
+      <div class="stats-grid playit-stats">
+        <article class="card stat-card" data-tone="${agentTone === 'green' ? 'green' : agentTone === 'red' ? 'red' : 'amber'}">
+          <div class="stat-top">
+            <span class="stat-label">Agente playit.gg</span>
+            <span class="stat-icon">${icon('wifi')}</span>
+          </div>
+          <div class="stat-value"><span class="playit-value">${escapeHtml(agentLabel)}</span></div>
+          <div class="stat-foot">
+            <div class="stat-meta">
+              <span><code>${escapeHtml(p.container || 'playit-agent')}</code></span>
+              <span class="mini-pill tone-${agentTone}">${icon(agentIcon)} ${p.agentRunning ? 'en servicio' : 'sin servicio'}</span>
+            </div>
+            <div class="stat-meta">
+              <span>Tiempo activo</span>
+              <span data-live="playit-uptime">${formatDuration(p.uptimeSeconds || 0)}</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="card stat-card" data-tone="blue">
+          <div class="stat-top">
+            <span class="stat-label">Clave del agente</span>
+            <span class="stat-icon">${icon('shield')}</span>
+          </div>
+          <div class="stat-value"><span class="playit-value">${escapeHtml(agentKeyLabel)}</span></div>
+          <div class="stat-foot">
+            <div class="stat-meta">
+              <span>${p.agentId ? `ID ${escapeHtml(String(p.agentId).slice(0, 13))}…` : 'SECRET_KEY del contenedor'}</span>
+              <span class="mini-pill tone-${agentKeyTone}">${icon('shield')} ${escapeHtml(p.accountStatus || 'sin datos')}</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="card stat-card" data-tone="${apiKeyTone === 'green' ? 'green' : apiKeyTone === 'red' ? 'red' : 'amber'}">
+          <div class="stat-top">
+            <span class="stat-label">API key de cuenta</span>
+            <span class="stat-icon">${icon('key')}</span>
+          </div>
+          <div class="stat-value"><span class="playit-value">${escapeHtml(apiKeyLabel)}</span></div>
+          <div class="stat-foot">
+            <div class="stat-meta">
+              <span>${apiKeyConfigured ? 'playit_api_key configurada' : 'Opcional · añádela en el add-on'}</span>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <section class="card playit-tunnels-card">
+        <div class="card-head">
+          <div>
+            <h3 class="section-title">${icon('globe')} Túneles de playit.gg <span class="count-pill">${tunnels.length}</span></h3>
+            <p class="section-sub">${activeTunnel ? `Dirección pública activa: ${escapeHtml(activeTunnel.domain)}` : 'Direcciones públicas y destino local de tus túneles.'}</p>
+          </div>
+          <div class="playit-head-actions">
+            <span class="mini-pill tone-neutral">${icon('clock')} ${escapeHtml(updatedText)}</span>
+            <button type="button" class="btn btn-warn btn-sm" data-action="restart-playit" ${restartDisabled} title="Reiniciar el contenedor del agente de playit.gg">${icon('rotate')} Reiniciar agente</button>
+          </div>
+        </div>
+        ${warnings}
+        ${tunnelsMarkup}
+      </section>
+
+      <p class="worlds-footnote playit-footnote">
+        ${icon('info')}
+        <span>El agente se consulta cada 15 s. La clave del agente se lee localmente del contenedor y nunca se envía al navegador. La API key de cuenta es opcional (<code>playit_api_key</code> en la configuración del add-on; requiere playit Premium y permiso para listar túneles). Reiniciar el agente corta el túnel unos segundos, pero no detiene Minecraft.</span>
+      </p>`;
+  }
+
+  /* ------------------------------------------------------------------------
      Vista: Consola
      ------------------------------------------------------------------------ */
   function renderConsole(s) {
@@ -1836,6 +2005,7 @@
     players: renderPlayers,
     world: renderWorld,
     worlds: renderWorlds,
+    playit: renderPlayit,
     console: renderConsole,
   };
 
@@ -1999,6 +2169,9 @@
     setAll('[data-live="world-short"]', worldShortLabel(s));
     const timeMeta = TIME_META[s.world.time] || TIME_META.day;
     setAll('[data-live="world-pill"]', `${timeMeta.label} · ${getWorldClock(s)}`);
+    if (s.playit) {
+      setAll('[data-live="playit-uptime"]', formatDuration(s.playit.uptimeSeconds || 0));
+    }
 
     $$('[data-live="ping"]').forEach((el) => {
       const player = s.players.find((p) => p.name === el.dataset.player);
@@ -2014,8 +2187,8 @@
   /* ------------------------------------------------------------------------
      Acciones
      ------------------------------------------------------------------------ */
-  async function copyAddress() {
-    const text = ui.state && ui.state.server ? ui.state.server.address : '';
+  async function copyText(rawText, label = 'Texto') {
+    const text = String(rawText ?? '').trim();
     if (!text) return;
     try {
       if (navigator.clipboard && window.isSecureContext) {
@@ -2031,10 +2204,31 @@
         document.execCommand('copy');
         helper.remove();
       }
-      showToast(`IP copiada: ${text}`, 'success');
+      showToast(`Copiado: ${text}`, 'success');
     } catch (_) {
-      showToast('No se pudo copiar la IP. Selecciónala manualmente.', 'error');
+      showToast(`No se pudo copiar ${String(label).toLowerCase()}. Selecciónalo manualmente.`, 'error');
     }
+  }
+
+  async function copyAddress() {
+    const text = ui.state && ui.state.server ? ui.state.server.address : '';
+    await copyText(text, 'la IP');
+  }
+
+  function openRestartPlayitConfirm() {
+    if (!ui.state || !ui.state.playit) return;
+    const playit = ui.state.playit;
+    const container = playit.container || 'playit-agent';
+    if (['not_found', 'unknown', 'unavailable'].includes(String(playit.agentStatus || 'unknown'))) return;
+    openConfirm({
+      tone: 'warn',
+      iconName: 'wifi',
+      title: '¿Reiniciar el agente de playit.gg?',
+      message: `Se reiniciará el contenedor <strong>${escapeHtml(container)}</strong>. El túnel público se cortará unos segundos y volverá a conectarse automáticamente. El servidor de Minecraft no se detiene.`,
+      confirmText: 'Reiniciar agente',
+      cancelText: 'Cancelar',
+      onConfirm: () => performAction(() => api.restartPlayitAgent(), 'Agente de playit.gg reiniciado'),
+    });
   }
 
   async function handleSetTime(preset) {
@@ -2229,6 +2423,12 @@
         break;
       case 'copy-ip':
         copyAddress();
+        break;
+      case 'copy-text':
+        copyText(target.dataset.copy || '');
+        break;
+      case 'restart-playit':
+        openRestartPlayitConfirm();
         break;
       case 'restart':
         openRestartConfirm();

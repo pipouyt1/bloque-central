@@ -7,6 +7,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 ## Funciones
 
 - **Perfil del servidor**: editar desde el panel la descripción (MOTD) y el icono del servidor (se recorta a 64×64 y se guarda como `server-icon.png`), con vista previa y reinicio automático para aplicarlo.
+- **Playit.gg**: estado del agente `playit-agent`, túneles y direcciones públicas `.ply.gg`, copiar dirección, y botón para reiniciar el agente; usa la clave del propio agente y, opcionalmente, una API key de cuenta.
 - **Resumen**: estado del servidor, uptime, RAM/CPU, TPS (en Paper/Spigot; en Forge se muestra sin datos), jugadores conectados, escena CSS animada del mundo (día/mediodía/noche/medianoche y despejado/lluvia/tormenta), cambio rápido Día/Noche, dificultad, guardar mundo, anunciar y actividad reciente.
 - **Jugadores**: lista de conectados, administradores OP (dar OP por nombre o quitar con confirmación) y lista blanca (activar/desactivar, añadir y quitar).
 - **Mundo**: hora del mundo (`time set`), clima (`weather`) y dificultad (`difficulty`) con descripciones.
@@ -49,6 +50,8 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 | `server_address` | `homeassistant.local:25565` | Dirección que el panel muestra y copia con el botón de copiar. Solo es informativa; cámbiala por tu IP/hostname real (por ejemplo `192.168.1.100:25565`) |
 | `max_log_lines` | `220` | Máximo de líneas de log que se muestran en la consola (50–600) |
 | `data_dir` | `/share/servidor` | Carpeta de datos de Minecraft tal como la ve el add-on (el add-on monta `/share`). Solo se usa para la gestión de varios mundos |
+| `playit_container` | `playit-agent` | Nombre del contenedor Docker del agente de playit.gg |
+| `playit_api_key` | *(vacío)* | API key de cuenta de playit.gg (opcional, campo tipo contraseña). Se usa para intentar leer `/tunnels/list`; si la key no tiene permiso, el panel lo avisa y sigue usando los datos del agente |
 
 ## Qué hace en modo real
 
@@ -62,6 +65,18 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 - **Consola y actividad**: se leen los logs del contenedor y se filtran las líneas internas de RCON.
 - **Reinicio**: `save-all` → `stop` por RCON → espera a que Docker relance el contenedor (tiene `restart=unless-stopped`; si no lo hace, el add-on llama a iniciar) → espera a que RCON responda.
 - **Comandos**: se ejecutan por RCON con una allowlist validada en el backend; el panel nunca ejecuta una consola arbitraria.
+
+## Integración con playit.gg
+
+La pestaña **Playit** del panel muestra el estado del túnel público y permite copiar la dirección para compartirla con los jugadores. No requiere configurar nada para funcionar: el add-on lee la clave del agente desde el propio contenedor.
+
+- **Agente**: estado del contenedor `playit-agent` (en línea / detenido / no encontrado), uptime, imagen y botón **Reiniciar agente** (hace `docker restart playit-agent`; corta el túnel unos segundos, pero no detiene Minecraft). El nombre del contenedor se puede cambiar con `playit_container`.
+- **Clave del agente**: el backend lee la variable de entorno `SECRET_KEY` del contenedor `playit-agent` vía Docker y consulta `POST https://api.playit.gg/agents/rundata` con `Authorization: Agent-Key ...` (la misma clave que usa el agente). De ahí salen el ID del agente, el estado de la cuenta y los túneles: nombre, tipo, protocolo, destino local (`local_ip:local_port`), dominio asignado (por ejemplo `stalling-sets.tun.ply.gg`) y si están deshabilitados.
+- **API key de cuenta (opcional)**: si rellenas `playit_api_key` en la configuración del add-on (campo tipo contraseña), el backend intenta además `POST /tunnels/list` con `Authorization: Api-Key ...`, que aporta estado activo/deshabilitado, firewall y región. La API pública de cuenta de playit.gg es de playit Premium y sus scopes documentados son de firewalls; si tu key no tiene permiso para `/tunnels/list`, la respuesta `ScopeNotAllowed` se muestra como aviso y los datos del agente siguen funcionando.
+- **Resumen**: si hay un túnel activo con dominio, aparece un chip con la dirección pública `.ply.gg` que se copia con un clic.
+- **Privacidad**: ni `SECRET_KEY` ni `playit_api_key` se envían al navegador, no aparecen en `/api/state` ni en los logs. La clave del agente solo se usa en la cabecera de la petición al API de playit.gg; la API key de cuenta solo se guarda en las opciones del add-on.
+- **Refresco**: se consulta cada 15 s en segundo plano, sin bloquear el resto del panel. Si el contenedor no existe o la red falla, se muestra un aviso y el resto del panel sigue funcionando.
+- **Qué no hace (todavía)**: no crea ni borra túneles, no edita firewalls y no inicia/detiene el agente (solo lo reinicia). Esto es monitorización + copiar dominio + reinicio local.
 
 ## Perfil del servidor (descripción e icono)
 
@@ -105,6 +120,7 @@ Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true
 - `docker_api: true` requiere desactivar el **Modo protección** del add-on. El add-on es local y de código abierto; revísalo antes de instalarlo.
 - Para la gestión de varios mundos y del perfil, el add-on monta `/share` con lectura y escritura (`map: share`) y accede a la carpeta de datos de Minecraft (`data_dir`). No expone esa carpeta por red; solo la usa internamente para mover las carpetas de los mundos y escribir `server.properties` / `server-icon.png`.
 - No se imprime ni se expone la contraseña de RCON: los comandos se ejecutan con `rcon-cli` dentro del contenedor de Minecraft.
+- Las claves de playit.gg (`SECRET_KEY` del agente y `playit_api_key` opcional) nunca se devuelven al navegador ni se escriben en logs; solo se usan en el backend para consultar la API de playit.gg con operaciones de lectura.
 - La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
 
 ## Solución de problemas
@@ -146,7 +162,7 @@ bloque-central/
 
 - Abre `bloque-central/app/static/index.html` en un navegador para ver la demo con datos simulados.
 - El backend usa solo la librería estándar de Python 3.12: `DockerClient` habla por `/var/run/docker.sock` y el panel se sirve con `ThreadingHTTPServer`.
-- Endpoints: `GET api/health`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/server/profile`.
+- Endpoints: `GET api/health`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`.
 
 ## Licencia
 

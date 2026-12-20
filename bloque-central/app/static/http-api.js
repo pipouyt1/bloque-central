@@ -12,6 +12,7 @@
        POST api/worlds/delete
        POST api/server/profile
        GET  api/server-icon
+       POST api/playit/restart
    Al servirse dentro del add-on (ingress), las rutas relativas funcionan sin
    saber el token ni el prefijo del ingress.
    ========================================================================== */
@@ -164,6 +165,7 @@
         error: meta.profileOp.error || null,
       } : null;
       const worlds = s.worlds || {};
+      const playit = s.playit || {};
 
       return JSON.stringify({
         server: {
@@ -190,6 +192,20 @@
         worlds: {
           activeId: worlds.activeId || null,
           items: (worlds.items || []).map((w) => `${w.id}|${w.name}|${w.createdAt || ''}|${w.lastPlayedAt || ''}`),
+        },
+        playit: {
+          container: playit.container || '',
+          agentRunning: Boolean(playit.agentRunning),
+          agentStatus: playit.agentStatus || '',
+          image: playit.image || '',
+          agentKeyConfigured: Boolean(playit.agentKeyConfigured),
+          agentKeyOk: playit.agentKeyOk === undefined ? null : playit.agentKeyOk,
+          agentError: playit.agentError || null,
+          containerError: playit.containerError || null,
+          apiKeyConfigured: Boolean(playit.apiKeyConfigured),
+          apiKeyOk: playit.apiKeyOk === undefined ? null : playit.apiKeyOk,
+          apiError: playit.apiError || null,
+          tunnels: (playit.tunnels || []).map((t) => `${t.id}|${t.name}|${t.domain}|${t.active}|${t.disabledReason || ''}|${t.localIp}|${t.localPort}|${t.proto}|${t.tunnelType}`),
         },
         logs: (s.logs || []).map((l) => `${l.ts}|${l.level}|${l.text}`),
         meta: {
@@ -396,6 +412,12 @@
         DELETE_STEPS,
         onStep
       );
+    }
+
+    async restartPlayitAgent() {
+      const data = await this._request('playit/restart', { method: 'POST', body: JSON.stringify({}) });
+      if (data && data.state) this._applyState(data.state, true);
+      return true;
     }
 
     async updateServerProfile(payload, onStep) {

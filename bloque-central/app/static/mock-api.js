@@ -107,6 +107,42 @@
             { id: 'creativo', name: 'Mundo creativo', createdAt: isoAgo(86400 * 5), lastPlayedAt: isoAgo(86400 * 2) },
           ],
         },
+        playit: {
+          container: 'playit-agent',
+          agentRunning: true,
+          agentStatus: 'running',
+          uptimeSeconds: 2 * 3600 + 36 * 60,
+          image: 'ghcr.io/playit-cloud/playit-agent:2.1',
+          startedAt: isoAgo(2 * 3600 + 36 * 60),
+          agentKeyConfigured: true,
+          agentKeyOk: true,
+          agentError: null,
+          agentId: 'demo-agent-0001',
+          accountStatus: 'ready',
+          agentType: 'assignable',
+          apiKeyConfigured: false,
+          apiKeyOk: null,
+          apiError: null,
+          containerError: null,
+          updatedAt: isoAgo(8),
+          pending: [],
+          tunnels: [
+            {
+              id: 'demo-tunnel-1',
+              name: 'Minecraft Java',
+              domain: 'mi-servidor.tun.ply.gg',
+              localIp: '127.0.0.1',
+              localPort: 25565,
+              proto: 'tcp',
+              tunnelType: 'minecraft-java',
+              active: true,
+              disabledReason: null,
+              firewallId: '',
+              region: '',
+              source: 'agent',
+            },
+          ],
+        },
         logs: [
           { id: nextLogId++, ts: isoAgo(8050), level: 'info', text: 'Iniciando contenedor mc-server (itzg/minecraft-server)…' },
           { id: nextLogId++, ts: isoAgo(8042), level: 'info', text: 'Paper 26.3 cargado correctamente · Java 25 · 6144 MB de RAM.' },
@@ -549,6 +585,22 @@
       return true;
     }
 
+    async restartPlayitAgent() {
+      await delay(500);
+      const playit = this.state.playit;
+      if (playit) {
+        playit.agentRunning = true;
+        playit.agentStatus = 'running';
+        playit.uptimeSeconds = 2;
+        playit.agentKeyOk = true;
+        playit.agentError = null;
+        playit.updatedAt = new Date().toISOString();
+      }
+      this._log('info', 'Agente de playit.gg reiniciado.');
+      this._emit();
+      return true;
+    }
+
     /* ----------------------------------------------------------------------
        Perfil del servidor (descripción/MOTD e icono) — simulación
        ---------------------------------------------------------------------- */
@@ -625,6 +677,7 @@
         player.ping = Math.round(Math.min(60, Math.max(12, player.ping + (Math.random() - 0.5) * 4)));
         player.sessionSeconds += 2;
       }
+      if (s.playit && s.playit.agentRunning) s.playit.uptimeSeconds += 2;
       return this.getState();
     }
 

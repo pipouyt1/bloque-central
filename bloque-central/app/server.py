@@ -25,17 +25,34 @@ import sys
 import threading
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
     "max_log_lines": 220,
     "data_dir": "/share/servidor",
+    "playit_container": "playit-agent",
+    "playit_api_key": "",
+}
+PLAYIT_DEFAULT_CONTAINER = "playit-agent"
+PLAYIT_REFRESH_INTERVAL = 15.0
+PLAYIT_API_BASE = "https://api.playit.gg"
+PLAYIT_ERROR_MESSAGES = {
+    "InvalidApiKey": "API key de cuenta inválida.",
+    "InvalidAgentKey": "La clave del agente playit no es válida.",
+    "ScopeNotAllowed": "La API key de cuenta no tiene permiso para leer túneles (ScopeNotAllowed).",
+    "AuthRequired": "Falta la autenticación para la API de playit.",
+    "AccountDoesNotExist": "La cuenta de playit no existe.",
+    "NotAllowedWithReadOnly": "La clave del agente es de solo lectura.",
+    "AgentNotSelfManaged": "El agente no es autogestionado.",
+    "SelfManagedAgentCanOnlyAffectSelf": "El agente solo puede consultar sus propios datos.",
 }
 PLAYER_NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
 TIME_PRESETS = ("day", "noon", "night", "midnight")
@@ -706,6 +723,8 @@ def load_options() -> dict:
         "BLOQUE_ADDRESS": "server_address",
         "BLOQUE_MAX_LOGS": "max_log_lines",
         "BLOQUE_DATA_DIR": "data_dir",
+        "BLOQUE_PLAYIT_CONTAINER": "playit_container",
+        "BLOQUE_PLAYIT_API_KEY": "playit_api_key",
     }
     for env_key, option_key in env_overrides.items():
         value = os.environ.get(env_key)
@@ -720,27 +739,305 @@ def load_options() -> dict:
         max_logs = 220
     max_logs = max(50, min(600, max_logs))
     data_dir = str(options.get("data_dir") or "/share/servidor").strip() or "/share/servidor"
+    playit_container = str(options.get("playit_container") or PLAYIT_DEFAULT_CONTAINER).strip() or PLAYIT_DEFAULT_CONTAINER
+    playit_api_key = str(options.get("playit_api_key") or "").strip()
     return {
         "container_name": container,
         "server_address": address,
         "max_log_lines": max_logs,
         "data_dir": data_dir,
+        "playit_container": playit_container,
+        "playit_api_key": playit_api_key,
     }
+
+
+# ---------------------------------------------------------------------------
+# playit.gg: estado del agente y de los túneles (solo lectura + reinicio local)
+# ---------------------------------------------------------------------------
+def default_playit_status(container: str, api_key_configured: bool = False) -> dict:
+    return {
+        "container": container,
+        "agentRunning": False,
+        "agentStatus": "unknown",
+        "uptimeSeconds": 0,
+        "image": "",
+        "startedAt": None,
+        "agentKeyConfigured": False,
+        "agentKeyOk": None,
+        "agentError": None,
+        "agentId": None,
+        "accountStatus": None,
+        "agentType": None,
+        "apiKeyConfigured": bool(api_key_configured),
+        "apiKeyOk": None,
+        "apiError": None,
+        "tunnels": [],
+        "pending": [],
+        "containerError": None,
+        "updatedAt": None,
+    }
+
+
+def playit_error_message(response) -> str:
+    if not isinstance(response, dict):
+        return "Respuesta inválida de la API de playit."
+    if response.get("status") == "success":
+        return None
+    data = response.get("data")
+    code = ""
+    if isinstance(data, dict):
+        msg_type = str(data.get("type") or "")
+        message = data.get("message")
+        if msg_type == "network":
+            detail = message if isinstance(message, str) and message else "error de red"
+            return f"No se pudo contactar con la API de playit: {detail}"
+        if msg_type == "http":
+            detail = message if isinstance(message, str) and message else "error HTTP"
+            return f"La API de playit respondió con un error: {detail}"
+        if isinstance(message, str):
+            code = message
+        elif isinstance(message, dict):
+            code = str(message.get("message") or message.get("type") or "")
+        if not code:
+            code = str(data.get("type") or "")
+    elif isinstance(data, str):
+        code = data
+    for key, friendly in PLAYIT_ERROR_MESSAGES.items():
+        if code == key or key in code:
+            return friendly
+    return code or "Error desconocido de la API de playit."
+
+
+def _playit_domain(value) -> str:
+    if isinstance(value, dict):
+        return str(value.get("name") or value.get("parent") or "").strip()
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def normalize_playit_tunnel(raw, source: str):
+    if not isinstance(raw, dict):
+        return None
+    tunnel_id = str(raw.get("id") or "").strip()
+    if not tunnel_id:
+        return None
+    if source == "agent":
+        disabled = raw.get("disabled")
+        active = not bool(disabled)
+        disabled_reason = disabled if isinstance(disabled, str) and disabled else ("disabled" if disabled else None)
+    else:
+        disabled_reason = raw.get("disabled_reason") or None
+        if isinstance(disabled_reason, dict):
+            disabled_reason = str(disabled_reason.get("reason") or disabled_reason.get("type") or "")
+        active = bool(raw.get("active", True)) and not bool(disabled_reason)
+        disabled_reason = str(disabled_reason) if disabled_reason else None
+    origin = raw.get("origin") if isinstance(raw.get("origin"), dict) else {}
+    origin_data = origin.get("data") if isinstance(origin.get("data"), dict) else {}
+    local_ip = raw.get("local_ip") or origin_data.get("local_ip") or ""
+    local_port = raw.get("local_port")
+    if local_port is None:
+        local_port = origin_data.get("local_port")
+    try:
+        local_port = int(local_port) if local_port is not None else None
+    except (TypeError, ValueError):
+        local_port = None
+    region = raw.get("region")
+    if isinstance(region, dict):
+        region = region.get("name") or region.get("id") or ""
+    return {
+        "id": tunnel_id,
+        "name": str(raw.get("name") or "Túnel").strip(),
+        "domain": _playit_domain(raw.get("domain")) or str(raw.get("assigned_domain") or "").strip() or str(raw.get("custom_domain") or "").strip(),
+        "localIp": str(local_ip or ""),
+        "localPort": local_port,
+        "proto": str(raw.get("proto") or raw.get("port_type") or ""),
+        "tunnelType": str(raw.get("tunnel_type") or ""),
+        "active": bool(active),
+        "disabledReason": disabled_reason,
+        "firewallId": str(raw.get("firewall_id") or ""),
+        "region": str(region or ""),
+        "source": source,
+    }
+
+
+def merge_playit_tunnels(agent_tunnels: list[dict], account_tunnels: list[dict]) -> list[dict]:
+    merged: list[dict] = []
+    by_id: dict[str, dict] = {}
+    for tunnel in agent_tunnels:
+        copy_tunnel = dict(tunnel)
+        by_id[tunnel["id"]] = copy_tunnel
+        merged.append(copy_tunnel)
+    for tunnel in account_tunnels:
+        existing = by_id.get(tunnel["id"])
+        if existing is None:
+            copy_tunnel = dict(tunnel)
+            by_id[tunnel["id"]] = copy_tunnel
+            merged.append(copy_tunnel)
+            continue
+        # La respuesta de cuenta manda en active/disabled/firewall/region;
+        # la del agente suele traer el dominio y el destino local completos.
+        existing["active"] = tunnel["active"]
+        existing["disabledReason"] = tunnel["disabledReason"]
+        for key in ("name", "domain", "localIp", "localPort", "proto", "tunnelType", "firewallId", "region"):
+            if tunnel.get(key) not in (None, ""):
+                existing[key] = tunnel[key]
+        existing["source"] = "account+agent"
+    return merged
+
+
+class PlayitClient:
+    """Consulta el contenedor playit-agent y la API de playit.gg (solo lectura).
+
+    - La clave del agente (SECRET_KEY del contenedor) se lee localmente vía Docker
+      y se usa contra /agents/rundata para obtener agente + túneles + dominios.
+    - Si hay `playit_api_key` (API key de cuenta, playit Premium), se intenta
+      además /tunnels/list. Si la key no tiene scope, se devuelve un error
+      descriptivo sin romper el resto.
+    - Ninguna de las dos claves sale nunca en el estado que consume el panel.
+    """
+
+    def __init__(self, docker, container: str = PLAYIT_DEFAULT_CONTAINER, api_key: str = "", api_base: str | None = None):
+        self.docker = docker
+        self.container = str(container or PLAYIT_DEFAULT_CONTAINER).strip() or PLAYIT_DEFAULT_CONTAINER
+        self.api_key = str(api_key or "").strip()
+        self.api_base = str(api_base or os.environ.get("PLAYIT_API_BASE") or PLAYIT_API_BASE).rstrip("/")
+
+    @property
+    def api_key_configured(self) -> bool:
+        return bool(self.api_key)
+
+    def empty_status(self) -> dict:
+        return default_playit_status(self.container, self.api_key_configured)
+
+    def _api_post(self, path: str, payload: dict, headers: dict, timeout: float = 7.0) -> dict:
+        url = f"{self.api_base}{path}"
+        body = json.dumps(payload or {}).encode("utf-8")
+        request_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "bloque-central/" + APP_VERSION,
+        }
+        request_headers.update(headers or {})
+        request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read().decode("utf-8", "replace")
+                parsed = json.loads(raw or "{}")
+                return parsed if isinstance(parsed, dict) else {"status": "error", "data": {"type": "invalid", "message": "Respuesta inválida"}}
+        except urllib.error.HTTPError as exc:
+            raw = ""
+            try:
+                raw = exc.read().decode("utf-8", "replace")
+            except Exception:
+                raw = ""
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and "status" in parsed:
+                        return parsed
+                except Exception:
+                    pass
+            return {"status": "error", "data": {"type": "http", "message": f"HTTP {exc.code}"}}
+        except Exception as exc:
+            return {"status": "error", "data": {"type": "network", "message": str(exc)}}
+
+    def get_status(self) -> dict:
+        info = self.empty_status()
+        info["updatedAt"] = utc_now_iso()
+        inspect = None
+        try:
+            inspect = self.docker.inspect(self.container)
+        except DockerError as exc:
+            message = str(exc)
+            low = message.lower()
+            if "no such container" in low or "not found" in low:
+                info["agentStatus"] = "not_found"
+            else:
+                info["agentStatus"] = "unavailable"
+                info["containerError"] = message
+            inspect = None
+
+        agent_tunnels: list[dict] = []
+        account_tunnels: list[dict] = []
+        if inspect is not None:
+            state = inspect.get("State") or {}
+            info["agentRunning"] = bool(state.get("Running"))
+            info["agentStatus"] = str(state.get("Status") or ("running" if info["agentRunning"] else "stopped")).lower()
+            started = parse_docker_ts(state.get("StartedAt") or "") if info["agentRunning"] else None
+            info["uptimeSeconds"] = max(0, int(time.time() - started.timestamp())) if started else 0
+            info["startedAt"] = to_iso_ms(started) if started else None
+            info["image"] = str(((inspect.get("Config") or {}).get("Image")) or "")
+            env = parse_env(inspect)
+            secret = env.get("SECRET_KEY") or env.get("PLAYIT_SECRET_KEY") or env.get("AGENT_SECRET_KEY") or ""
+            info["agentKeyConfigured"] = bool(secret)
+            if info["agentRunning"] and secret:
+                response = self._api_post("/agents/rundata", {}, {"Authorization": f"Agent-Key {secret}"})
+                if isinstance(response, dict) and response.get("status") == "success":
+                    data = response.get("data") or {}
+                    info["agentKeyOk"] = True
+                    info["agentId"] = data.get("agent_id")
+                    info["accountStatus"] = data.get("account_status")
+                    info["agentType"] = data.get("agent_type")
+                    for raw_tunnel in data.get("tunnels") or []:
+                        tunnel = normalize_playit_tunnel(raw_tunnel, "agent")
+                        if tunnel:
+                            agent_tunnels.append(tunnel)
+                    for pending in data.get("pending") or []:
+                        if isinstance(pending, dict):
+                            info["pending"].append({
+                                "id": str(pending.get("id") or ""),
+                                "name": str(pending.get("name") or ""),
+                                "tunnelType": str(pending.get("tunnel_type") or ""),
+                                "proto": str(pending.get("proto") or ""),
+                                "disabled": bool(pending.get("is_disabled")),
+                            })
+                else:
+                    info["agentKeyOk"] = False
+                    info["agentError"] = playit_error_message(response)
+
+        if self.api_key:
+            response = self._api_post("/tunnels/list", {}, {"Authorization": f"Api-Key {self.api_key}"})
+            if isinstance(response, dict) and response.get("status") == "success":
+                info["apiKeyOk"] = True
+                data = response.get("data") or {}
+                for raw_tunnel in data.get("tunnels") or []:
+                    tunnel = normalize_playit_tunnel(raw_tunnel, "account")
+                    if tunnel:
+                        account_tunnels.append(tunnel)
+            else:
+                info["apiKeyOk"] = False
+                info["apiError"] = playit_error_message(response)
+
+        info["tunnels"] = merge_playit_tunnels(agent_tunnels, account_tunnels)
+        info["updatedAt"] = utc_now_iso()
+        return info
 
 
 # ---------------------------------------------------------------------------
 # Puente Minecraft
 # ---------------------------------------------------------------------------
 class MinecraftBridge:
-    def __init__(self, docker, options: dict):
+    def __init__(self, docker, options: dict, playit_client=None):
         self.docker = docker
         self.container = options["container_name"]
         self.address = options.get("server_address") or ""
         self.max_logs = int(options.get("max_log_lines") or 220)
         self.data_dir = str(options.get("data_dir") or "/share/servidor")
+        playit_container = str(options.get("playit_container") or PLAYIT_DEFAULT_CONTAINER).strip() or PLAYIT_DEFAULT_CONTAINER
+        playit_api_key = str(options.get("playit_api_key") or "").strip()
+        self.playit = playit_client or PlayitClient(docker, playit_container, playit_api_key)
+        if hasattr(self.playit, "empty_status"):
+            self._playit_state = self.playit.empty_status()
+        else:
+            self._playit_state = default_playit_status(
+                getattr(self.playit, "container", playit_container),
+                bool(playit_api_key),
+            )
 
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
+        self._playit_refresh_lock = threading.Lock()
         self._action_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._started_at = time.time()
@@ -827,6 +1124,7 @@ class MinecraftBridge:
                 "items": copy.deepcopy(self._worlds_items),
                 "levelName": self._level_name,
             },
+            "playit": copy.deepcopy(self._playit_state),
             "logs": [dict(item) for item in logs],
             "meta": meta,
         }
@@ -2344,9 +2642,55 @@ class MinecraftBridge:
                     self._stats_cache = {"cpu": 0.0, "ram": 0.0, "ts": time.time()}
             self._stop_event.wait(4.0)
 
+    # ----------------------------- playit.gg ------------------------------
+    def refresh_playit(self) -> dict:
+        with self._playit_refresh_lock:
+            try:
+                status = self.playit.get_status()
+            except Exception as exc:  # pragma: no cover - defensivo
+                with self._state_lock:
+                    status = copy.deepcopy(self._playit_state)
+                status["agentStatus"] = status.get("agentStatus") or "unavailable"
+                status["agentError"] = f"Error consultando playit.gg: {exc}"
+                status["updatedAt"] = utc_now_iso()
+            with self._state_lock:
+                self._playit_state = status
+            return status
+
+    def restart_playit_agent(self) -> dict:
+        with self._action_lock:
+            container = str(getattr(self.playit, "container", PLAYIT_DEFAULT_CONTAINER) or PLAYIT_DEFAULT_CONTAINER)
+            try:
+                self.docker.inspect(container)
+            except DockerError as exc:
+                raise ActionError(
+                    f"No se encontró el contenedor del agente de playit ({container}). "
+                    "Revisa la opción playit_container del add-on.",
+                    404,
+                ) from exc
+            try:
+                self.docker.restart(container)
+            except DockerError as exc:
+                raise ActionError(f"No se pudo reiniciar el agente de playit.gg: {exc}", 502) from exc
+            self._add_action_log("info", "Agente de playit.gg reiniciado.")
+            try:
+                self.refresh_playit()
+            except Exception:
+                pass
+        return {}
+
+    def _playit_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.refresh_playit()
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Error en monitor de playit: {exc}", flush=True)
+            self._stop_event.wait(PLAYIT_REFRESH_INTERVAL)
+
     def start_background(self) -> None:
         threading.Thread(target=self._monitor_loop, name="mc-monitor", daemon=True).start()
         threading.Thread(target=self._stats_loop, name="mc-stats", daemon=True).start()
+        threading.Thread(target=self._playit_loop, name="playit-monitor", daemon=True).start()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -2515,6 +2859,17 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 self._read_json_body()
                 self.bridge.start_restart()
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
+        if path == "/api/playit/restart":
+            try:
+                self._read_json_body()
+                self.bridge.restart_playit_agent()
                 self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
