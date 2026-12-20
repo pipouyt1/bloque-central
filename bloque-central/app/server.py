@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
+import hmac
 import http.client
 import json
 import math
@@ -31,10 +33,11 @@ import urllib.error
 import urllib.request
 from collections import deque
 from datetime import datetime, timezone
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -45,7 +48,20 @@ DEFAULT_OPTIONS = {
     "watchdog_enabled": True,
     "ha_reserve_gb": 2.0,
     "watchdog_critical_gb": 1.0,
+    "panel_auth_enabled": True,
+    "panel_username": "admin",
+    "panel_password": "",
 }
+# --- Inicio de sesión del panel ---
+AUTH_STATE_FILENAME = "auth.json"
+AUTH_SESSION_COOKIE = "bc_session"
+AUTH_SESSION_TTL = 12 * 3600
+AUTH_MAX_SESSIONS = 20
+AUTH_MAX_FAILURES = 6
+AUTH_FAILURE_WINDOW = 300.0
+AUTH_LOCK_SECONDS = 300.0
+AUTH_PBKDF2_ITERATIONS = 210000
+AUTH_GENERATED_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
 # --- Multiinstancia + watchdog de RAM ---
 MEMINFO_PATH = os.environ.get("BLOQUE_MEMINFO_PATH", "/proc/meminfo")
 INSTANCE_CONTAINER_PREFIX = "bc-secondary-"
@@ -766,6 +782,9 @@ def load_options() -> dict:
         "BLOQUE_WATCHDOG_ENABLED": "watchdog_enabled",
         "BLOQUE_HA_RESERVE_GB": "ha_reserve_gb",
         "BLOQUE_WATCHDOG_CRITICAL_GB": "watchdog_critical_gb",
+        "BLOQUE_PANEL_AUTH_ENABLED": "panel_auth_enabled",
+        "BLOQUE_PANEL_USERNAME": "panel_username",
+        "BLOQUE_PANEL_PASSWORD": "panel_password",
     }
     for env_key, option_key in env_overrides.items():
         value = os.environ.get(env_key)
@@ -803,6 +822,9 @@ def load_options() -> dict:
     watchdog_enabled = _as_bool(options.get("watchdog_enabled"), True)
     ha_reserve_gb = _as_float(options.get("ha_reserve_gb"), 2.0, 0.0, 64.0)
     watchdog_critical_gb = _as_float(options.get("watchdog_critical_gb"), 1.0, 0.2, 64.0)
+    panel_auth_enabled = _as_bool(options.get("panel_auth_enabled"), True)
+    panel_username = str(options.get("panel_username") or "admin").strip()[:64] or "admin"
+    panel_password = str(options.get("panel_password") or "")
     return {
         "container_name": container,
         "server_address": address,
@@ -813,7 +835,236 @@ def load_options() -> dict:
         "watchdog_enabled": watchdog_enabled,
         "ha_reserve_gb": ha_reserve_gb,
         "watchdog_critical_gb": watchdog_critical_gb,
+        "panel_auth_enabled": panel_auth_enabled,
+        "panel_username": panel_username,
+        "panel_password": panel_password,
     }
+
+
+# ---------------------------------------------------------------------------
+# Inicio de sesión del panel (independiente de las cuentas de Home Assistant)
+# ---------------------------------------------------------------------------
+class AuthManager:
+    """Autenticación local del panel: usuario/contraseña + sesiones en memoria.
+
+    - La contraseña configurada (panel_password) se guarda solo como hash PBKDF2.
+    - Si no se configura contraseña, se genera una aleatoria la primera vez y se
+      guarda su hash en bloque-central/auth.json (nunca en texto plano).
+    - Las sesiones viven en memoria (se cierran al reiniciar el add-on) y usan
+      una cookie HttpOnly + SameSite=Strict.
+    """
+
+    def __init__(self, options: dict, data_dir: str):
+        self.enabled = bool(options.get("panel_auth_enabled", True))
+        username = str(options.get("panel_username") or "admin").strip()[:64]
+        self.username = username or "admin"
+        self._data_dir = str(data_dir or "")
+        self._lock = threading.RLock()
+        self._sessions: dict[str, dict] = {}
+        self._failures: dict[str, dict] = {}
+        self._salt = b""
+        self._password_hash = b""
+        self._iterations = AUTH_PBKDF2_ITERATIONS
+        self.generated_password = None
+        self.source = "disabled"
+        if not self.enabled:
+            return
+        configured = options.get("panel_password")
+        configured = configured if isinstance(configured, str) else str(configured or "")
+        if configured:
+            self._set_password(configured)
+            self.source = "config"
+        else:
+            self._load_or_generate_password()
+            self.source = "generated"
+
+    def _state_path(self) -> str:
+        return os.path.join(self._data_dir, WORLDS_STATE_SUBDIR, AUTH_STATE_FILENAME)
+
+    def _set_password(self, password: str) -> None:
+        self._salt = os.urandom(16)
+        self._iterations = AUTH_PBKDF2_ITERATIONS
+        self._password_hash = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), self._salt, self._iterations
+        )
+
+    def _load_or_generate_password(self) -> None:
+        path = self._state_path()
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                salt = bytes.fromhex(str(data.get("salt") or ""))
+                digest = bytes.fromhex(str(data.get("hash") or ""))
+                iterations = int(data.get("iterations") or 0)
+                if len(salt) >= 8 and len(digest) == 32 and 10000 <= iterations <= 5000000:
+                    self._salt = salt
+                    self._password_hash = digest
+                    self._iterations = iterations
+                    return
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            print(f"[bloque-central] Aviso: no se pudo leer {path} ({exc}); se generará una contraseña nueva.", flush=True)
+
+        groups = ["".join(secrets.choice(AUTH_GENERATED_ALPHABET) for _ in range(4)) for _ in range(3)]
+        password = "-".join(groups)
+        self._set_password(password)
+        self.generated_password = password
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            payload = {
+                "version": 1,
+                "salt": self._salt.hex(),
+                "hash": self._password_hash.hex(),
+                "iterations": self._iterations,
+                "generatedAt": utc_now_iso(),
+            }
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except OSError as exc:
+            print(f"[bloque-central] Aviso: no se pudo guardar {path}: {exc}. La contraseña generada durará hasta reiniciar el add-on.", flush=True)
+        print(
+            f"[bloque-central] Inicio de sesión activado para el usuario '{self.username}'. "
+            f"Contraseña inicial generada: {password} — cámbiala en la configuración del add-on (panel_password).",
+            flush=True,
+        )
+
+    def _fingerprint(self) -> str:
+        return hashlib.sha256(
+            self.username.encode("utf-8") + b"\0" + self._salt + b"\0" + self._password_hash
+        ).hexdigest()
+
+    def verify(self, username, password) -> bool:
+        if not self.enabled:
+            return False
+        user_text = str(username or "")
+        user_ok = hmac.compare_digest(user_text.encode("utf-8"), self.username.encode("utf-8"))
+        if not isinstance(password, str):
+            password = ""
+        derived = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), self._salt, self._iterations
+        )
+        pass_ok = hmac.compare_digest(derived, self._password_hash)
+        return bool(user_ok and pass_ok)
+
+    def _cleanup_sessions(self, now: float) -> None:
+        expired = [token for token, entry in self._sessions.items() if entry["expires"] <= now or entry["fp"] != self._fingerprint()]
+        for token in expired:
+            self._sessions.pop(token, None)
+
+    def create_session(self, now: float | None = None) -> str:
+        now = time.time() if now is None else float(now)
+        token = secrets.token_urlsafe(32)
+        with self._lock:
+            self._cleanup_sessions(now)
+            while len(self._sessions) >= AUTH_MAX_SESSIONS:
+                oldest = min(self._sessions, key=lambda key: self._sessions[key]["created"])
+                self._sessions.pop(oldest, None)
+            self._sessions[token] = {
+                "user": self.username,
+                "created": now,
+                "expires": now + AUTH_SESSION_TTL,
+                "fp": self._fingerprint(),
+            }
+        return token
+
+    def validate_session(self, token, now: float | None = None) -> bool:
+        if not self.enabled or not token:
+            return False
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            entry = self._sessions.get(str(token))
+            if not entry:
+                return False
+            if entry["expires"] <= now or entry["fp"] != self._fingerprint():
+                self._sessions.pop(str(token), None)
+                return False
+            return True
+
+    def destroy_session(self, token) -> None:
+        if not token:
+            return
+        with self._lock:
+            self._sessions.pop(str(token), None)
+
+    def _failure_key(self, ip) -> str:
+        return str(ip or "local")[:80]
+
+    def check_rate_limit(self, ip, now: float | None = None) -> tuple[bool, int]:
+        now = time.time() if now is None else float(now)
+        key = self._failure_key(ip)
+        with self._lock:
+            entry = self._failures.get(key)
+            if entry and now - entry.get("first", 0) > AUTH_FAILURE_WINDOW and entry.get("locked_until", 0) <= now:
+                self._failures.pop(key, None)
+                entry = None
+            locked_until = float(entry.get("locked_until", 0)) if entry else 0.0
+            if locked_until > now:
+                return False, max(1, int(math.ceil(locked_until - now)))
+            return True, 0
+
+    def record_failure(self, ip, now: float | None = None) -> None:
+        now = time.time() if now is None else float(now)
+        key = self._failure_key(ip)
+        with self._lock:
+            entry = self._failures.get(key)
+            if not entry or (now - entry.get("first", 0) > AUTH_FAILURE_WINDOW and entry.get("locked_until", 0) <= now):
+                entry = {"count": 0, "first": now, "locked_until": 0.0}
+            entry["count"] = int(entry.get("count", 0)) + 1
+            if entry["count"] >= AUTH_MAX_FAILURES:
+                entry["locked_until"] = now + AUTH_LOCK_SECONDS
+                entry["count"] = 0
+                entry["first"] = now
+            self._failures[key] = entry
+
+    def record_success(self, ip) -> None:
+        with self._lock:
+            self._failures.pop(self._failure_key(ip), None)
+
+    @staticmethod
+    def cookie_header(token: str, secure: bool = False) -> str:
+        parts = [
+            f"{AUTH_SESSION_COOKIE}={token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            f"Max-Age={AUTH_SESSION_TTL}",
+        ]
+        if secure:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    @staticmethod
+    def clear_cookie_header(secure: bool = False) -> str:
+        parts = [
+            f"{AUTH_SESSION_COOKIE}=",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Max-Age=0",
+        ]
+        if secure:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+
+def cookie_session_token(cookie_header: str | None) -> str | None:
+    if not cookie_header:
+        return None
+    cookie = SimpleCookie()
+    try:
+        cookie.load(cookie_header)
+    except Exception:
+        return None
+    morsel = cookie.get(AUTH_SESSION_COOKIE)
+    return morsel.value if morsel else None
 
 
 # ---------------------------------------------------------------------------
@@ -4077,7 +4328,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             sys.stderr.write("[http] " + (fmt % args) + "\n")
 
     # ------------------------------------------------------------------ utils
-    def _send_json(self, status: int, payload: dict) -> None:
+    def _send_json(self, status: int, payload: dict, extra_headers=None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
@@ -4085,6 +4336,8 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            for name, value in (extra_headers or []):
+                self.send_header(str(name), str(value))
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -4147,6 +4400,12 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _read_json_body_safe(self) -> dict:
+        try:
+            return self._read_json_body()
+        except ActionError:
+            return {}
+
     def _read_json_body(self):
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -4165,16 +4424,131 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             raise ActionError("Se esperaba un objeto JSON.", 400)
         return data
 
+    # ------------------------------------------------------------------ auth
+    @property
+    def auth(self) -> AuthManager | None:
+        return getattr(self.server, "auth", None)
+
+    def _cookie_token(self) -> str | None:
+        return cookie_session_token(self.headers.get("Cookie"))
+
+    def _authenticated_user(self):
+        auth = self.auth
+        if not auth or not auth.enabled:
+            return (auth.username if auth else "local")
+        token = self._cookie_token()
+        if auth.validate_session(token):
+            return auth.username
+        return None
+
+    def _require_auth(self) -> bool:
+        if self._authenticated_user() is not None:
+            return True
+        self._send_json(
+            401,
+            {"ok": False, "error": "Inicio de sesión requerido.", "authRequired": True},
+        )
+        return False
+
+    def _is_https_request(self) -> bool:
+        proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
+        return str(self.headers.get("X-Forwarded-Ssl") or "").strip().lower() == "on"
+
+    def _client_ip(self) -> str:
+        forwarded = str(self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+        try:
+            return str(self.client_address[0])
+        except Exception:
+            return "local"
+
+    def _health_payload(self) -> dict:
+        auth = self.auth
+        auth_enabled = bool(auth and auth.enabled)
+        authenticated = self._authenticated_user() is not None
+        payload = {
+            "ok": True,
+            "app": "bloque-central",
+            "version": APP_VERSION,
+            "demo": False,
+            "authEnabled": auth_enabled,
+            "authenticated": bool(authenticated),
+            "authRequired": bool(auth_enabled and not authenticated),
+        }
+        if auth_enabled and authenticated:
+            payload["authUser"] = auth.username
+        return payload
+
+    def _handle_login(self) -> None:
+        auth = self.auth
+        if not auth or not auth.enabled:
+            self._send_json(400, {"ok": False, "error": "El inicio de sesión está desactivado en este add-on."})
+            return
+        try:
+            payload = self._read_json_body()
+        except ActionError as exc:
+            self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            return
+        ip = self._client_ip()
+        allowed, retry_after = auth.check_rate_limit(ip)
+        if not allowed:
+            self._send_json(
+                429,
+                {
+                    "ok": False,
+                    "error": f"Demasiados intentos fallidos. Espera {retry_after} s antes de volver a intentarlo.",
+                    "retryAfterSeconds": retry_after,
+                },
+                [("Retry-After", str(retry_after))],
+            )
+            return
+        username = str(payload.get("username") or "").strip()
+        password = payload.get("password")
+        if not isinstance(password, str):
+            password = ""
+        if not auth.verify(username, password):
+            auth.record_failure(ip)
+            self._send_json(
+                401,
+                {"ok": False, "error": "Usuario o contraseña incorrectos.", "authRequired": True},
+            )
+            return
+        auth.record_success(ip)
+        token = auth.create_session()
+        headers = [("Set-Cookie", auth.cookie_header(token, secure=self._is_https_request()))]
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "user": auth.username,
+                "authEnabled": True,
+                "state": self.bridge.get_state(),
+            },
+            headers,
+        )
+
+    def _handle_logout(self) -> None:
+        auth = self.auth
+        token = self._cookie_token()
+        if auth and token:
+            auth.destroy_session(token)
+        headers = []
+        if auth:
+            headers.append(("Set-Cookie", auth.clear_cookie_header(secure=self._is_https_request())))
+        self._send_json(200, {"ok": True}, headers)
+
     # -------------------------------------------------------------------- GET
     def do_GET(self):
         path = _normalize_request_path(self.path)
         if path == "/api/health":
-            self._send_json(
-                200,
-                {"ok": True, "app": "bloque-central", "version": APP_VERSION, "demo": False},
-            )
+            self._send_json(200, self._health_payload())
             return
         if path == "/api/state":
+            if not self._require_auth():
+                return
             try:
                 state = self.bridge.get_state()
                 self._send_json(200, {"ok": True, "state": state, "version": APP_VERSION})
@@ -4182,6 +4556,8 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
             return
         if path == "/api/server-icon":
+            if not self._require_auth():
+                return
             self._send_server_icon()
             return
 
@@ -4193,9 +4569,11 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         path = _normalize_request_path(self.path)
         if path == "/api/health":
-            self._send_json(200, {"ok": True, "app": "bloque-central", "version": APP_VERSION})
+            self._send_json(200, self._health_payload())
             return
         if path == "/api/server-icon":
+            if not self._require_auth():
+                return
             self._send_server_icon()
             return
         if path in ("", "/"):
@@ -4206,6 +4584,17 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------- POST
     def do_POST(self):
         path = _normalize_request_path(self.path)
+
+        if path == "/api/auth/login":
+            self._handle_login()
+            return
+        if path == "/api/auth/logout":
+            self._read_json_body_safe()
+            self._handle_logout()
+            return
+
+        if not self._require_auth():
+            return
 
         if path == "/api/restart":
             try:
@@ -4349,9 +4738,10 @@ class BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, bridge: MinecraftBridge, static_dir: str):
+    def __init__(self, address, bridge: MinecraftBridge, static_dir: str, auth: AuthManager | None = None):
         self.bridge = bridge
         self.static_dir = static_dir
+        self.auth = auth
         super().__init__(address, BridgeRequestHandler)
 
 
@@ -4384,7 +4774,17 @@ def main() -> None:
         print(f"[bloque-central] Carga inicial con errores: {exc}", flush=True)
     bridge.start_background()
 
-    httpd = BridgeHTTPServer(("0.0.0.0", port), bridge, static_dir)
+    auth = AuthManager(options, options["data_dir"])
+    if auth.enabled and auth.source == "config":
+        print(
+            f"[bloque-central] Inicio de sesión activado para el usuario '{auth.username}' "
+            "(contraseña definida en panel_password).",
+            flush=True,
+        )
+    elif not auth.enabled:
+        print("[bloque-central] Inicio de sesión del panel desactivado (panel_auth_enabled=false).", flush=True)
+
+    httpd = BridgeHTTPServer(("0.0.0.0", port), bridge, static_dir, auth=auth)
 
     def _shutdown(signum, _frame):
         print(f"[bloque-central] Señal {signum} recibida, cerrando…", flush=True)

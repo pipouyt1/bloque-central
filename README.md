@@ -15,6 +15,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 - **Instancias y watchdog de RAM**: crea servidores secundarios (un contenedor por mundo, puertos `25566+`), con estimado de RAM antes de crearlos, aviso de riesgo, y watchdog que pausa la secundaria más reciente si la RAM del host se acerca al límite (nunca el servidor principal). Los túneles de playit.gg se enrutan por su `local_port`.
 - **Consola**: salida en vivo con los logs reales del contenedor y ejecución de comandos con **allowlist**: `list`, `tps`, `save-all`, `time set …`, `difficulty …`, `weather …`, `say …`, `op …`, `deop …`, `whitelist …`. Comandos como `stop` se rechazan.
 - **Reiniciar**: confirmación, modal con progreso (`save-all` → `stop` → Docker levanta de nuevo el contenedor → espera a que RCON responda) y reconexión de jugadores.
+- **Inicio de sesión propio**: pantalla de acceso con usuario y contraseña independiente de las cuentas de Home Assistant, con cookie de sesión `HttpOnly`/`SameSite=Strict`, caducidad de 12 horas, cierre de sesión y bloqueo temporal tras intentos fallidos. Protege el panel aunque alguien acceda desde HA con una cuenta invitado.
 - **Modo demo local**: si abres `bloque-central/app/static/index.html` como archivo, el panel funciona con datos simulados y sin backend.
 
 ## Requisitos
@@ -56,6 +57,9 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 | `watchdog_enabled` | `true` | Activa la pausa automática de instancias secundarias cuando la RAM del host está en nivel crítico |
 | `ha_reserve_gb` | `2.0` | RAM (GB) que se reserva para Home Assistant al calcular la RAM utilizable para Minecraft |
 | `watchdog_critical_gb` | `1.0` | Umbral crítico (GB disponibles en el host) para que el watchdog pause la instancia secundaria más reciente; el umbral efectivo es `max(valor, 6 % de la RAM total)` |
+| `panel_auth_enabled` | `true` | Activa el inicio de sesión propio del panel (independiente de las cuentas de Home Assistant) |
+| `panel_username` | `admin` | Usuario del panel |
+| `panel_password` | *(vacío)* | Contraseña del panel (campo tipo contraseña). Si se deja vacía, en el primer arranque se genera una contraseña inicial que aparece en la pestaña **Registro** del add-on; para cambiarla, escribe una nueva aquí y reinicia |
 
 ## Qué hace en modo real
 
@@ -116,6 +120,18 @@ La pestaña **Instancias** permite tener varios mundos en línea a la vez, cada 
 - **Watchdog**: hilo en segundo plano cada 2 s que lee `/proc/meminfo` del host (`MemTotal`, `MemAvailable`, swap). Aviso por debajo de `max(crítico + 0,75 GB, 18 % de la RAM total)`; crítico por debajo de `max(watchdog_critical_gb, 6 % de la RAM total)` durante 3 muestras seguidas. En crítico guarda y detiene de forma ordenada (`save-all` → `stop` por RCON → `docker stop` → `docker kill`) la **secundaria más reciente no protegida** (nunca la principal), la deja en estado **Pausada por RAM** y muestra un aviso persistente en el panel y en la actividad reciente. No se reanuda sola: hay que pulsar **Reanudar**, que vuelve a calcular el riesgo. Si Docker marca una secundaria como `OOMKilled`, se registra como evento.
 - **Datos persistentes**: las definiciones de instancias se guardan en `bloque-central/instances.json` (dentro de `data_dir`).
 
+## Inicio de sesión del panel
+
+El panel añade su propio inicio de sesión con usuario y contraseña, **independiente de las cuentas de Home Assistant**, para que una cuenta invitado o alguien no deseado con acceso al panel desde HA no pueda ver ni controlar el servidor:
+
+- **Opciones**: `panel_auth_enabled` (`true`), `panel_username` (`admin`) y `panel_password` (vacía por defecto).
+- **Primera vez**: si `panel_password` está vacía, el backend genera una contraseña aleatoria `XXXX-XXXX-XXXX`, la muestra una sola vez en la pestaña **Registro** del add-on y guarda solo su hash PBKDF2 en `<data_dir>/bloque-central/auth.json`. Para usar tu propia contraseña, escríbela en `panel_password` y reinicia el add-on; si olvidas la generada, define una nueva en `panel_password`.
+- **Qué protege**: sin una sesión válida, `GET /api/state`, `GET /api/server-icon` y todos los `POST` de control responden `401` y el panel solo muestra la pantalla de acceso. `GET /api/health` es público (solo indica si hay login y si la sesión está activa). Los archivos estáticos del panel no contienen datos del servidor.
+- **Sesión**: cookie `bc_session` con `HttpOnly` y `SameSite=Strict` (más `Secure` si el ingress llega por HTTPS), duración de 12 horas; las sesiones viven en memoria y se pierden al reiniciar el add-on. El botón **Cerrar sesión** invalida la sesión en el servidor y borra la cookie.
+- **Seguridad**: contraseña con PBKDF2-HMAC-SHA256 (210 000 iteraciones) y comparación en tiempo constante; nunca se envía al navegador ni se escribe en el estado o en los logs (salvo la contraseña inicial generada, que se muestra una vez en el registro para que el administrador pueda entrar). Tras 6 intentos fallidos desde la misma IP, el login se bloquea 5 minutos (`429`).
+- **Desactivar**: con `panel_auth_enabled: false` el panel vuelve a depender solo de la autenticación de HA, sin pantalla de login.
+- **Alcance**: protege el panel de control; el servidor de Minecraft y los túneles de playit.gg siguen funcionando igual para los jugadores.
+
 ## Compatibilidad con Forge / NeoForge
 
 El panel también funciona si cambias el motor de Paper a **Forge** o **NeoForge** (por ejemplo `TYPE=FORGE` o `TYPE=NEOFORGE` en `itzg/minecraft-server`):
@@ -138,6 +154,7 @@ Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true
 - No se imprime ni se expone la contraseña de RCON: los comandos se ejecutan con `rcon-cli` dentro del contenedor de Minecraft.
 - Las claves de playit.gg (`SECRET_KEY` del agente y `playit_api_key` opcional) nunca se devuelven al navegador ni se escriben en logs; solo se usan en el backend para consultar la API de playit.gg con operaciones de lectura.
 - La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
+- El inicio de sesión del panel es independiente de HA: sin cookie de sesión válida no se puede leer el estado ni ejecutar acciones. La contraseña se guarda solo como hash PBKDF2 (o su hash generado en `bloque-central/auth.json`), las cookies son `HttpOnly` + `SameSite=Strict` y las sesiones caducan a las 12 horas o al reiniciar el add-on.
 - El add-on solo crea, detiene o elimina contenedores con prefijo `bc-secondary-` y etiquetas `bloque-central.managed=true` / `bloque-central.role=secondary`; nunca detiene ni modifica `homeassistant`, `mc-server` ni `playit-agent` (salvo el reinicio explícito de `playit-agent`). Las contraseñas RCON de las secundarias se generan aleatoriamente y no salen del contenedor.
 
 ## Solución de problemas
@@ -179,7 +196,7 @@ bloque-central/
 
 - Abre `bloque-central/app/static/index.html` en un navegador para ver la demo con datos simulados.
 - El backend usa solo la librería estándar de Python 3.12: `DockerClient` habla por `/var/run/docker.sock` y el panel se sirve con `ThreadingHTTPServer`.
-- Endpoints: `GET api/health`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`, `POST api/instances/estimate`, `POST api/instances/create`, `POST api/instances/start`, `POST api/instances/stop`, `POST api/instances/update`, `POST api/instances/delete`, `POST api/instances/sync`, `POST api/instances/primary-memory`, `POST api/watchdog/dismiss`.
+- Endpoints: `GET api/health`, `POST api/auth/login`, `POST api/auth/logout`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`, `POST api/instances/estimate`, `POST api/instances/create`, `POST api/instances/start`, `POST api/instances/stop`, `POST api/instances/update`, `POST api/instances/delete`, `POST api/instances/sync`, `POST api/instances/primary-memory`, `POST api/watchdog/dismiss`.
 
 ## Licencia
 

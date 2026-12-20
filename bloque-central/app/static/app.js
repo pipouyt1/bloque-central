@@ -147,12 +147,16 @@
     activeView: 'overview',
     drafts: Object.create(null),
     modal: null,
+    authEnabled: false,
+    authUser: '',
   };
 
   let modalSeq = 0;
   let actionLock = false;
   let modalRoot = null;
   let toastRoot = null;
+  let panelStarted = false;
+  let metricsTimer = null;
 
   /* ------------------------------------------------------------------------
      Helpers generales
@@ -2433,6 +2437,14 @@
     }
 
     const demo = isDemoState(s);
+
+    const logoutBtn = $('#logout-btn');
+    if (logoutBtn) {
+      const showLogout = Boolean(ui.authEnabled) && !demo;
+      logoutBtn.hidden = !showLogout;
+      if (showLogout) logoutBtn.title = ui.authUser ? `Cerrar sesión (${ui.authUser})` : 'Cerrar sesión';
+    }
+
     const note = $('#connection-note');
     if (note) note.classList.toggle('is-live', !demo);
     const noteIconUse = $('#connection-note-icon use');
@@ -2597,6 +2609,149 @@
       const player = s.players.find((p) => p.name === el.dataset.player);
       if (player) el.textContent = formatDuration(player.sessionSeconds);
     });
+  }
+
+  /* ------------------------------------------------------------------------
+     Inicio de sesión del panel
+     ------------------------------------------------------------------------ */
+  function setAppHidden(hidden) {
+    const app = $('#app');
+    if (app) app.hidden = Boolean(hidden);
+  }
+
+  function hideAuthScreen() {
+    const root = $('#auth-root');
+    if (root) {
+      root.hidden = true;
+      root.innerHTML = '';
+    }
+    setAppHidden(false);
+  }
+
+  function showAuthScreen(message = '') {
+    ui.state = null;
+    const root = $('#auth-root');
+    if (!root) return;
+    setAppHidden(true);
+    root.hidden = false;
+    root.innerHTML = `
+      <div class="auth-shell">
+        <div class="auth-card" role="main" aria-labelledby="auth-title">
+          <div class="auth-brand">
+            <div class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" shape-rendering="crispEdges">
+                <rect x="4" y="7" width="24" height="19" fill="#8a5a34"/>
+                <rect x="4" y="7" width="24" height="8" fill="#67c84a"/>
+                <rect x="4" y="15" width="6" height="4" fill="#67c84a"/>
+                <rect x="17" y="15" width="5" height="4" fill="#67c84a"/>
+                <rect x="27" y="15" width="1" height="3" fill="#67c84a"/>
+                <rect x="4" y="7" width="24" height="2" fill="#8be66b"/>
+                <rect x="9" y="20" width="5" height="4" fill="#6f4627"/>
+                <rect x="20" y="18" width="4" height="4" fill="#9a683f"/>
+                <rect x="14" y="24" width="4" height="2" fill="#6f4627"/>
+                <rect x="25" y="22" width="3" height="3" fill="#75502e"/>
+              </svg>
+            </div>
+            <div class="brand-text">
+              <div class="brand-name">Bloque Central</div>
+              <div class="brand-sub">Panel de Minecraft</div>
+            </div>
+          </div>
+          <div class="auth-icon">${icon('lock')}</div>
+          <h1 id="auth-title">Inicia sesión</h1>
+          <p class="auth-sub">Este panel está protegido con su propio usuario y contraseña, independiente de las cuentas de Home Assistant.</p>
+          ${message ? `<div class="auth-message" role="status">${icon('info')} <span>${escapeHtml(message)}</span></div>` : ''}
+          <form id="auth-form" class="auth-form" novalidate autocomplete="on">
+            <label class="form-label" for="auth-username">Usuario</label>
+            <input class="input" id="auth-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="admin" required />
+            <label class="form-label" for="auth-password">Contraseña</label>
+            <div class="auth-password-wrap">
+              <input class="input" id="auth-password" name="password" type="password" autocomplete="current-password" placeholder="Tu contraseña" required />
+              <button type="button" class="icon-btn subtle auth-eye" id="auth-toggle-password" aria-label="Mostrar contraseña" title="Mostrar contraseña">${icon('eye')}</button>
+            </div>
+            <p class="auth-error" id="auth-error" role="alert" hidden></p>
+            <button type="submit" class="btn btn-primary auth-submit" id="auth-submit">${icon('log-in')} Entrar</button>
+          </form>
+          <p class="auth-hint">${icon('info')} <span>¿Primera vez? La contraseña inicial aparece en la pestaña <strong>Registro</strong> del add-on. Puedes cambiarla en <strong>Configuración → panel_password</strong>. La sesión caduca a las 12 horas o al reiniciar el add-on.</span></p>
+        </div>
+      </div>`;
+
+    const form = $('#auth-form', root);
+    const usernameInput = $('#auth-username', root);
+    const passwordInput = $('#auth-password', root);
+    const error = $('#auth-error', root);
+    const submitBtn = $('#auth-submit', root);
+    const toggleBtn = $('#auth-toggle-password', root);
+
+    const showError = (text) => {
+      error.textContent = text;
+      error.hidden = false;
+    };
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener('click', () => {
+        const visible = passwordInput.type === 'text';
+        passwordInput.type = visible ? 'password' : 'text';
+        toggleBtn.title = visible ? 'Mostrar contraseña' : 'Ocultar contraseña';
+        toggleBtn.setAttribute('aria-label', toggleBtn.title);
+      });
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (submitBtn.disabled) return;
+      const username = usernameInput.value.trim();
+      const password = passwordInput.value;
+      if (!username || !password) {
+        showError('Escribe tu usuario y tu contraseña.');
+        (username ? passwordInput : usernameInput).focus();
+        return;
+      }
+      if (!api || typeof api.login !== 'function') {
+        showError('El inicio de sesión no está disponible en este momento.');
+        return;
+      }
+      error.hidden = true;
+      submitBtn.disabled = true;
+      const original = submitBtn.innerHTML;
+      submitBtn.innerHTML = `${icon('loader', 'spin')} Entrando…`;
+      try {
+        await api.login(username, password);
+        ui.authEnabled = Boolean(api.authEnabled);
+        ui.authUser = api.authUser || username;
+        hideAuthScreen();
+        if (!panelStarted) startPanel(api);
+        else if (ui.state) {
+          updateChrome(ui.state);
+          updateTopbarMeta();
+          renderActiveView();
+        }
+        showToast('Sesión iniciada', 'success');
+      } catch (err) {
+        showError(err && err.message ? err.message : 'No se pudo iniciar sesión. Inténtalo de nuevo.');
+        passwordInput.value = '';
+        passwordInput.focus();
+        submitBtn.innerHTML = original;
+        submitBtn.disabled = false;
+      }
+    });
+
+    if (usernameInput) usernameInput.focus({ preventScroll: true });
+  }
+
+  async function handleLogout() {
+    if (actionLock || !api || typeof api.logout !== 'function') return;
+    actionLock = true;
+    try {
+      await api.logout();
+    } catch (_) {
+      // Aunque falle la petición, ocultamos el panel y pedimos credenciales.
+    } finally {
+      actionLock = false;
+    }
+    closeModal(true);
+    ui.drafts = Object.create(null);
+    showAuthScreen('Has cerrado sesión. Vuelve a iniciar sesión para entrar.');
   }
 
   /* ------------------------------------------------------------------------
@@ -3192,6 +3347,9 @@
       case 'restart':
         openRestartConfirm();
         break;
+      case 'logout':
+        handleLogout();
+        break;
       case 'set-time':
         handleSetTime(target.dataset.time);
         break;
@@ -3321,9 +3479,57 @@
     const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
     if (!forceDemo && isHttp && typeof window.HttpMinecraftApi === 'function') {
       const real = new window.HttpMinecraftApi('api');
-      if (await real.connect()) return real;
+      real.onAuthLost = () => {
+        showAuthScreen('Tu sesión expiró. Vuelve a iniciar sesión.');
+      };
+      const connected = await real.connect();
+      if (connected) {
+        ui.authEnabled = Boolean(real.authEnabled);
+        ui.authUser = real.authUser || '';
+        return real;
+      }
+      if (real.pendingAuth) {
+        ui.authEnabled = true;
+        return real;
+      }
     }
     return new window.MockMinecraftApi();
+  }
+
+  function startPanel(apiInstance) {
+    if (panelStarted) return;
+    panelStarted = true;
+    setAppHidden(false);
+    window.mcApi = apiInstance; // útil para depurar desde la consola del navegador
+
+    apiInstance.subscribe((state) => {
+      if (!state) return;
+      const authRoot = $('#auth-root');
+      if (authRoot && !authRoot.hidden) hideAuthScreen();
+      ui.state = state;
+      updateChrome(state);
+      updateTopbarMeta();
+      renderActiveView();
+    });
+
+    // Métricas "en vivo": cada 2 s se actualizan los números sin re-renderizar
+    // la vista, para no perder el foco mientras escribes en un formulario.
+    // En modo real, tickMetrics() consulta `api/state`; solo emite si cambia
+    // algo estructural (jugadores, logs, mundo, etc.).
+    if (!metricsTimer) {
+      metricsTimer = setInterval(async () => {
+        if (!ui.state || !api) return;
+        try {
+          const snapshot = await api.tickMetrics();
+          if (snapshot) {
+            ui.state = snapshot;
+            refreshLiveUI();
+          }
+        } catch (_) {
+          // Fallo transitorio: conservamos el último estado conocido.
+        }
+      }, 2000);
+    }
   }
 
   async function init() {
@@ -3335,33 +3541,16 @@
     document.addEventListener('input', handleInput);
     document.addEventListener('keydown', handleKeydown);
 
+    const params = new URLSearchParams(window.location.search);
+    const isHttp = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    if (isHttp && params.get('demo') !== '1') setAppHidden(true); // sin parpadeo antes de decidir login/demo
+
     api = await selectApi();
-    window.mcApi = api; // útil para depurar desde la consola del navegador
-
-    api.subscribe((state) => {
-      if (!state) return;
-      ui.state = state;
-      updateChrome(state);
-      updateTopbarMeta();
-      renderActiveView();
-    });
-
-    // Métricas "en vivo": cada 2 s se actualizan los números sin re-renderizar
-    // la vista, para no perder el foco mientras escribes en un formulario.
-    // En modo real, tickMetrics() consulta `api/state`; solo emite si cambia
-    // algo estructural (jugadores, logs, mundo, etc.).
-    setInterval(async () => {
-      if (!ui.state || !api) return;
-      try {
-        const snapshot = await api.tickMetrics();
-        if (snapshot) {
-          ui.state = snapshot;
-          refreshLiveUI();
-        }
-      } catch (_) {
-        // Fallo transitorio: conservamos el último estado conocido.
-      }
-    }, 2000);
+    if (api && api.pendingAuth) {
+      showAuthScreen();
+      return;
+    }
+    startPanel(api);
   }
 
   function boot() {

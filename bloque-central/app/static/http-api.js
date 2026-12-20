@@ -4,6 +4,8 @@
    Implementa la misma interfaz que MockMinecraftApi, pero hablando con la API
    del backend (server.py) mediante fetch() relativo:
        GET  api/health
+       POST api/auth/login   { username, password }
+       POST api/auth/logout
        GET  api/state
        POST api/action   { type, ... }
        POST api/restart
@@ -70,6 +72,23 @@
       this._signatureValue = null;
       this._polling = false;
       this._refreshSeq = 0;
+      this.authEnabled = false;
+      this.authenticated = false;
+      this.authUser = '';
+      this.pendingAuth = false;
+      this._authLostNotified = false;
+      this.onAuthLost = null;
+    }
+
+    _notifyAuthLost() {
+      if (this._authLostNotified) return;
+      this._authLostNotified = true;
+      this._state = null;
+      this._signatureValue = null;
+      this.authenticated = false;
+      if (typeof this.onAuthLost === 'function') {
+        try { this.onAuthLost(); } catch (err) { console.error('[http-api] onAuthLost error:', err); }
+      }
     }
 
     /* ----------------------------- transporte ----------------------------- */
@@ -98,7 +117,15 @@
 
       if (!response.ok) {
         const message = data && data.error ? data.error : `Error HTTP ${response.status}`;
-        throw new Error(message);
+        const error = new Error(message);
+        error.status = response.status;
+        if (
+          response.status === 401 && data && data.authRequired
+          && path !== 'auth/login' && path !== 'health'
+        ) {
+          this._notifyAuthLost();
+        }
+        throw error;
       }
       if (data && data.ok === false && !('state' in data)) {
         throw new Error(data.error || 'La operación no se pudo completar.');
@@ -107,17 +134,67 @@
     }
 
     /* --------------------------- conexión / estado ------------------------- */
+    async health() {
+      const health = await this._request('health');
+      if (health && health.ok === true) {
+        this.authEnabled = Boolean(health.authEnabled);
+        this.authenticated = Boolean(health.authenticated);
+        this.authUser = health.authUser || '';
+        this.pendingAuth = Boolean(health.authRequired);
+      }
+      return health;
+    }
+
     async connect() {
       try {
-        const health = await this._request('health');
+        const health = await this.health();
         if (!health || health.ok !== true) return false;
+        if (health.authRequired && !health.authenticated) {
+          this.pendingAuth = true;
+          return false;
+        }
         const data = await this._request('state');
         if (!data || !data.state) return false;
+        this.pendingAuth = false;
+        this._authLostNotified = false;
+        this.authenticated = true;
+        this.authUser = health.authUser || this.authUser || '';
         this._applyState(data.state, true);
         return true;
       } catch (_) {
         return false;
       }
+    }
+
+    async login(username, password) {
+      const data = await this._request('auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: String(username ?? ''),
+          password: String(password ?? ''),
+        }),
+      });
+      if (data && data.ok) {
+        this._authLostNotified = false;
+        this.pendingAuth = false;
+        this.authEnabled = true;
+        this.authenticated = true;
+        this.authUser = data.user || '';
+        if (data.state) this._applyState(data.state, true);
+      }
+      return data || {};
+    }
+
+    async logout() {
+      try {
+        await this._request('auth/logout', { method: 'POST', body: '{}' });
+      } finally {
+        this._state = null;
+        this._signatureValue = null;
+        this.authenticated = false;
+        this._authLostNotified = false;
+      }
+      return true;
     }
 
     getState() {
@@ -272,7 +349,7 @@
 
     /** Lo llama app.js cada 2 s: refresca el estado y devuelve la copia más reciente. */
     async tickMetrics() {
-      if (this._polling) return this.getState();
+      if (this._polling || this.pendingAuth || !this.authenticated) return this.getState();
       this._polling = true;
       try {
         await this._refresh(false);
