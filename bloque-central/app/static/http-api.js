@@ -251,6 +251,8 @@
       const instanceSettings = instances.settings || {};
       const ram = s.ram || {};
       const watchdog = s.watchdog || {};
+      const panel = s.panel || {};
+      const publicTunnel = panel.publicTunnel || null;
 
       return JSON.stringify({
         server: {
@@ -291,6 +293,12 @@
           apiKeyOk: playit.apiKeyOk === undefined ? null : playit.apiKeyOk,
           apiError: playit.apiError || null,
           tunnels: (playit.tunnels || []).map((t) => `${t.id}|${t.name}|${t.domain}|${t.active}|${t.disabledReason || ''}|${t.localIp}|${t.localPort}|${t.proto}|${t.tunnelType}`),
+        },
+        panel: {
+          publicPort: panel.publicPort === undefined ? null : panel.publicPort,
+          publicTarget: panel.publicTarget || '',
+          publicUrl: panel.publicUrl || '',
+          publicTunnel: publicTunnel ? `${publicTunnel.id}|${publicTunnel.name}|${publicTunnel.domain}|${publicTunnel.active}|${publicTunnel.tunnelType || ''}|${publicTunnel.localPort}` : null,
         },
         instances: {
           primary: `${instancePrimary.port || ''}|${instancePrimary.worldId || ''}|${instancePrimary.worldName || ''}|${instancePrimary.memoryGb || ''}|${instancePrimary.engine || ''}|${instancePrimary.modsCount || 0}|${instancePrimary.pluginsCount || 0}`,

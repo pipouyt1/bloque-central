@@ -37,7 +37,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -52,6 +52,9 @@ DEFAULT_OPTIONS = {
     "panel_username": "admin",
     "panel_password": "",
 }
+# Puerto del host donde se publica el panel (mapeado en config.yaml) para que
+# playit-agent (que corre en la red del host) pueda apuntar un túnel HTTPS aquí.
+PANEL_PUBLIC_PORT = int(os.environ.get("BLOQUE_PANEL_PUBLIC_PORT") or 18099)
 # --- Inicio de sesión del panel ---
 AUTH_STATE_FILENAME = "auth.json"
 AUTH_SESSION_COOKIE = "bc_session"
@@ -1337,6 +1340,33 @@ def _playit_domain(value) -> str:
     return ""
 
 
+def _clean_playit_domain(value) -> str:
+    text = _playit_domain(value)
+    if not text:
+        return ""
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0].strip()
+    return text
+
+
+def _playit_field_map(value) -> dict:
+    """Normaliza agent_config.fields / origin.data.config.fields a {nombre: valor}."""
+    result = {}
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip().lower()
+                if name:
+                    result[name] = item.get("value")
+    elif isinstance(value, dict):
+        for key, val in value.items():
+            name = str(key or "").strip().lower()
+            if name:
+                result[name] = val
+    return result
+
+
 def normalize_playit_tunnel(raw, source: str):
     if not isinstance(raw, dict):
         return None
@@ -1344,9 +1374,16 @@ def normalize_playit_tunnel(raw, source: str):
     if not tunnel_id:
         return None
     if source == "agent":
-        disabled = raw.get("disabled")
-        active = not bool(disabled)
-        disabled_reason = disabled if isinstance(disabled, str) and disabled else ("disabled" if disabled else None)
+        raw_reason = raw.get("disabled_reason")
+        if raw_reason:
+            disabled_reason = str(raw_reason)
+        else:
+            disabled = raw.get("disabled")
+            disabled_reason = disabled if isinstance(disabled, str) and disabled else ("disabled" if disabled else None)
+        active = not bool(disabled_reason)
+        if raw.get("enabled") is False:
+            active = False
+            disabled_reason = disabled_reason or "disabled"
     else:
         disabled_reason = raw.get("disabled_reason") or None
         if isinstance(disabled_reason, dict):
@@ -1355,25 +1392,54 @@ def normalize_playit_tunnel(raw, source: str):
         disabled_reason = str(disabled_reason) if disabled_reason else None
     origin = raw.get("origin") if isinstance(raw.get("origin"), dict) else {}
     origin_data = origin.get("data") if isinstance(origin.get("data"), dict) else {}
-    local_ip = raw.get("local_ip") or origin_data.get("local_ip") or ""
+    agent_config = raw.get("agent_config") if isinstance(raw.get("agent_config"), dict) else {}
+    fields = _playit_field_map(agent_config.get("fields"))
+    if not fields:
+        origin_config = origin_data.get("config") if isinstance(origin_data.get("config"), dict) else {}
+        fields = _playit_field_map(origin_config.get("fields"))
+    tunnel_type = str(raw.get("tunnel_type") or raw.get("tunnelType") or "").strip()
+    local_ip = raw.get("local_ip") or origin_data.get("local_ip") or fields.get("local_ip") or ""
     local_port = raw.get("local_port")
     if local_port is None:
         local_port = origin_data.get("local_port")
+    if local_port is None:
+        http_port = 0
+        https_port = 0
+        try:
+            http_port = int(fields.get("http_port") or 0)
+        except (TypeError, ValueError):
+            http_port = 0
+        try:
+            https_port = int(fields.get("https_port") or 0)
+        except (TypeError, ValueError):
+            https_port = 0
+        local_port = http_port or https_port or fields.get("local_port")
+        if not tunnel_type:
+            if http_port:
+                tunnel_type = "http"
+            elif https_port:
+                tunnel_type = "https"
     try:
-        local_port = int(local_port) if local_port is not None else None
+        local_port = int(local_port) if local_port is not None and str(local_port) != "" else None
     except (TypeError, ValueError):
         local_port = None
     region = raw.get("region")
     if isinstance(region, dict):
         region = region.get("name") or region.get("id") or ""
+    domain = (
+        _clean_playit_domain(raw.get("domain"))
+        or _clean_playit_domain(raw.get("assigned_domain"))
+        or _clean_playit_domain(raw.get("display_address"))
+        or _clean_playit_domain(raw.get("custom_domain"))
+    )
     return {
         "id": tunnel_id,
         "name": str(raw.get("name") or "Túnel").strip(),
-        "domain": _playit_domain(raw.get("domain")) or str(raw.get("assigned_domain") or "").strip() or str(raw.get("custom_domain") or "").strip(),
+        "domain": domain,
         "localIp": str(local_ip or ""),
         "localPort": local_port,
         "proto": str(raw.get("proto") or raw.get("port_type") or ""),
-        "tunnelType": str(raw.get("tunnel_type") or ""),
+        "tunnelType": tunnel_type,
         "active": bool(active),
         "disabledReason": disabled_reason,
         "firewallId": str(raw.get("firewall_id") or ""),
@@ -1678,6 +1744,7 @@ class MinecraftBridge:
                 "levelName": self._level_name,
             },
             "playit": copy.deepcopy(self._playit_state),
+            "panel": self._compose_panel_access_locked(),
             "instances": self._compose_instances_locked(),
             "ram": copy.deepcopy(self._ram_state),
             "watchdog": self._compose_watchdog_state_locked(),
@@ -3386,6 +3453,38 @@ class MinecraftBridge:
                 "primaryMemoryEditable": True,
                 "primaryBudgetOnly": True,
             },
+        }
+
+    def _compose_panel_access_locked(self) -> dict:
+        tunnels = []
+        if isinstance(self._playit_state, dict) and isinstance(self._playit_state.get("tunnels"), list):
+            tunnels = self._playit_state["tunnels"]
+        public_tunnel = None
+        fallback_tunnel = None
+        for tunnel in tunnels:
+            if not isinstance(tunnel, dict) or tunnel.get("localPort") != PANEL_PUBLIC_PORT:
+                continue
+            tunnel_type = str(tunnel.get("tunnelType") or "").lower()
+            proto = str(tunnel.get("proto") or "").lower()
+            if fallback_tunnel is None:
+                fallback_tunnel = tunnel
+            if tunnel_type in ("https", "http") or "http" in proto:
+                public_tunnel = tunnel
+                break
+        if public_tunnel is None:
+            public_tunnel = fallback_tunnel
+        public_url = ""
+        if public_tunnel:
+            domain = str(public_tunnel.get("domain") or "").strip()
+            if domain:
+                scheme = "https" if str(public_tunnel.get("tunnelType") or "").lower() == "https" else "http"
+                public_url = f"{scheme}://{domain}"
+        return {
+            "internalPort": 8099,
+            "publicPort": PANEL_PUBLIC_PORT,
+            "publicTarget": f"127.0.0.1:{PANEL_PUBLIC_PORT}",
+            "publicTunnel": copy.deepcopy(public_tunnel) if public_tunnel else None,
+            "publicUrl": public_url,
         }
 
     def _compose_watchdog_state_locked(self) -> dict:

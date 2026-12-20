@@ -158,6 +158,13 @@
             },
           ],
         },
+        panel: {
+          internalPort: 8099,
+          publicPort: 18099,
+          publicTarget: '127.0.0.1:18099',
+          publicTunnel: null,
+          publicUrl: '',
+        },
         instances: {
           primary: {
             id: 'primary',

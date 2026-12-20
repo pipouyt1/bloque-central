@@ -1864,7 +1864,7 @@
           const domain = String(tunnel.domain || '').trim();
           const localTarget = `${tunnel.localIp || '127.0.0.1'}:${tunnel.localPort ?? '—'}`;
           const proto = String(tunnel.proto || '').toUpperCase();
-          const route = resolvePortRoute(s, tunnel.localPort);
+          const route = resolvePortRoute(s, tunnel.localPort, tunnel);
           let routingHtml = '';
           if (route.kind === 'orphan') {
             routingHtml = `
@@ -1872,6 +1872,15 @@
                 ${icon('alert')}
                 <span>${escapeHtml(route.label)}: ningún servidor escucha en ese puerto. Crea una instancia secundaria en el puerto <strong>${escapeHtml(String(tunnel.localPort))}</strong>.</span>
                 <button type="button" class="btn btn-ghost btn-sm" data-action="open-create-instance" data-port="${escapeHtml(String(tunnel.localPort))}">${icon('plus')} Crear instancia</button>
+              </div>`;
+          } else if (route.kind === 'panel') {
+            const scheme = String(tunnel.tunnelType || '').toLowerCase() === 'https' ? 'https' : 'http';
+            const panelHref = domain ? `${scheme}://${domain}` : '';
+            routingHtml = `
+              <div class="playit-route is-green">
+                ${icon('lock')}
+                <span>Enrutado a: <strong>${escapeHtml(route.label)}</strong> · protegido por inicio de sesión</span>
+                ${panelHref ? `<a class="btn btn-ghost btn-sm" href="${escapeHtml(panelHref)}" target="_blank" rel="noopener">${icon('globe')} Abrir</a>` : ''}
               </div>`;
           } else if (route.kind === 'primary' || route.kind === 'secondary') {
             routingHtml = `
@@ -1913,6 +1922,57 @@
             </div>`;
         }).join('')
       : emptyState('wifi', 'Sin túneles visibles', 'Comprueba que el agente playit-agent esté en marcha y que tu cuenta tenga un túnel configurado.');
+
+    const panel = s.panel || {};
+    const panelPort = Number(panel.publicPort || 18099);
+    const panelTarget = String(panel.publicTarget || `127.0.0.1:${panelPort}`);
+    const publicTunnel = panel.publicTunnel || null;
+    const publicUrl = String(panel.publicUrl || '').trim();
+    const tunnelName = publicTunnel ? escapeHtml(publicTunnel.name || 'Playit') : '';
+    const panelMarkup = publicTunnel
+      ? `
+        <section class="card panel-access-card${publicTunnel.active ? ' is-ready' : ' is-off'}">
+          <div class="panel-access-head">
+            <div class="instance-icon${publicTunnel.active ? ' is-primary' : ''}">${icon('lock')}</div>
+            <div class="panel-access-title">
+              <h3 class="section-title">${icon('globe')} Panel de Bloque Central en playit.gg</h3>
+              <p class="section-sub">${publicTunnel.active ? 'Túnel público detectado y enrutado directamente al panel.' : 'Hay un túnel apuntando al panel, pero está deshabilitado en playit.gg.'}</p>
+            </div>
+            <span class="mini-pill tone-${publicTunnel.active ? 'green' : 'red'}">${icon(publicTunnel.active ? 'check' : 'alert')} ${publicTunnel.active ? 'Enrutado al panel' : 'Deshabilitado'}</span>
+          </div>
+          <div class="panel-access-ready">
+            <div class="panel-access-url">
+              ${publicUrl
+                ? `<code>${escapeHtml(publicUrl)}</code>
+                   <button type="button" class="icon-btn subtle" data-action="copy-text" data-copy="${escapeHtml(publicUrl)}" title="Copiar dirección" aria-label="Copiar dirección del panel">${icon('copy')}</button>`
+                : '<span class="playit-no-domain">Túnel detectado; esperando dominio público…</span>'}
+            </div>
+            ${publicUrl && publicTunnel.active ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(publicUrl)}" target="_blank" rel="noopener">${icon('log-in')} Abrir panel público</a>` : ''}
+          </div>
+          <div class="instance-tunnel">${icon('wifi')} <span>Túnel <code>${tunnelName}</code> → <code>${escapeHtml(panelTarget)}</code>. El acceso está protegido por el inicio de sesión del panel; usa una contraseña fuerte en <code>panel_password</code>.</span></div>
+        </section>`
+      : `
+        <section class="card panel-access-card">
+          <div class="panel-access-head">
+            <div class="instance-icon">${icon('globe')}</div>
+            <div class="panel-access-title">
+              <h3 class="section-title">${icon('lock')} Panel de Bloque Central en playit.gg</h3>
+              <p class="section-sub">Con playit Premium puedes crear un túnel <strong>Website (HTTPS)</strong> para abrir el panel desde fuera de casa.</p>
+            </div>
+          </div>
+          <ol class="panel-access-steps">
+            <li>En playit.gg crea un túnel nuevo de tipo <strong>Website (HTTPS)</strong> (HTTPs).</li>
+            <li>Elige tu agente <code>${escapeHtml(p.container || 'playit-agent')}</code> y el dominio que quieras.</li>
+            <li>En <strong>Origin Config</strong> pon Local IP <code>127.0.0.1</code>, Http Port <code>${escapeHtml(String(panelPort))}</code> y TLS Termination <code>letsencrypt</code>.</li>
+            <li>Pulsa <strong>Create Tunnel</strong>. En menos de 15 s aparecerá aquí como <strong>Enrutado al panel</strong>.</li>
+          </ol>
+          <div class="panel-access-target">
+            <span>Destino local para el túnel:</span>
+            <code>${escapeHtml(panelTarget)}</code>
+            <button type="button" class="icon-btn subtle" data-action="copy-text" data-copy="${escapeHtml(panelTarget)}" title="Copiar destino" aria-label="Copiar destino del túnel">${icon('copy')}</button>
+          </div>
+          <p class="worlds-footnote">${icon('shield')} <span>El add-on publica el panel en el puerto del host <code>${escapeHtml(String(panelPort))}</code> para que el agente de playit.gg pueda alcanzarlo. El acceso sigue protegido por el inicio de sesión del panel; usa una contraseña fuerte en <code>panel_password</code>.</span></p>
+        </section>`;
 
     return `
       <div class="stats-grid playit-stats">
@@ -1962,6 +2022,8 @@
         </article>
       </div>
 
+      ${panelMarkup}
+
       <section class="card playit-tunnels-card">
         <div class="card-head">
           <div>
@@ -1979,7 +2041,7 @@
 
       <p class="worlds-footnote playit-footnote">
         ${icon('info')}
-        <span>El agente se consulta cada 15 s. Cada túnel se enruta según su <code>local_port</code>: <code>25565</code> va a la instancia principal y <code>25566</code>, <code>25567</code>… a las instancias secundarias. Para cambiar el puerto destino de un túnel, edítalo en el panel de playit.gg: la API pública no permite cambiar <code>local_port</code> desde aquí. La clave del agente se lee localmente del contenedor y nunca se envía al navegador. La API key de cuenta es opcional (<code>playit_api_key</code>; requiere playit Premium). Reiniciar el agente corta el túnel unos segundos, pero no detiene Minecraft.</span>
+        <span>El agente se consulta cada 15 s. Cada túnel se enruta según su <code>local_port</code>: <code>25565</code> va a la instancia principal, <code>25566</code>, <code>25567</code>… a las instancias secundarias y <code>${escapeHtml(String(panelPort))}</code> al panel de Bloque Central. Para cambiar el puerto destino de un túnel, edítalo en el panel de playit.gg: la API pública no permite cambiar <code>local_port</code> desde aquí. La clave del agente se lee localmente del contenedor y nunca se envía al navegador. La API key de cuenta es opcional (<code>playit_api_key</code>; requiere playit Premium). Reiniciar el agente corta el túnel unos segundos, pero no detiene Minecraft.</span>
       </p>`;
   }
 
@@ -2040,10 +2102,15 @@
     return tunnels.find((t) => Number(t.localPort) === target) || null;
   }
 
-  function resolvePortRoute(s, port) {
+  function resolvePortRoute(s, port, tunnel = null) {
     const inst = normalizeInstances(s);
+    const panel = (s && s.panel) || {};
     const p = Number(port);
     if (!Number.isFinite(p)) return { kind: 'none', label: 'Túnel sin puerto local', tone: 'neutral' };
+    const panelPort = Number(panel.publicPort || 18099);
+    if (Number.isFinite(panelPort) && p === panelPort) {
+      return { kind: 'panel', label: 'Panel de Bloque Central (este panel)', tone: 'green' };
+    }
     if (Number(inst.primary.port) === p) {
       return {
         kind: 'primary',
@@ -2055,6 +2122,10 @@
     if (item) {
       const meta = instanceStateMeta(item);
       return { kind: 'secondary', item, label: `Instancia «${item.name}» · mundo «${item.worldName || item.worldId}»`, tone: meta.tone };
+    }
+    const tunnelType = String((tunnel && tunnel.tunnelType) || '').toLowerCase();
+    if (tunnelType === 'https' || tunnelType === 'http') {
+      return { kind: 'web', label: `Sitio web en el puerto local ${p}`, tone: 'neutral' };
     }
     return { kind: 'orphan', label: `Puerto ${p} sin instancia`, tone: 'amber' };
   }

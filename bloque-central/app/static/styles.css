@@ -3138,3 +3138,79 @@ code {
 @media (max-width: 480px) {
   .auth-card { padding: 23px 20px 19px; }
 }
+
+/* --------------------------------------------------------------------------
+   Playit: acceso público al panel de Bloque Central
+   -------------------------------------------------------------------------- */
+.panel-access-card {
+  padding: 18px 20px 16px;
+  margin-bottom: 14px;
+}
+.panel-access-card.is-ready {
+  border-color: rgba(111, 211, 79, .28);
+  background:
+    radial-gradient(420px 180px at 100% 0%, rgba(111, 211, 79, .09), transparent 70%),
+    linear-gradient(180deg, rgba(25, 40, 31, .94), rgba(16, 27, 21, .94));
+}
+.panel-access-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 13px;
+}
+.panel-access-title { flex: 1; min-width: 0; }
+.panel-access-title .section-sub { margin: 4px 0 0; }
+.panel-access-head > .mini-pill { flex: none; margin-top: 3px; }
+
+.panel-access-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 13px;
+  padding-left: 19px;
+  color: var(--text-soft);
+  font-size: .8rem;
+  line-height: 1.6;
+}
+.panel-access-steps strong { color: #f0f8f1; font-weight: 750; }
+.panel-access-steps code,
+.panel-access-target code,
+.panel-access-url code {
+  font-family: var(--font-mono);
+  font-size: .76rem;
+  color: #d8f5d0;
+  background: rgba(0, 0, 0, .24);
+  border: 1px solid rgba(255, 255, 255, .06);
+  border-radius: 6px;
+  padding: 1px 5px;
+  overflow-wrap: anywhere;
+}
+
+.panel-access-target {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 11px;
+  font-size: .78rem;
+  color: var(--muted);
+}
+.panel-access-target code { font-size: .84rem; padding: 4px 8px; color: #e5fbe0; }
+
+.panel-access-ready {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 11px;
+}
+.panel-access-url { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.panel-access-url code { font-size: .9rem; padding: 6px 10px; color: #e5fbe0; }
+
+.panel-access-card .worlds-footnote { margin: 0; }
+
+@media (max-width: 640px) {
+  .panel-access-card { padding: 15px 16px 14px; }
+  .panel-access-head { flex-wrap: wrap; }
+}
