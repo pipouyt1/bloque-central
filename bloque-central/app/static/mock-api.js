@@ -423,9 +423,33 @@
       this._emit();
     }
 
-    async announce(rawMessage) {
+    async announce(rawMessage, options = {}) {
       this._assertOnline();
-      const message = String(rawMessage ?? '').trim();
+      const data = rawMessage && typeof rawMessage === 'object'
+        ? { ...rawMessage }
+        : { message: rawMessage, ...(options || {}) };
+      const mode = String(data.mode || 'chat').toLowerCase() === 'title' ? 'title' : 'chat';
+      const message = String(data.message ?? data.title ?? '').trim();
+      if (mode === 'title') {
+        if (!message) throw new Error('Escribe un título para mostrar en pantalla completa.');
+        if (message.length > 90) throw new Error('El título no puede superar los 90 caracteres.');
+        const subtitle = String(data.subtitle ?? '').trim();
+        if (subtitle.length > 120) throw new Error('El subtítulo no puede superar los 120 caracteres.');
+        const times = data.times && typeof data.times === 'object' ? data.times : {};
+        const stay = Math.max(0.5, Math.min(30, Number(times.stay) || 4));
+        const fadeIn = Math.max(0, Math.min(10, Number(times.fadeIn) || 0.5));
+        const fadeOut = Math.max(0, Math.min(10, Number(times.fadeOut) || 0.5));
+        const ticks = [Math.round(fadeIn * 20), Math.max(10, Math.round(stay * 20)), Math.round(fadeOut * 20)];
+        await delay(320);
+        this._assertOnline();
+        this._log('rcon', `title @a times ${ticks.join(' ')}`);
+        if (subtitle) this._log('rcon', `title @a subtitle ${JSON.stringify({ text: subtitle })}`);
+        this._log('rcon', `title @a title ${JSON.stringify({ text: message })}`);
+        this._log('chat', `Pantalla completa: ${message}${subtitle ? ` — ${subtitle}` : ''}`);
+        this._log('ok', 'Anuncio a pantalla completa enviado a todos los jugadores.');
+        this._emit();
+        return;
+      }
       if (!message) throw new Error('Escribe un mensaje para anunciar.');
       if (message.length > 200) throw new Error('El anuncio no puede superar los 200 caracteres.');
       await delay(320);

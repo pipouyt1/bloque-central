@@ -8,7 +8,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 
 - **Perfil del servidor**: editar desde el panel la descripción (MOTD) y el icono del servidor (se recorta a 64×64 y se guarda como `server-icon.png`), con vista previa y reinicio automático para aplicarlo.
 - **Playit.gg**: estado del agente `playit-agent`, túneles y direcciones públicas `.ply.gg`, copiar dirección, y botón para reiniciar el agente; usa la clave del propio agente y, opcionalmente, una API key de cuenta.
-- **Resumen**: estado del servidor, uptime, RAM/CPU, TPS (en Paper/Spigot; en Forge se muestra sin datos), jugadores conectados, escena CSS animada del mundo (día/mediodía/noche/medianoche y despejado/lluvia/tormenta), cambio rápido Día/Noche, dificultad, guardar mundo, anunciar y actividad reciente.
+- **Resumen**: estado del servidor, uptime, RAM/CPU, TPS (en Paper/Spigot; en Forge se muestra sin datos), jugadores conectados, escena CSS animada del mundo (día/mediodía/noche/medianoche y despejado/lluvia/tormenta), cambio rápido Día/Noche, dificultad, guardar mundo, anuncios (en el chat o a **pantalla completa con título grande y subtítulo opcional** vía `/title`) y actividad reciente.
 - **Jugadores**: lista de conectados, administradores OP (dar OP por nombre o quitar con confirmación) y lista blanca (activar/desactivar, añadir y quitar).
 - **Mundo**: hora del mundo (`time set`), clima (`weather`) y dificultad (`difficulty`) con descripciones.
 - **Mundos**: biblioteca de mundos guardados: crear mundos nuevos (semilla aleatoria), alternar entre ellos y borrar los que no estén activos (con confirmación escribiendo el nombre); el servidor guarda el mundo actual, se reinicia con el elegido y los jugadores se reconectan.
@@ -120,6 +120,15 @@ La pestaña **Instancias** permite tener varios mundos en línea a la vez, cada 
 - **Estimado de RAM**: al crear una instancia (o al editar su RAM) se muestra un desglose con la base del motor, coste de mods/plugins, factor del mundo, overhead de la JVM, rango estimado, máximo reservado, RAM utilizable (`MemAvailable − ha_reserve_gb`) y margen. El semáforo puede ser verde, ámbar (cabe justo) o rojo. En rojo se muestra el aviso de riesgo, la creación queda bloqueada hasta marcar la casilla de confirmación y el backend también rechaza la petición si no se confirma.
 - **Watchdog**: hilo en segundo plano cada 2 s que lee `/proc/meminfo` del host (`MemTotal`, `MemAvailable`, swap). Aviso por debajo de `max(crítico + 0,75 GB, 18 % de la RAM total)`; crítico por debajo de `max(watchdog_critical_gb, 6 % de la RAM total)` durante 3 muestras seguidas. En crítico guarda y detiene de forma ordenada (`save-all` → `stop` por RCON → `docker stop` → `docker kill`) la **secundaria más reciente no protegida** (nunca la principal), la deja en estado **Pausada por RAM** y muestra un aviso persistente en el panel y en la actividad reciente. No se reanuda sola: hay que pulsar **Reanudar**, que vuelve a calcular el riesgo. Si Docker marca una secundaria como `OOMKilled`, se registra como evento.
 - **Datos persistentes**: las definiciones de instancias se guardan en `bloque-central/instances.json` (dentro de `data_dir`).
+
+## Anuncios a pantalla completa
+
+El modal **Anunciar** del Resumen permite elegir entre:
+
+- **Chat**: envía `say <mensaje>` a todos los jugadores (hasta 200 caracteres).
+- **Pantalla completa**: muestra un título grande en toda la pantalla con `/title @a`, con **subtítulo opcional** debajo, vista previa en el modal y duración de 2, 4, 6 u 8 segundos. Límites: título 90 caracteres, subtítulo 120.
+
+Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundido de 0,5 s), `title @a subtitle {"text":"..."}` si hay subtítulo y `title @a title {"text":"..."}`. El texto va como componente JSON de Minecraft, por lo que comillas y caracteres especiales funcionan; queda en la actividad reciente como `Pantalla completa: título — subtítulo`.
 
 ## Inicio de sesión del panel
 

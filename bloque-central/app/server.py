@@ -37,7 +37,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -619,6 +619,46 @@ def normalize_message(raw) -> str:
     if len(message) > 200:
         raise ActionError("El anuncio no puede superar los 200 caracteres.")
     return message
+
+
+def normalize_title_text(raw) -> str:
+    text = re.sub(r"[\r\n]+", " ", str(raw if raw is not None else "")).strip()
+    if not text:
+        raise ActionError("Escribe un título para mostrar en pantalla completa.")
+    if len(text) > 90:
+        raise ActionError("El título no puede superar los 90 caracteres.")
+    return text
+
+
+def normalize_subtitle_text(raw) -> str:
+    text = re.sub(r"[\r\n]+", " ", str(raw if raw is not None else "")).strip()
+    if len(text) > 120:
+        raise ActionError("El subtítulo no puede superar los 120 caracteres.")
+    return text
+
+
+def parse_title_times(raw) -> dict:
+    """Duración del anuncio a pantalla completa en segundos y ticks de Minecraft."""
+    source = raw if isinstance(raw, dict) else {}
+
+    def seconds(key, default, low, high):
+        try:
+            value = float(source.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        return round(max(low, min(high, value)), 2)
+
+    fade_in = seconds("fadeIn", 0.5, 0.0, 10.0)
+    stay = seconds("stay", 4.0, 0.5, 30.0)
+    fade_out = seconds("fadeOut", 0.5, 0.0, 10.0)
+    return {
+        "fadeIn": fade_in,
+        "stay": stay,
+        "fadeOut": fade_out,
+        "fadeInTicks": int(round(fade_in * 20)),
+        "stayTicks": max(10, int(round(stay * 20))),
+        "fadeOutTicks": int(round(fade_out * 20)),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2430,7 +2470,35 @@ class MinecraftBridge:
             self._refresh_after_action()
         return {}
 
-    def action_announce(self, raw_message) -> dict:
+    def action_announce(self, raw_message, raw_subtitle=None, raw_mode="chat", raw_times=None) -> dict:
+        mode = str(raw_mode if raw_mode is not None else "chat").strip().lower() or "chat"
+        if mode not in ("chat", "title"):
+            raise ActionError("Modo de anuncio no válido.", 400)
+        if mode == "title":
+            title = normalize_title_text(raw_message)
+            subtitle = normalize_subtitle_text(raw_subtitle)
+            times = parse_title_times(raw_times)
+            times_cmd = (
+                f"title @a times {times['fadeInTicks']} {times['stayTicks']} {times['fadeOutTicks']}"
+            )
+            with self._action_lock:
+                self._assert_ready()
+                self._rcon_or_raise(times_cmd)
+                self._add_action_log("rcon", times_cmd)
+                if subtitle:
+                    subtitle_json = json.dumps({"text": subtitle}, ensure_ascii=False)
+                    subtitle_cmd = f"title @a subtitle {subtitle_json}"
+                    self._rcon_or_raise(subtitle_cmd)
+                    self._add_action_log("rcon", subtitle_cmd)
+                title_json = json.dumps({"text": title}, ensure_ascii=False)
+                title_cmd = f"title @a title {title_json}"
+                self._rcon_or_raise(title_cmd)
+                self._add_action_log("rcon", title_cmd)
+                label = f"{title} — {subtitle}" if subtitle else title
+                self._add_action_log("chat", f"Pantalla completa: {label}")
+                self._add_action_log("ok", "Anuncio a pantalla completa enviado a todos los jugadores.")
+                self._refresh_after_action()
+            return {"mode": "title", "title": title, "subtitle": subtitle, "times": times}
         message = normalize_message(raw_message)
         with self._action_lock:
             self._assert_ready()
@@ -2439,7 +2507,7 @@ class MinecraftBridge:
             self._add_action_log("chat", f"Anuncio: {message}")
             self._add_action_log("ok", "Anuncio enviado a todos los jugadores.")
             self._refresh_after_action()
-        return {}
+        return {"mode": "chat", "message": message}
 
     def action_run_command(self, raw) -> dict:
         """Consola con allowlist. Nunca lanza ActionError: devuelve {ok, error?}."""
@@ -4827,7 +4895,12 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         if action_type == "save_world":
             return bridge.action_save_world()
         if action_type == "announce":
-            return bridge.action_announce(payload.get("message"))
+            return bridge.action_announce(
+                payload.get("message"),
+                payload.get("subtitle"),
+                payload.get("mode") or "chat",
+                payload.get("times"),
+            )
         if action_type == "run_command":
             return bridge.action_run_command(payload.get("command"))
         raise ActionError("Acción no reconocida.", 400)

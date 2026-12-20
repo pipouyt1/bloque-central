@@ -503,11 +503,36 @@
           <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
           <div class="modal-icon tone-gold">${icon('megaphone')}</div>
           <h3 id="announce-title">Anunciar en el servidor</h3>
-          <p>El mensaje aparecerá en el chat de todos los jugadores conectados mediante <code>say</code>.</p>
+          <p id="announce-help">Elige cómo quieres mostrar el anuncio a todos los jugadores conectados.</p>
+          <div class="announce-mode-tabs" role="group" aria-label="Tipo de anuncio">
+            <button type="button" class="announce-mode-btn active" data-announce-mode="chat" aria-pressed="true">${icon('megaphone')} Chat</button>
+            <button type="button" class="announce-mode-btn" data-announce-mode="title" aria-pressed="false">${icon('monitor')} Pantalla completa</button>
+          </div>
           <form class="modal-form" id="announce-form" novalidate>
-            <label class="form-label" for="announce-input">Mensaje</label>
+            <label class="form-label" for="announce-input" id="announce-main-label">Mensaje</label>
             <textarea class="textarea" id="announce-input" rows="3" maxlength="200" placeholder="Ej.: ¡Evento PvP esta noche a las 21:00!" spellcheck="false"></textarea>
             <div class="char-count" id="announce-count">0 / 200</div>
+            <div id="announce-subtitle-wrap" hidden>
+              <label class="form-label" for="announce-subtitle">Subtítulo (opcional)</label>
+              <input class="input" id="announce-subtitle" type="text" maxlength="120" placeholder="Ej.: Esta noche a las 21:00" spellcheck="false" autocapitalize="sentences" />
+              <div class="char-count" id="announce-subtitle-count">0 / 120</div>
+            </div>
+            <div id="announce-duration-wrap" hidden>
+              <label class="form-label" for="announce-duration">Duración en pantalla</label>
+              <select class="input" id="announce-duration">
+                <option value="2">2 segundos</option>
+                <option value="4" selected>4 segundos</option>
+                <option value="6">6 segundos</option>
+                <option value="8">8 segundos</option>
+              </select>
+            </div>
+            <div id="announce-preview" class="announce-preview" hidden aria-hidden="true">
+              <div class="announce-preview-bar">${icon('monitor')} Vista previa en el juego</div>
+              <div class="announce-preview-screen">
+                <div class="announce-preview-title" id="announce-preview-title">Tu título aquí</div>
+                <div class="announce-preview-sub" id="announce-preview-sub"></div>
+              </div>
+            </div>
             <p class="form-error" id="announce-error" role="alert" hidden></p>
             <div class="modal-actions">
               <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
@@ -521,19 +546,79 @@
     const form = $('#announce-form', root);
     const input = $('#announce-input', root);
     const count = $('#announce-count', root);
+    const help = $('#announce-help', root);
+    const mainLabel = $('#announce-main-label', root);
+    const subtitleWrap = $('#announce-subtitle-wrap', root);
+    const subtitleInput = $('#announce-subtitle', root);
+    const subtitleCount = $('#announce-subtitle-count', root);
+    const durationWrap = $('#announce-duration-wrap', root);
+    const durationSelect = $('#announce-duration', root);
+    const preview = $('#announce-preview', root);
+    const previewTitle = $('#announce-preview-title', root);
+    const previewSub = $('#announce-preview-sub', root);
     const error = $('#announce-error', root);
     const sendBtn = $('#announce-send', root);
 
-    if (input && document.contains(input)) input.focus({ preventScroll: true });
+    let mode = 'chat';
 
     const showError = (message) => {
       error.textContent = message;
       error.hidden = false;
     };
 
+    const updateCounts = () => {
+      count.textContent = `${input.value.length} / ${input.maxLength}`;
+      count.classList.toggle('is-near', input.value.length >= input.maxLength - 20);
+      subtitleCount.textContent = `${subtitleInput.value.length} / 120`;
+      subtitleCount.classList.toggle('is-near', subtitleInput.value.length >= 100);
+    };
+
+    const updatePreview = () => {
+      if (mode !== 'title') return;
+      const title = input.value.trim();
+      const subtitle = subtitleInput.value.trim();
+      previewTitle.textContent = title || 'Tu título aquí';
+      previewSub.textContent = subtitle;
+      previewSub.hidden = !subtitle;
+    };
+
+    const setMode = (nextMode) => {
+      mode = nextMode === 'title' ? 'title' : 'chat';
+      const isTitle = mode === 'title';
+      $$('.announce-mode-btn', root).forEach((btn) => {
+        const active = btn.dataset.announceMode === mode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+      help.innerHTML = isTitle
+        ? 'El título aparecerá <strong>en toda la pantalla</strong> de todos los jugadores con letra grande. El subtítulo es opcional y se muestra debajo.'
+        : 'El mensaje aparecerá en el chat de todos los jugadores conectados mediante <code>say</code>.';
+      mainLabel.textContent = isTitle ? 'Título (letra grande)' : 'Mensaje';
+      input.maxLength = isTitle ? 90 : 200;
+      input.rows = isTitle ? 2 : 3;
+      input.placeholder = isTitle ? 'Ej.: ¡EVENTO PVP!' : 'Ej.: ¡Evento PvP esta noche a las 21:00!';
+      subtitleWrap.hidden = !isTitle;
+      durationWrap.hidden = !isTitle;
+      preview.hidden = !isTitle;
+      error.hidden = true;
+      updateCounts();
+      updatePreview();
+      if (input && document.contains(input)) input.focus({ preventScroll: true });
+    };
+
+    $$('.announce-mode-btn', root).forEach((btn) => {
+      btn.addEventListener('click', () => setMode(btn.dataset.announceMode));
+    });
+
     input.addEventListener('input', () => {
-      count.textContent = `${input.value.length} / 200`;
-      count.classList.toggle('is-near', input.value.length >= 170);
+      updateCounts();
+      updatePreview();
+      error.hidden = true;
+    });
+
+    subtitleInput.addEventListener('input', () => {
+      updateCounts();
+      updatePreview();
       error.hidden = true;
     });
 
@@ -543,10 +628,47 @@
         form.requestSubmit();
       }
     });
+    subtitleInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
 
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const message = input.value.trim();
+      if (mode === 'title') {
+        if (!message) {
+          showError('Escribe un título para mostrar en pantalla completa.');
+          input.focus();
+          return;
+        }
+        if (message.length > 90) {
+          showError('El título no puede superar los 90 caracteres.');
+          input.focus();
+          return;
+        }
+        const subtitle = subtitleInput.value.trim();
+        if (subtitle.length > 120) {
+          showError('El subtítulo no puede superar los 120 caracteres.');
+          subtitleInput.focus();
+          return;
+        }
+        if (actionLock) return;
+        const stay = Number(durationSelect.value) || 4;
+        const payload = {
+          mode: 'title',
+          message,
+          subtitle,
+          times: { fadeIn: 0.5, stay, fadeOut: 0.5 },
+        };
+        sendBtn.disabled = true;
+        sendBtn.innerHTML = `${icon('loader', 'spin')} Enviando…`;
+        closeModal();
+        await performAction(() => api.announce(payload), 'Anuncio a pantalla completa enviado');
+        return;
+      }
       if (!message) {
         showError('Escribe un mensaje antes de enviarlo.');
         input.focus();
@@ -556,8 +678,10 @@
       sendBtn.disabled = true;
       sendBtn.innerHTML = `${icon('loader', 'spin')} Enviando…`;
       closeModal();
-      await performAction(() => api.announce(message), 'Anuncio enviado al chat');
+      await performAction(() => api.announce({ mode: 'chat', message }), 'Anuncio enviado al chat');
     });
+
+    setMode('chat');
   }
 
   async function performAction(fn, successMessage) {

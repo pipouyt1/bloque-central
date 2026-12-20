@@ -450,11 +450,24 @@
       await this._action({ type: 'save_world' });
     }
 
-    async announce(rawMessage) {
-      const message = String(rawMessage ?? '').trim();
+    async announce(rawMessage, options = {}) {
+      const data = rawMessage && typeof rawMessage === 'object'
+        ? { ...rawMessage }
+        : { message: rawMessage, ...(options || {}) };
+      const mode = String(data.mode || 'chat').toLowerCase() === 'title' ? 'title' : 'chat';
+      const message = String(data.message ?? data.title ?? '').trim();
+      if (mode === 'title') {
+        if (!message) throw new Error('Escribe un título para mostrar en pantalla completa.');
+        if (message.length > 90) throw new Error('El título no puede superar los 90 caracteres.');
+        const subtitle = String(data.subtitle ?? '').trim();
+        if (subtitle.length > 120) throw new Error('El subtítulo no puede superar los 120 caracteres.');
+        const times = data.times && typeof data.times === 'object' ? data.times : {};
+        await this._action({ type: 'announce', mode: 'title', message, subtitle, times });
+        return;
+      }
       if (!message) throw new Error('Escribe un mensaje para anunciar.');
       if (message.length > 200) throw new Error('El anuncio no puede superar los 200 caracteres.');
-      await this._action({ type: 'announce', message });
+      await this._action({ type: 'announce', mode: 'chat', message });
     }
 
     async runCommand(raw) {
