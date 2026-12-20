@@ -35,9 +35,9 @@ from collections import deque
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.13.0"
+APP_VERSION = "0.13.1"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -294,6 +294,15 @@ class DockerClient:
     def stats(self, name: str, timeout: float = 7.0) -> dict:
         container = quote(name, safe="")
         return self._json("GET", f"/containers/{container}/stats?stream=false", timeout=timeout)
+
+    def pull_image(self, image: str, timeout: float = 180.0) -> None:
+        """Descarga una imagen del registro (solo si no está ya en local)."""
+        name, tag = str(image), "latest"
+        last_slash = name.rfind("/")
+        if ":" in name[last_slash + 1:]:
+            name, tag = name.rsplit(":", 1)
+        query = urlencode({"fromImage": name, "tag": tag})
+        self._raw("POST", f"/images/create?{query}", timeout=timeout)
 
     def start(self, name: str) -> None:
         self._raw("POST", f"/containers/{quote(name, safe='')}/start", timeout=20.0)
@@ -1838,6 +1847,7 @@ class MinecraftBridge:
         self._soft_state = self._default_soft_state()
         self._soft_op = None
         self._maintenance_prefs = self._default_maintenance_prefs()
+        self._addon_image_ref = None
 
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
@@ -4636,11 +4646,62 @@ class MinecraftBridge:
             except DockerError:
                 pass
 
+    def _detect_addon_image(self):
+        """Obtiene la imagen local del propio add-on para reutilizarla sin descargar nada."""
+        if self._addon_image_ref:
+            return self._addon_image_ref
+        candidates = []
+        hostname = os.environ.get("HOSTNAME") or ""
+        if hostname:
+            candidates.append(hostname)
+        try:
+            detected = socket.gethostname()
+            if detected:
+                candidates.append(detected)
+        except Exception:
+            pass
+        # Nombres habituales del contenedor del add-on en Home Assistant.
+        candidates.extend([
+            "addon_local_bloque_central",
+            "local_bloque_central",
+            "local-bloque-central",
+            "addon_bloque_central",
+            "bloque_central",
+        ])
+        seen = set()
+        for candidate in candidates:
+            candidate = str(candidate).strip()
+            if not candidate or candidate in seen:
+                continue
+            seen.add(candidate)
+            try:
+                inspect = self.docker.inspect(candidate)
+            except DockerError:
+                continue
+            image = str(
+                inspect.get("Image")
+                or (inspect.get("Config") or {}).get("Image")
+                or ""
+            ).strip()
+            if image:
+                self._addon_image_ref = image
+                return image
+        return None
+
     def _start_maintenance_gateway(self, standby_port: int, prefs: dict) -> None:
         self._write_maintenance_bundle(standby_port, prefs)
         host_bundle = self._maintenance_host_bundle_dir()
+        # La imagen del add-on ya está en el Docker local (está basada en python:3.12-alpine)
+        # y trae Python; así no hace falta descargar ni tener la etiqueta python:3.12-alpine.
+        image_ref = self._detect_addon_image()
+        if not image_ref:
+            image_ref = "python:3.12-alpine"
+            try:
+                self.docker.pull_image(image_ref)
+            except Exception:
+                pass
         body = {
-            "Image": "python:3.12-alpine",
+            "Image": image_ref,
             "Cmd": ["python3", "-S", "-B", "/app/" + MAINTENANCE_SCRIPT_NAME],
             "WorkingDir": "/app",
             "Labels": {

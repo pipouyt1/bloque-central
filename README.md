@@ -132,7 +132,7 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 
 ## Modo mantenimiento en la dirección original
 
-Durante el Apagado Suave, el add-on arranca un contenedor mínimo (`bc-maintenance`, `python:3.12-alpine`, red del host, límite 48 MB) que escucha en el mismo puerto del servidor principal (`25565`):
+Durante el Apagado Suave, el add-on arranca un contenedor mínimo (`bc-maintenance`, reutiliza la propia imagen local del add-on basada en `python:3.12-alpine` sin descargar imágenes, red del host, límite 48 MB) que escucha en el mismo puerto del servidor principal (`25565`):
 
 - **Ping de la lista de servidores**: responde con un **mensaje de mantenimiento editable de 2 líneas** (colores `§`), **icono opcional 64×64** (si no se elige, usa el icono actual del servidor) y versión «Mantenimiento». La dirección original de playit.gg se ve **en línea** con ese mensaje en lugar del cartel «Offline» de Playit.
 - **Entrar a jugar**: reenvía el TCP en bruto al mundo de espera (`127.0.0.1:<puerto de la instancia>`); el login, online-mode y los mods los gestiona la instancia de espera. Si no está disponible, envía un mensaje de desconexión editable.
