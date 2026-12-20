@@ -17,21 +17,24 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import signal
 import socket
 import sys
 import threading
 import time
+import unicodedata
 from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
     "max_log_lines": 220,
+    "data_dir": "/share/servidor",
 }
 PLAYER_NAME_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
 TIME_PRESETS = ("day", "noon", "night", "midnight")
@@ -59,6 +62,19 @@ FORGE_PREFIX_RES = (
 LOG_PREFIX_RES = PAPER_PREFIX_RES + FORGE_PREFIX_RES
 # Los servidores Forge con mods pueden tardar bastante en abrir RCON tras un reinicio.
 RCON_READY_TIMEOUT = 300.0
+# Crear un mundo nuevo con mods puede tardar aún más (generación inicial).
+WORLD_CREATE_RCON_TIMEOUT = 420.0
+
+# Gestión de varios mundos. El add-on monta /share (mapa "share" en config.yaml)
+# y accede directamente a la carpeta de datos de mc-server (/share/servidor).
+# Así puede mover carpetas de mundo aunque el contenedor esté detenido.
+WORLDS_STATE_SUBDIR = "bloque-central"
+WORLDS_META_FILENAME = "worlds.json"
+WORLDS_STORAGE_SUBDIR = "bloque-central/worlds"
+MAX_WORLDS = 24
+WORLD_NAME_RE = re.compile(r"^[\w \-]{2,32}$", re.UNICODE)
+WORLD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+LEVEL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +222,16 @@ class DockerClient:
 
     def restart(self, name: str) -> None:
         self._raw("POST", f"/containers/{quote(name, safe='')}/restart?t=10", timeout=30.0)
+
+    def update_restart_policy(self, name: str, policy_name: str) -> None:
+        """Cambia la política de reinicio del contenedor (no, always, unless-stopped...)."""
+        body = {"RestartPolicy": {"Name": str(policy_name or "no"), "MaximumRetryCount": 0}}
+        self._json(
+            "POST",
+            f"/containers/{quote(name, safe='')}/update",
+            body=body,
+            timeout=10.0,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +442,35 @@ def normalize_message(raw) -> str:
     return message
 
 
+# ---------------------------------------------------------------------------
+# Varios mundos: validación y scripts que se ejecutan dentro del contenedor
+# ---------------------------------------------------------------------------
+def clean_world_name(raw) -> str:
+    name = re.sub(r"\s+", " ", str(raw if raw is not None else "")).strip()
+    if not name:
+        raise ActionError("Escribe un nombre para el mundo.")
+    if not (2 <= len(name) <= 32):
+        raise ActionError("El nombre del mundo debe tener entre 2 y 32 caracteres.")
+    if not WORLD_NAME_RE.match(name):
+        raise ActionError(
+            "Nombre inválido: usa letras, números, espacios, guion o guion bajo (2 a 32 caracteres)."
+        )
+    return name
+
+
+def slugify_world_name(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", str(name or ""))
+    ascii_text = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")
+    slug = slug[:28].strip("-")
+    return slug or "mundo"
+
+
+def _world_folders(level_name: str) -> list[str]:
+    level = level_name if LEVEL_NAME_RE.match(level_name or "") else "world"
+    return [level, f"{level}_nether", f"{level}_the_end"]
+
+
 def compute_stats(stats: dict) -> tuple[float, float]:
     """Devuelve (cpu_percent, memoria_usada_gb) a partir de /stats de Docker."""
     cpu = 0.0
@@ -545,6 +600,7 @@ def load_options() -> dict:
         "BLOQUE_CONTAINER": "container_name",
         "BLOQUE_ADDRESS": "server_address",
         "BLOQUE_MAX_LOGS": "max_log_lines",
+        "BLOQUE_DATA_DIR": "data_dir",
     }
     for env_key, option_key in env_overrides.items():
         value = os.environ.get(env_key)
@@ -558,10 +614,12 @@ def load_options() -> dict:
     except (TypeError, ValueError):
         max_logs = 220
     max_logs = max(50, min(600, max_logs))
+    data_dir = str(options.get("data_dir") or "/share/servidor").strip() or "/share/servidor"
     return {
         "container_name": container,
         "server_address": address,
         "max_log_lines": max_logs,
+        "data_dir": data_dir,
     }
 
 
@@ -574,6 +632,7 @@ class MinecraftBridge:
         self.container = options["container_name"]
         self.address = options.get("server_address") or ""
         self.max_logs = int(options.get("max_log_lines") or 220)
+        self.data_dir = str(options.get("data_dir") or "/share/servidor")
 
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
@@ -612,6 +671,12 @@ class MinecraftBridge:
         self._running = False
         self._restart = None
 
+        # Varios mundos
+        self._level_name = "world"
+        self._worlds_active_id = "principal"
+        self._worlds_items: list[dict] = []
+        self._world_op = None
+
         self._version_cache = ""
         self._version_full = False
         self._version_ts = 0.0
@@ -637,6 +702,7 @@ class MinecraftBridge:
             "container": self.container,
             "error": self._meta_error,
             "restart": copy.deepcopy(self._restart) if self._restart else None,
+            "worldOp": copy.deepcopy(self._world_op) if self._world_op else None,
             "updatedAt": utc_now_iso(),
         }
         return {
@@ -647,6 +713,11 @@ class MinecraftBridge:
             "whitelist": {
                 "enabled": bool(self._whitelist.get("enabled")),
                 "names": list(self._whitelist.get("names") or []),
+            },
+            "worlds": {
+                "activeId": self._worlds_active_id,
+                "items": copy.deepcopy(self._worlds_items),
+                "levelName": self._level_name,
             },
             "logs": [dict(item) for item in logs],
             "meta": meta,
@@ -674,6 +745,21 @@ class MinecraftBridge:
             if self._restart and self._restart.get("active"):
                 self._restart["step"] = int(step)
             self._apply_restart_override_locked()
+
+    def _apply_world_override_locked(self) -> None:
+        if not self._world_op or not self._world_op.get("active"):
+            return
+        step = int(self._world_op.get("step") or 0)
+        if step in (0, 1, 2):
+            self._server_cache["state"] = "restarting"
+        elif step in (3, 4):
+            self._server_cache["state"] = "starting"
+
+    def _set_world_step(self, step: int) -> None:
+        with self._state_lock:
+            if self._world_op and self._world_op.get("active"):
+                self._world_op["step"] = int(step)
+            self._apply_world_override_locked()
 
     # ----------------------------- Docker helpers -------------------------
     def _rcon_safe(self, command: str, timeout: float = 8.0):
@@ -726,9 +812,12 @@ class MinecraftBridge:
             props = parse_properties(props_text)
             if props:
                 motd = decode_properties_unicode(props.get("motd", "").strip()) or "Minecraft Server"
+                raw_level = (props.get("level-name") or "world").strip() or "world"
+                level_name = raw_level if LEVEL_NAME_RE.match(raw_level) else "world"
                 with self._state_lock:
                     self._server_cache["motd"] = motd
-                    self._world_cache["name"] = (props.get("level-name") or "world").strip() or "world"
+                    self._level_name = level_name
+                    self._world_cache["name"] = level_name
                     self._whitelist["enabled"] = (props.get("white-list", "false").strip().lower() == "true")
                     if "difficulty" in props and props["difficulty"].strip().lower() in DIFFICULTIES:
                         self._world_cache["difficulty"] = props["difficulty"].strip().lower()
@@ -766,6 +855,145 @@ class MinecraftBridge:
                     self._whitelist["names"] = names
             except Exception:
                 pass
+
+        # La lista de mundos se lee del contenedor, salvo mientras hay una
+        # operación de mundos en curso (la controla el worker de la operación).
+        if not (self._world_op and self._world_op.get("active")):
+            try:
+                self._refresh_worlds_meta()
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Error leyendo mundos: {exc}", flush=True)
+
+    def _parse_worlds_meta(self, text):
+        try:
+            data = json.loads(text or "")
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        raw_items = data.get("items")
+        if not isinstance(raw_items, list):
+            return None
+        items = []
+        seen = set()
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            world_id = str(item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if not WORLD_ID_RE.match(world_id) or not name or world_id in seen:
+                continue
+            seen.add(world_id)
+            created = item.get("createdAt")
+            played = item.get("lastPlayedAt")
+            items.append({
+                "id": world_id,
+                "name": name[:64],
+                "createdAt": created if isinstance(created, str) and created else None,
+                "lastPlayedAt": played if isinstance(played, str) and played else None,
+            })
+        if not items:
+            return None
+        active_id = str(data.get("activeId") or "").strip()
+        if active_id not in seen:
+            active_id = items[0]["id"]
+        return {"version": 1, "activeId": active_id, "items": items}
+
+    def _default_worlds_meta(self) -> dict:
+        return {
+            "version": 1,
+            "activeId": "principal",
+            "items": [
+                {
+                    "id": "principal",
+                    "name": "Mundo principal",
+                    "createdAt": None,
+                    "lastPlayedAt": None,
+                }
+            ],
+        }
+
+    def _worlds_meta_path(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, WORLDS_META_FILENAME)
+
+    def _worlds_storage_root(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STORAGE_SUBDIR)
+
+    def _write_worlds_meta_required(self, meta: dict) -> None:
+        path = self._worlds_meta_path()
+        tmp_path = path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as handle:
+                json.dump(meta, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            raise RuntimeError(
+                f"No se pudo guardar la lista de mundos en {path}: {exc}. "
+                "Revisa la opción data_dir y el mapeo /share del add-on."
+            ) from exc
+
+    def _refresh_worlds_meta(self) -> dict:
+        meta = None
+        try:
+            with open(self._worlds_meta_path(), "r", encoding="utf-8") as handle:
+                meta = self._parse_worlds_meta(handle.read())
+        except OSError:
+            meta = None
+        if meta is None:
+            # Primera vez: el mundo que ya existe en la carpeta de datos pasa a
+            # llamarse "Mundo principal" y se convierte en el mundo activo.
+            meta = self._default_worlds_meta()
+            try:
+                self._write_worlds_meta_required(meta)
+            except RuntimeError as exc:
+                print(f"[bloque-central] Aviso: {exc}", flush=True)
+        with self._state_lock:
+            self._worlds_active_id = meta["activeId"]
+            self._worlds_items = meta["items"]
+        return meta
+
+    def _remove_path(self, path: str) -> None:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            os.remove(path)
+
+    def _park_active_world(self, world_id: str, level_name: str) -> None:
+        """Mueve las carpetas del mundo activo al almacén (mismo sistema de archivos)."""
+        storage = os.path.join(self._worlds_storage_root(), world_id)
+        try:
+            os.makedirs(self._worlds_storage_root(), exist_ok=True)
+            self._remove_path(storage)
+            os.makedirs(storage, exist_ok=True)
+            for folder in _world_folders(level_name):
+                src = os.path.join(self.data_dir, folder)
+                dst = os.path.join(storage, folder)
+                if os.path.isdir(src):
+                    self._remove_path(dst)
+                    os.rename(src, dst)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo guardar el mundo actual: {exc}") from exc
+
+    def _activate_stored_world(self, world_id: str, level_name: str) -> None:
+        """Coloca en la carpeta de datos las carpetas de un mundo guardado."""
+        storage = os.path.join(self._worlds_storage_root(), world_id)
+        folders = _world_folders(level_name)
+        main_folder = folders[0]
+        if not os.path.isdir(os.path.join(storage, main_folder)):
+            raise RuntimeError(
+                "No se encontró la carpeta del mundo seleccionado en el almacén."
+            )
+        try:
+            for folder in folders:
+                src = os.path.join(storage, folder)
+                dst = os.path.join(self.data_dir, folder)
+                if os.path.isdir(src):
+                    self._remove_path(dst)
+                    os.rename(src, dst)
+            shutil.rmtree(storage, ignore_errors=True)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo activar el mundo seleccionado: {exc}") from exc
 
     def _refresh_version(self, env: dict) -> None:
         self._version_ts = time.time()
@@ -810,6 +1038,7 @@ class MinecraftBridge:
                     self._players = []
                     self._sessions = {}
                     self._apply_restart_override_locked()
+                    self._apply_world_override_locked()
                 self._refresh_logs_safe()
                 return
 
@@ -838,6 +1067,7 @@ class MinecraftBridge:
                     self._players = []
                     self._sessions = {}
                     self._apply_restart_override_locked()
+                    self._apply_world_override_locked()
                 self._refresh_logs_safe()
                 return
 
@@ -940,6 +1170,7 @@ class MinecraftBridge:
                 self._server_cache["cpu"] = int(round(self._stats_cache["cpu"])) if rcon_ok else 0
                 self._server_cache["ramUsed"] = round(float(self._stats_cache["ram"]), 2) if rcon_ok else 0.0
                 self._apply_restart_override_locked()
+                self._apply_world_override_locked()
 
     def _refresh_after_action(self, force_files: bool = False) -> None:
         try:
@@ -953,6 +1184,9 @@ class MinecraftBridge:
             restart = self._restart
             if restart and restart.get("active"):
                 raise ActionError("Hay un reinicio en curso. Espera a que termine.", 409)
+            world_op = self._world_op
+            if world_op and world_op.get("active"):
+                raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
             if self._server_cache.get("state") != "online":
                 raise ActionError("El servidor no está en línea en este momento.", 409)
 
@@ -1306,6 +1540,8 @@ class MinecraftBridge:
             with self._state_lock:
                 if self._restart and self._restart.get("active"):
                     raise ActionError("Ya hay un reinicio en curso.", 409)
+                if self._world_op and self._world_op.get("active"):
+                    raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
                 if self._server_cache.get("state") != "online":
                     raise ActionError("El servidor no está en línea en este momento.", 409)
                 self._restart = {"active": True, "step": 0, "done": False, "error": None}
@@ -1397,6 +1633,308 @@ class MinecraftBridge:
                     "error": message,
                 }
             self._add_action_log("error", f"No se pudo reiniciar: {message}")
+            try:
+                self.refresh_state()
+            except Exception:
+                pass
+
+    # ----------------------------- varios mundos --------------------------
+    def _safe_level_name(self) -> str:
+        with self._state_lock:
+            level = self._level_name or "world"
+        return level if LEVEL_NAME_RE.match(level) else "world"
+
+    def _get_restart_policy(self) -> str:
+        try:
+            inspect = self.docker.inspect(self.container)
+            policy = (((inspect.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name")) or "no"
+            return str(policy)
+        except DockerError:
+            return "no"
+
+    def _update_restart_policy(self, policy: str) -> None:
+        try:
+            self.docker.update_restart_policy(self.container, policy or "no")
+        except DockerError as exc:
+            raise RuntimeError(f"No se pudo cambiar la política de reinicio del contenedor: {exc}") from exc
+
+    def _restore_policy_and_start(self, policy: str) -> None:
+        self._update_restart_policy(policy or "unless-stopped")
+        running = False
+        try:
+            inspect = self.docker.inspect(self.container)
+            running = bool(((inspect.get("State") or {}).get("Running")))
+        except DockerError:
+            running = False
+        if not running:
+            try:
+                self.docker.start(self.container)
+            except DockerError:
+                pass
+        if not self._wait_container_running(True, timeout=35.0):
+            raise RuntimeError("El contenedor mc-server no volvió a iniciarse.")
+
+    def _wait_rcon_ready(self, timeout: float) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self._stop_event.is_set():
+            text = self._rcon_safe("list", timeout=4.0)
+            if text is not None and parse_player_list(text) is not None:
+                return True
+            try:
+                self.refresh_state()
+            except Exception:
+                pass
+            time.sleep(1.5)
+        return False
+
+    def _persist_worlds_meta(self, active_id: str, items: list[dict]) -> None:
+        meta = {"version": 1, "activeId": active_id, "items": copy.deepcopy(items)}
+        self._write_worlds_meta_required(meta)
+        with self._state_lock:
+            self._worlds_active_id = active_id
+            self._worlds_items = copy.deepcopy(items)
+
+    def start_world_switch(self, raw_id) -> None:
+        world_id = str(raw_id if raw_id is not None else "").strip()
+        with self._action_lock:
+            self._assert_ready()
+            with self._state_lock:
+                if not self._worlds_items:
+                    raise ActionError(
+                        "La lista de mundos aún no está disponible. Espera un momento e inténtalo de nuevo.",
+                        409,
+                    )
+                if world_id == self._worlds_active_id:
+                    raise ActionError("Ese mundo ya está activo.", 409)
+                target = next((w for w in self._worlds_items if w.get("id") == world_id), None)
+                if target is None:
+                    raise ActionError("El mundo seleccionado no existe.", 404)
+                target_name = str(target.get("name") or world_id)
+                self._world_op = {
+                    "active": True,
+                    "type": "switch",
+                    "step": 0,
+                    "done": False,
+                    "error": None,
+                    "targetId": world_id,
+                    "targetName": target_name,
+                }
+                self._apply_world_override_locked()
+            self._add_action_log(
+                "warn",
+                f"Cambiando al mundo «{target_name}». Guardando y deteniendo el servidor…",
+            )
+            threading.Thread(
+                target=self._world_worker,
+                args=("switch", world_id, None),
+                name="mc-world-switch",
+                daemon=True,
+            ).start()
+
+    def start_world_create(self, raw_name) -> None:
+        with self._action_lock:
+            self._assert_ready()
+            name = clean_world_name(raw_name)
+            with self._state_lock:
+                if len(self._worlds_items) >= MAX_WORLDS:
+                    raise ActionError(f"Se alcanzó el máximo de {MAX_WORLDS} mundos.", 400)
+                if any(str(w.get("name") or "").casefold() == name.casefold() for w in self._worlds_items):
+                    raise ActionError("Ya existe un mundo con ese nombre.", 409)
+                existing_ids = {str(w.get("id")) for w in self._worlds_items}
+                base = slugify_world_name(name)
+                slug = base
+                counter = 2
+                while slug in existing_ids:
+                    suffix = f"-{counter}"
+                    slug = f"{base[:36 - len(suffix)].rstrip('-')}{suffix}"
+                    counter += 1
+                self._world_op = {
+                    "active": True,
+                    "type": "create",
+                    "step": 0,
+                    "done": False,
+                    "error": None,
+                    "targetId": slug,
+                    "targetName": name,
+                }
+                self._apply_world_override_locked()
+            self._add_action_log(
+                "warn",
+                f"Creando mundo «{name}». Guardando y deteniendo el servidor…",
+            )
+            threading.Thread(
+                target=self._world_worker,
+                args=("create", slug, name),
+                name="mc-world-create",
+                daemon=True,
+            ).start()
+
+    def _world_worker(self, op_type: str, target_id: str, new_name) -> None:
+        step = 0
+        level = self._safe_level_name()
+        old_policy = "unless-stopped"
+        policy_changed = False
+        old_active_id = "principal"
+        old_items: list[dict] = []
+        old_active_needs_restore = False
+        meta_updated = False
+        target_name = new_name or target_id
+
+        with self._state_lock:
+            old_active_id = self._worlds_active_id
+            old_items = copy.deepcopy(self._worlds_items)
+            if self._world_op:
+                target_name = str(self._world_op.get("targetName") or target_name)
+
+        try:
+            # Paso 0: guardar mundo y detener el servidor de forma controlada.
+            step = 0
+            self._set_world_step(0)
+            self._add_action_log("rcon", "save-all")
+            try:
+                self._rcon_or_raise("save-all", timeout=12.0)
+            except ActionError:
+                pass
+            old_policy = self._get_restart_policy() or "unless-stopped"
+            # Pausamos el reinicio automático para que Docker no arranque el
+            # servidor mientras movemos las carpetas de los mundos.
+            self._update_restart_policy("no")
+            policy_changed = True
+            self._add_action_log("rcon", "stop")
+            try:
+                self._rcon_safe("stop", timeout=8.0)
+            except Exception:
+                pass
+            if not self._wait_container_running(False, timeout=30.0):
+                raise RuntimeError("El servidor no se detuvo a tiempo.")
+            self._add_action_log("info", "Servidor detenido.")
+            self.refresh_state()
+
+            # Paso 1: mover el mundo activo al almacén de mundos.
+            step = 1
+            self._set_world_step(1)
+            old_name = next((str(w.get("name") or old_active_id) for w in old_items if w.get("id") == old_active_id), old_active_id)
+            self._add_action_log("info", f"Guardando mundo actual «{old_name}» en el almacén…")
+            self._park_active_world(old_active_id, level)
+            old_active_needs_restore = True
+
+            # Paso 2: activar el mundo destino o preparar el mundo nuevo.
+            step = 2
+            self._set_world_step(2)
+            if op_type == "switch":
+                self._add_action_log("info", f"Activando mundo «{target_name}»…")
+                try:
+                    self._activate_stored_world(target_id, level)
+                except Exception:
+                    try:
+                        self._activate_stored_world(old_active_id, level)
+                        old_active_needs_restore = False
+                    except Exception:
+                        pass
+                    raise
+                now_iso = utc_now_iso()
+                items = copy.deepcopy(old_items)
+                for item in items:
+                    if item.get("id") == target_id:
+                        item["lastPlayedAt"] = now_iso
+                try:
+                    self._persist_worlds_meta(target_id, items)
+                except Exception:
+                    try:
+                        self._activate_stored_world(old_active_id, level)
+                        old_active_needs_restore = False
+                    except Exception:
+                        pass
+                    raise
+                meta_updated = True
+                old_active_needs_restore = False
+                self._add_action_log("ok", f"Mundo «{target_name}» activado.")
+            else:
+                self._add_action_log("info", f"Preparando mundo nuevo «{target_name}»…")
+                now_iso = utc_now_iso()
+                items = copy.deepcopy(old_items)
+                items.append({
+                    "id": target_id,
+                    "name": target_name,
+                    "createdAt": now_iso,
+                    "lastPlayedAt": now_iso,
+                })
+                try:
+                    self._persist_worlds_meta(target_id, items)
+                except Exception:
+                    try:
+                        self._activate_stored_world(old_active_id, level)
+                        old_active_needs_restore = False
+                    except Exception:
+                        pass
+                    raise
+                meta_updated = True
+                old_active_needs_restore = False
+                self._add_action_log("ok", f"Mundo «{target_name}» creado.")
+
+            # Paso 3: restaurar la política de reinicio y arrancar el contenedor.
+            step = 3
+            self._set_world_step(3)
+            self._restore_policy_and_start(old_policy)
+            policy_changed = False
+            self._add_action_log("info", "Contenedor mc-server iniciado. Cargando el servidor…")
+            self.refresh_state()
+
+            # Paso 4: esperar a que el servidor (y el mundo nuevo) estén listos.
+            step = 4
+            self._set_world_step(4)
+            if op_type == "create":
+                self._add_action_log("info", "Generando el mundo nuevo y esperando a que el servidor responda…")
+                ready = self._wait_rcon_ready(WORLD_CREATE_RCON_TIMEOUT)
+            else:
+                self._add_action_log("info", f"Esperando a que «{target_name}» esté listo…")
+                ready = self._wait_rcon_ready(RCON_READY_TIMEOUT)
+            if not ready:
+                raise RuntimeError("El servidor no respondió por RCON después de iniciar.")
+            self.refresh_state()
+
+            with self._state_lock:
+                self._world_op = {
+                    "active": False,
+                    "type": op_type,
+                    "step": 5,
+                    "done": True,
+                    "error": None,
+                    "targetId": target_id,
+                    "targetName": target_name,
+                }
+            self._add_action_log("ok", f"El mundo «{target_name}» ya está en línea.")
+            self.refresh_state()
+        except Exception as exc:
+            message = str(exc) or "Error inesperado durante la operación de mundos."
+            if old_active_needs_restore and old_active_id:
+                try:
+                    self._activate_stored_world(old_active_id, level)
+                    if meta_updated:
+                        self._write_worlds_meta_required(
+                            {"version": 1, "activeId": old_active_id, "items": old_items}
+                        )
+                except Exception:
+                    pass
+                with self._state_lock:
+                    self._worlds_active_id = old_active_id
+                    self._worlds_items = copy.deepcopy(old_items)
+            if policy_changed:
+                try:
+                    self._restore_policy_and_start(old_policy)
+                except Exception:
+                    pass
+            with self._state_lock:
+                self._world_op = {
+                    "active": False,
+                    "type": op_type,
+                    "step": step,
+                    "done": True,
+                    "error": message,
+                    "targetId": target_id,
+                    "targetName": target_name,
+                }
+            self._add_action_log("error", f"No se pudo completar la operación de mundos: {message}")
             try:
                 self.refresh_state()
             except Exception:
@@ -1573,6 +2111,28 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 self._read_json_body()
                 self.bridge.start_restart()
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
+        if path == "/api/worlds/create":
+            try:
+                payload = self._read_json_body()
+                self.bridge.start_world_create(payload.get("name"))
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
+        if path == "/api/worlds/switch":
+            try:
+                payload = self._read_json_body()
+                self.bridge.start_world_switch(payload.get("id"))
                 self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})

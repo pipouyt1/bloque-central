@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
   <meta name="description" content="Concepto local de panel de control para un servidor de Minecraft: estado, jugadores, OP, hora del mundo, dificultad y consola." />
-  <title>Bloque Central Â· Panel de Minecraft</title>
+  <title>Bloque Central · Panel de Minecraft</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23131b17'/%3E%3Crect x='5' y='9' width='22' height='16' fill='%238b5a2b'/%3E%3Crect x='5' y='9' width='22' height='7' fill='%236fd34f'/%3E%3Crect x='5' y='16' width='5' height='3' fill='%236fd34f'/%3E%3Crect x='17' y='16' width='4' height='3' fill='%236fd34f'/%3E%3Crect x='11' y='19' width='4' height='3' fill='%23734526'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -17,6 +17,7 @@
     <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
     <symbol id="i-user-plus" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" x2="19" y1="8" y2="14"/><line x1="22" x2="16" y1="11" y2="11"/></symbol>
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
     <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol>
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
@@ -93,6 +94,10 @@
           <svg class="icon"><use href="#i-globe"></use></svg>
           <span>Mundo</span>
         </button>
+        <button type="button" class="nav-btn" data-action="nav" data-view="worlds">
+          <svg class="icon"><use href="#i-layers"></use></svg>
+          <span>Mundos</span>
+        </button>
         <button type="button" class="nav-btn" data-action="nav" data-view="console">
           <svg class="icon"><use href="#i-terminal"></use></svg>
           <span>Consola</span>
@@ -106,19 +111,19 @@
           <span class="side-card-label">Servidor</span>
           <span class="side-state" id="side-state">
             <span class="dot" id="side-state-dot"></span>
-            <span id="side-state-text">En lÃ­nea</span>
+            <span id="side-state-text">En línea</span>
           </span>
         </div>
         <div class="side-card-meta">
           <span id="side-version">Paper 26.3</span>
-          <span class="sep">Â·</span>
-          <span>vÃ­a playit.gg</span>
+          <span class="sep">·</span>
+          <span>vía playit.gg</span>
         </div>
       </div>
 
       <p class="demo-note" id="connection-note">
         <svg class="icon" id="connection-note-icon"><use href="#i-info"></use></svg>
-        <span id="connection-note-text"><strong>Modo concepto.</strong> Datos simulados en tu PC. TodavÃ­a no estÃ¡ conectado a Home Assistant.</span>
+        <span id="connection-note-text"><strong>Modo concepto.</strong> Datos simulados en tu PC. Todavía no está conectado a Home Assistant.</span>
       </p>
     </aside>
 
@@ -130,7 +135,7 @@
           <p id="topbar-subtitle">Vista general de tu servidor</p>
         </div>
         <div class="topbar-actions">
-          <div class="ip-chip" title="DirecciÃ³n local del servidor">
+          <div class="ip-chip" title="Dirección local del servidor">
             <span class="ip-label">IP</span>
             <span class="ip-value" id="ip-value">192.168.1.100:25565</span>
             <button type="button" class="icon-btn subtle" data-action="copy-ip" aria-label="Copiar IP del servidor" title="Copiar IP">
@@ -139,7 +144,7 @@
           </div>
           <span class="status-pill online" id="status-pill">
             <span class="dot"></span>
-            <span id="status-text">En lÃ­nea</span>
+            <span id="status-text">En línea</span>
           </span>
           <button type="button" class="btn btn-warn" id="restart-btn" data-action="restart">
             <svg class="icon"><use href="#i-rotate"></use></svg>
@@ -152,14 +157,15 @@
         <section class="view active" id="view-overview" data-view-panel="overview"></section>
         <section class="view" id="view-players" data-view-panel="players" hidden></section>
         <section class="view" id="view-world" data-view-panel="world" hidden></section>
+        <section class="view" id="view-worlds" data-view-panel="worlds" hidden></section>
         <section class="view" id="view-console" data-view-panel="console" hidden></section>
       </main>
 
       <footer class="page-footer">
         <span>Bloque Central</span>
-        <span class="sep">Â·</span>
+        <span class="sep">·</span>
         <span>Concepto visual local</span>
-        <span class="sep">Â·</span>
+        <span class="sep">·</span>
         <span>Datos simulados</span>
       </footer>
     </div>
@@ -169,7 +175,7 @@
   <div id="toast-root" aria-live="polite" aria-atomic="false"></div>
 
   <noscript>
-    <div class="noscript">Este panel necesita JavaScript para funcionar. Ãbrelo con tu navegador habitual.</div>
+    <div class="noscript">Este panel necesita JavaScript para funcionar. Ábrelo con tu navegador habitual.</div>
   </noscript>
 
   <script src="mock-api.js"></script>

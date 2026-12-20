@@ -1,18 +1,18 @@
 /* ==========================================================================
-   Bloque Central Â· API simulada (modo concepto local)
+   Bloque Central · API simulada (modo concepto local)
    --------------------------------------------------------------------------
-   Esta clase imita lo que mÃ¡s adelante harÃ¡ el puente real:
+   Esta clase imita lo que más adelante hará el puente real:
      - getState() / subscribe(fn)
      - setTime(preset), setDifficulty(level), setWeather(kind)
      - opPlayer(name), deopPlayer(name)
      - setWhitelistEnabled(bool), addWhitelist(name), removeWhitelist(name)
      - saveWorld(), announce(message)
      - restartServer(onStep)
-     - runCommand(raw)  â†’ consola con allowlist
-     - tickMetrics()    â†’ mÃ©tricas "en vivo" (lo llama app.js cada 2 s)
+     - runCommand(raw)  → consola con allowlist
+     - tickMetrics()    → métricas "en vivo" (lo llama app.js cada 2 s)
 
-   Todos los mÃ©todos asÃ­ncronos devuelven promesas y lanzan Error con
-   mensajes en espaÃ±ol cuando algo no es vÃ¡lido. Para conectar el HA real
+   Todos los métodos asíncronos devuelven promesas y lanzan Error con
+   mensajes en español cuando algo no es válido. Para conectar el HA real
    solo hay que sustituir esta clase por un adaptador que llame al puente
    `mc-bridge` (misma forma de estado y mismas acciones).
    ========================================================================== */
@@ -28,6 +28,21 @@
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const clone = (value) => JSON.parse(JSON.stringify(value));
   const isoAgo = (secondsAgo) => new Date(Date.now() - secondsAgo * 1000).toISOString();
+  const MAX_WORLDS = 24;
+  const WORLD_SWITCH_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'park', label: 'Guardando mundo actual', detail: 'Moviendo sus carpetas al almacén' },
+    { key: 'activate', label: 'Activando mundo destino', detail: 'Colocando sus carpetas en su sitio' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando que RCON responda' },
+  ];
+  const WORLD_CREATE_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'park', label: 'Guardando mundo actual', detail: 'Moviendo sus carpetas al almacén' },
+    { key: 'create', label: 'Preparando mundo nuevo', detail: 'Se generará con semilla aleatoria al arrancar' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
+  ];
 
   let nextLogId = 1;
 
@@ -74,9 +89,16 @@
           enabled: false,
           names: ['crispetas', 'AlexCraft', 'LunaMine'],
         },
+        worlds: {
+          activeId: 'principal',
+          items: [
+            { id: 'principal', name: 'Mundo principal', createdAt: null, lastPlayedAt: null },
+            { id: 'creativo', name: 'Mundo creativo', createdAt: isoAgo(86400 * 5), lastPlayedAt: isoAgo(86400 * 2) },
+          ],
+        },
         logs: [
-          { id: nextLogId++, ts: isoAgo(8050), level: 'info', text: 'Iniciando contenedor mc-server (itzg/minecraft-server)â€¦' },
-          { id: nextLogId++, ts: isoAgo(8042), level: 'info', text: 'Paper 26.3 cargado correctamente Â· Java 25 Â· 6144 MB de RAM.' },
+          { id: nextLogId++, ts: isoAgo(8050), level: 'info', text: 'Iniciando contenedor mc-server (itzg/minecraft-server)…' },
+          { id: nextLogId++, ts: isoAgo(8042), level: 'info', text: 'Paper 26.3 cargado correctamente · Java 25 · 6144 MB de RAM.' },
           { id: nextLogId++, ts: isoAgo(8038), level: 'ok', text: 'Done (2.418s)! For help, type "help".' },
           { id: nextLogId++, ts: isoAgo(8010), level: 'rcon', text: 'Puente RCON conectado en 127.0.0.1:25575.' },
           { id: nextLogId++, ts: isoAgo(3800), level: 'join', text: 'crispetas se ha unido al juego.' },
@@ -92,7 +114,7 @@
       return clone(this.state);
     }
 
-    /** Suscribe una funciÃ³n a los cambios de estado. Devuelve unsubscribe. */
+    /** Suscribe una función a los cambios de estado. Devuelve unsubscribe. */
     subscribe(fn) {
       this._listeners.add(fn);
       fn(this.getState());
@@ -115,7 +137,7 @@
 
     _assertOnline() {
       if (this.state.server.state !== 'online') {
-        throw new Error('El servidor no estÃ¡ en lÃ­nea en este momento.');
+        throw new Error('El servidor no está en línea en este momento.');
       }
     }
 
@@ -127,7 +149,7 @@
       const name = this._cleanName(raw);
       if (!name) throw new Error('Escribe un nombre de jugador.');
       if (!PLAYER_NAME_RE.test(name)) {
-        throw new Error('Nombre invÃ¡lido: usa entre 3 y 16 caracteres (letras, nÃºmeros o guion bajo).');
+        throw new Error('Nombre inválido: usa entre 3 y 16 caracteres (letras, números o guion bajo).');
       }
       return name;
     }
@@ -148,7 +170,7 @@
 
     async setTime(preset) {
       this._assertOnline();
-      if (!TIME_PRESETS.includes(preset)) throw new Error('Hora del mundo no vÃ¡lida.');
+      if (!TIME_PRESETS.includes(preset)) throw new Error('Hora del mundo no válida.');
       if (this.state.world.time === preset) return;
       await delay(240);
       this._assertOnline();
@@ -160,7 +182,7 @@
 
     async setDifficulty(level) {
       this._assertOnline();
-      if (!DIFFICULTIES.includes(level)) throw new Error('Dificultad no vÃ¡lida.');
+      if (!DIFFICULTIES.includes(level)) throw new Error('Dificultad no válida.');
       if (this.state.world.difficulty === level) return;
       await delay(240);
       this._assertOnline();
@@ -172,7 +194,7 @@
 
     async setWeather(kind) {
       this._assertOnline();
-      if (!WEATHERS.includes(kind)) throw new Error('Clima no vÃ¡lido.');
+      if (!WEATHERS.includes(kind)) throw new Error('Clima no válido.');
       if (this.state.world.weather === kind) return;
       await delay(240);
       this._assertOnline();
@@ -186,7 +208,7 @@
        Jugadores y permisos
        ---------------------------------------------------------------------- */
 
-    /** Valida un nombre sin ejecutar nada (Ãºtil para formularios). */
+    /** Valida un nombre sin ejecutar nada (útil para formularios). */
     validatePlayerName(raw) {
       return this._validateName(raw);
     }
@@ -222,7 +244,7 @@
 
       const [removed] = this.state.ops.splice(index, 1);
       this._log('rcon', `deop ${removed}`);
-      this._log('info', `Se quitÃ³ el OP a ${removed}.`);
+      this._log('info', `Se quitó el OP a ${removed}.`);
       this._emit();
       return removed;
     }
@@ -244,7 +266,7 @@
       this._assertOnline();
       const name = this._validateName(rawName);
       const existing = this.state.whitelist.names.find((n) => n.toLowerCase() === name.toLowerCase());
-      if (existing) throw new Error(`${existing} ya estÃ¡ en la lista blanca.`);
+      if (existing) throw new Error(`${existing} ya está en la lista blanca.`);
       await delay(340);
       this._assertOnline();
 
@@ -252,7 +274,7 @@
       const finalName = known ? known.name : name;
       this.state.whitelist.names.push(finalName);
       this._log('rcon', `whitelist add ${finalName}`);
-      this._log('info', `${finalName} aÃ±adido a la lista blanca.`);
+      this._log('info', `${finalName} añadido a la lista blanca.`);
       this._emit();
       return finalName;
     }
@@ -261,7 +283,7 @@
       this._assertOnline();
       const name = this._cleanName(rawName);
       const index = this.state.whitelist.names.findIndex((n) => n.toLowerCase() === name.toLowerCase());
-      if (index === -1) throw new Error(`${name || 'Ese jugador'} no estÃ¡ en la lista blanca.`);
+      if (index === -1) throw new Error(`${name || 'Ese jugador'} no está en la lista blanca.`);
       await delay(300);
       this._assertOnline();
 
@@ -300,13 +322,13 @@
     }
 
     /* ----------------------------------------------------------------------
-       Reinicio (simula el flujo real: save-all â†’ stop â†’ Docker relanza â†’ healthy)
+       Reinicio (simula el flujo real: save-all → stop → Docker relanza → healthy)
        ---------------------------------------------------------------------- */
 
     async restartServer(onStep) {
       const current = this.state.server.state;
       if (current === 'restarting' || current === 'starting') throw new Error('Ya hay un reinicio en curso.');
-      if (current !== 'online') throw new Error('El servidor no estÃ¡ en lÃ­nea.');
+      if (current !== 'online') throw new Error('El servidor no está en línea.');
 
       const notify = (payload) => {
         try { onStep?.(payload); } catch (err) { console.error('[mock-api] onStep error:', err); }
@@ -317,7 +339,7 @@
         { key: 'save', label: 'Guardando mundo', detail: 'save-all antes de apagar' },
         { key: 'stop', label: 'Deteniendo servidor', detail: 'stop limpio por RCON' },
         { key: 'start', label: 'Iniciando contenedor', detail: 'Docker levanta mc-server otra vez' },
-        { key: 'wait', label: 'Esperando conexiÃ³n', detail: 'Comprobando salud del servidor' },
+        { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando salud del servidor' },
       ];
 
       // Paso 0: guardando
@@ -325,14 +347,14 @@
       this.state.server.tps = 0;
       this.state.server.cpu = 0;
       this._log('rcon', 'save-all');
-      this._log('warn', 'Reinicio solicitado desde el panel. Guardando mundoâ€¦');
+      this._log('warn', 'Reinicio solicitado desde el panel. Guardando mundo…');
       this._emit();
       notify({ index: 0, steps });
       await delay(760);
 
       // Paso 1: deteniendo
       this._log('rcon', 'stop');
-      this._log('info', 'Servidor detenido. Reiniciando contenedor mc-serverâ€¦');
+      this._log('info', 'Servidor detenido. Reiniciando contenedor mc-server…');
       this.state.server.state = 'offline';
       this.state.players = [];
       this.state.server.ramUsed = 0;
@@ -343,7 +365,7 @@
 
       // Paso 2: arrancando contenedor
       this.state.server.state = 'starting';
-      this._log('info', 'Contenedor mc-server iniciado. Cargando Paper 26.3â€¦');
+      this._log('info', 'Contenedor mc-server iniciado. Cargando Paper 26.3…');
       this._emit();
       notify({ index: 2, steps });
       await delay(1050);
@@ -373,7 +395,124 @@
     }
 
     /* ----------------------------------------------------------------------
-       MÃ©tricas "en vivo" (app.js las actualiza cada 2 s sin re-renderizar todo)
+       Varios mundos (simulación)
+       ---------------------------------------------------------------------- */
+    validateWorldName(raw) {
+      const name = String(raw ?? '').replace(/\s+/g, ' ').trim();
+      if (!name) throw new Error('Escribe un nombre para el mundo.');
+      if (name.length < 2 || name.length > 32) {
+        throw new Error('El nombre del mundo debe tener entre 2 y 32 caracteres.');
+      }
+      if (!/^[\p{L}\p{N}_ -]{2,32}$/u.test(name)) {
+        throw new Error('Nombre inválido: usa letras, números, espacios, guion o guion bajo (2 a 32 caracteres).');
+      }
+      return name;
+    }
+
+    _slugifyWorldName(name) {
+      const slug = String(name)
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 28)
+        .replace(/-+$/g, '');
+      return slug || 'mundo';
+    }
+
+    _uniqueWorldId(name) {
+      const base = this._slugifyWorldName(name);
+      const existing = new Set((this.state.worlds.items || []).map((world) => world.id));
+      let slug = base;
+      let counter = 2;
+      while (existing.has(slug)) {
+        const suffix = `-${counter}`;
+        slug = `${base.slice(0, 36 - suffix.length).replace(/-+$/g, '')}${suffix}`;
+        counter += 1;
+      }
+      return slug;
+    }
+
+    async switchWorld(worldId, onStep) {
+      this._assertOnline();
+      const worlds = this.state.worlds;
+      const target = worlds.items.find((world) => world.id === worldId);
+      if (!target) throw new Error('El mundo seleccionado no existe.');
+      if (worlds.activeId === worldId) throw new Error('Ese mundo ya está activo.');
+
+      const steps = WORLD_SWITCH_STEPS;
+      const notify = (payload) => {
+        try { onStep?.(payload); } catch (err) { console.error('[mock-api] onStep error:', err); }
+      };
+      const playersBackup = this.state.players.map((player) => ({ ...player }));
+
+      this._log('rcon', 'save-all');
+      this._log('warn', `Cambiando al mundo «${target.name}». Guardando y deteniendo el servidor…`);
+      for (let i = 0; i < steps.length; i++) {
+        notify({ index: i, steps, done: false });
+        await delay(360);
+      }
+
+      const now = new Date().toISOString();
+      target.lastPlayedAt = now;
+      worlds.activeId = worldId;
+      this.state.world.name = worldId;
+      this.state.server.uptimeSeconds = 3;
+      this._log('rcon', 'stop');
+      this._log('info', `Mundo «${target.name}» activado. Servidor reiniciado.`);
+      this.state.players = playersBackup;
+      for (const player of this.state.players) this._log('join', `${player.name} se ha reconectado.`);
+      this._log('ok', `El mundo «${target.name}» ya está en línea.`);
+      this._emit();
+      notify({ index: steps.length, steps, done: true });
+      return true;
+    }
+
+    async createWorld(rawName, onStep) {
+      this._assertOnline();
+      const name = this.validateWorldName(rawName);
+      const worlds = this.state.worlds;
+      if (worlds.items.some((world) => world.name.toLowerCase() === name.toLowerCase())) {
+        throw new Error('Ya existe un mundo con ese nombre.');
+      }
+      if (worlds.items.length >= MAX_WORLDS) {
+        throw new Error(`Se alcanzó el máximo de ${MAX_WORLDS} mundos.`);
+      }
+      const id = this._uniqueWorldId(name);
+      const steps = WORLD_CREATE_STEPS;
+      const notify = (payload) => {
+        try { onStep?.(payload); } catch (err) { console.error('[mock-api] onStep error:', err); }
+      };
+      const playersBackup = this.state.players.map((player) => ({ ...player }));
+
+      this._log('rcon', 'save-all');
+      this._log('warn', `Creando mundo «${name}». Guardando y deteniendo el servidor…`);
+      for (let i = 0; i < steps.length; i++) {
+        notify({ index: i, steps, done: false });
+        await delay(360);
+      }
+
+      const now = new Date().toISOString();
+      worlds.items.push({ id, name, createdAt: now, lastPlayedAt: now });
+      worlds.activeId = id;
+      this.state.world.name = id;
+      this.state.world.day = 1;
+      this.state.world.time = 'day';
+      this.state.world.weather = 'clear';
+      this.state.server.uptimeSeconds = 3;
+      this._log('rcon', 'stop');
+      this._log('info', `Mundo «${name}» creado y activado.`);
+      this.state.players = playersBackup;
+      for (const player of this.state.players) this._log('join', `${player.name} se ha reconectado.`);
+      this._log('ok', `El mundo «${name}» ya está en línea.`);
+      this._emit();
+      notify({ index: steps.length, steps, done: true });
+      return { id, name };
+    }
+
+    /* ----------------------------------------------------------------------
+       Métricas "en vivo" (app.js las actualiza cada 2 s sin re-renderizar todo)
        ---------------------------------------------------------------------- */
 
     tickMetrics() {
@@ -498,18 +637,18 @@
         if (head === 'whitelist') {
           const sub = (rest[0] || '').toLowerCase();
           if (sub === 'on' && rest.length === 1) {
-            if (this.state.whitelist.enabled) return finish('La lista blanca ya estÃ¡ activada.');
+            if (this.state.whitelist.enabled) return finish('La lista blanca ya está activada.');
             await this.setWhitelistEnabled(true);
             return { ok: true };
           }
           if (sub === 'off' && rest.length === 1) {
-            if (!this.state.whitelist.enabled) return finish('La lista blanca ya estÃ¡ desactivada.');
+            if (!this.state.whitelist.enabled) return finish('La lista blanca ya está desactivada.');
             await this.setWhitelistEnabled(false);
             return { ok: true };
           }
           if (sub === 'add' && rest.length === 2) {
             const name = await this.addWhitelist(rest[1]);
-            return { ok: true, output: `${name} aÃ±adido a la lista blanca.` };
+            return { ok: true, output: `${name} añadido a la lista blanca.` };
           }
           if (sub === 'remove' && rest.length === 2) {
             const name = await this.removeWhitelist(rest[1]);
@@ -519,7 +658,7 @@
         }
 
         throw new Error(
-          'Comando no permitido desde el panel. Prueba con: list, tps, save-all, time set â€¦, difficulty â€¦, weather â€¦, say â€¦, op â€¦, deop â€¦ o whitelist â€¦'
+          'Comando no permitido desde el panel. Prueba con: list, tps, save-all, time set …, difficulty …, weather …, say …, op …, deop … o whitelist …'
         );
       } catch (err) {
         const message = err && err.message ? err.message : 'No se pudo ejecutar el comando.';

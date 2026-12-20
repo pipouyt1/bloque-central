@@ -1687,6 +1687,232 @@ code {
 .diff-row.active .diff-text small { color: #c2d0c6; }
 
 /* --------------------------------------------------------------------------
+   Vista Mundos (biblioteca de mundos)
+   -------------------------------------------------------------------------- */
+.worlds-banner {
+  position: relative;
+  margin-bottom: 15px;
+  padding: 24px 27px;
+  overflow: hidden;
+  background:
+    radial-gradient(620px 220px at 92% 8%, rgba(111, 211, 79, .13), transparent 70%),
+    linear-gradient(180deg, rgba(23, 35, 28, .93), rgba(16, 24, 20, .95));
+}
+
+.worlds-banner-text {
+  position: relative;
+  z-index: 1;
+  max-width: 780px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.worlds-banner h2 {
+  margin: 0;
+  font-size: clamp(1.5rem, 2.4vw, 2rem);
+  font-weight: 840;
+  line-height: 1.08;
+  letter-spacing: -.04em;
+  color: #f6fcf7;
+}
+
+.worlds-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 3px;
+}
+
+.worlds-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 14px;
+  align-items: stretch;
+  margin-bottom: 14px;
+}
+
+.world-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 220px;
+  padding: 18px 18px 16px;
+  transition: border-color .2s ease, transform .18s ease, box-shadow .2s ease;
+}
+
+.world-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, .13);
+}
+
+.world-card.is-active {
+  border-color: rgba(111, 211, 79, .34);
+  background:
+    radial-gradient(360px 160px at 100% 0%, rgba(111, 211, 79, .13), transparent 70%),
+    linear-gradient(180deg, rgba(25, 40, 31, .96), rgba(16, 27, 21, .96));
+  box-shadow: var(--shadow-card), 0 0 0 1px rgba(111, 211, 79, .08), 0 16px 38px rgba(0, 0, 0, .22);
+}
+
+.world-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.world-icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  flex: none;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, .04);
+  color: var(--text-soft);
+}
+
+.world-icon .icon { width: 20px; height: 20px; }
+
+.world-icon.is-active {
+  border-color: rgba(111, 211, 79, .28);
+  background: rgba(111, 211, 79, .12);
+  color: var(--green-bright);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .2);
+}
+
+.world-card-badges { display: flex; align-items: center; gap: 6px; }
+
+.world-card-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.world-name {
+  margin: 0;
+  font-size: 1.06rem;
+  font-weight: 800;
+  letter-spacing: -.025em;
+  line-height: 1.25;
+  color: #f4fbf5;
+  overflow-wrap: anywhere;
+}
+
+.world-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: .75rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.world-meta .icon { width: 13px; height: 13px; color: var(--faint); }
+
+.world-detail-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.world-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 4px 0 0;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, .05);
+  background: rgba(255, 255, 255, .025);
+  color: var(--muted);
+  font-size: .73rem;
+  line-height: 1.45;
+}
+
+.world-note .icon { width: 14px; height: 14px; margin-top: 1px; color: var(--faint); flex: none; }
+
+.world-card-foot {
+  display: flex;
+  margin-top: 14px;
+  padding-top: 13px;
+  border-top: 1px solid rgba(255, 255, 255, .06);
+}
+
+.world-card-foot .btn { width: 100%; }
+
+.world-active-btn {
+  cursor: default;
+  opacity: 1 !important;
+  color: var(--green-bright) !important;
+  border-color: rgba(111, 211, 79, .2) !important;
+  background: rgba(111, 211, 79, .07) !important;
+}
+
+.world-create-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 220px;
+  padding: 22px 18px;
+  border: 1px dashed rgba(255, 255, 255, .16);
+  border-radius: var(--radius-lg);
+  background: rgba(255, 255, 255, .018);
+  color: var(--text-soft);
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+  box-shadow: none;
+  transition: border-color .2s ease, background .2s ease, transform .18s ease, color .2s ease;
+}
+
+.world-create-tile:hover:not(:disabled) {
+  border-color: rgba(111, 211, 79, .4);
+  background: rgba(111, 211, 79, .055);
+  color: var(--text);
+  transform: translateY(-2px);
+}
+
+.world-create-tile:disabled { opacity: .5; cursor: not-allowed; }
+
+.world-create-icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  margin-bottom: 2px;
+  border: 1px solid rgba(111, 211, 79, .24);
+  background: rgba(111, 211, 79, .1);
+  color: var(--green-bright);
+}
+
+.world-create-icon .icon { width: 20px; height: 20px; }
+.world-create-tile strong { font-size: .9rem; font-weight: 750; color: #f0f8f2; }
+.world-create-tile small { max-width: 26ch; font-size: .74rem; line-height: 1.45; color: var(--muted); }
+
+.worlds-footnote {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 2px;
+  color: var(--muted);
+  font-size: .74rem;
+  line-height: 1.6;
+}
+
+.worlds-footnote .icon { width: 14px; height: 14px; margin-top: 3px; color: var(--faint); flex: none; }
+
+/* --------------------------------------------------------------------------
    Vista Consola
    -------------------------------------------------------------------------- */
 .console-card { overflow: hidden; }
@@ -2224,6 +2450,9 @@ code {
   .console-prompt { display: none; }
   .console-input { flex-basis: 100%; }
   .console-input-row .btn { width: 100%; }
+  .worlds-banner { padding: 20px 18px; }
+  .worlds-grid { grid-template-columns: minmax(0, 1fr); }
+  .world-card, .world-create-tile { min-height: 0; }
   .brand-name { font-size: .95rem; }
   .nav-btn { padding: 8px 8px; }
   .nav-btn > span:not(.nav-badge) { font-size: .74rem; }

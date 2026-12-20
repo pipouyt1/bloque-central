@@ -1,5 +1,5 @@
 name: "Bloque Central (Minecraft)"
-version: "0.2.0"
+version: "0.3.0"
 slug: "bloque_central"
 description: "Panel HTML para ver y controlar tu servidor de Minecraft (RCON + Docker)."
 url: "https://github.com/pipouyt1/bloque-central/tree/main/bloque-central"
@@ -10,7 +10,7 @@ init: false
 startup: application
 boot: auto
 
-# Interfaz dentro de Home Assistant (barra lateral) con autenticaciÃ³n de HA.
+# Interfaz dentro de Home Assistant (barra lateral) con autenticación de HA.
 ingress: true
 ingress_port: 8099
 panel_icon: "mdi:server"
@@ -18,16 +18,24 @@ panel_title: "Bloque Central"
 panel_admin: true
 
 # Necesario para leer/controlar el contenedor mc-server.
-# En la pÃ¡gina del add-on hay que desactivar el "Modo protecciÃ³n" (ProtecciÃ³n).
+# En la página del add-on hay que desactivar el "Modo protección" (Protección).
 docker_api: true
 
-# Opciones visibles en la pestaÃ±a "ConfiguraciÃ³n" del add-on.
+# Acceso a /share para gestionar varios mundos (mover carpetas de mundo
+# aunque el contenedor mc-server esté detenido).
+map:
+  - type: share
+    read_only: false
+
+# Opciones visibles en la pestaña "Configuración" del add-on.
 options:
   container_name: "mc-server"
   server_address: "homeassistant.local:25565"
   max_log_lines: 220
+  data_dir: "/share/servidor"
 
 schema:
   container_name: "str"
   server_address: "str"
   max_log_lines: "int(50,600)"
+  data_dir: "str"

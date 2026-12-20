@@ -21,6 +21,7 @@
     overview: { title: 'Resumen', subtitle: 'Vista general de tu servidor' },
     players: { title: 'Jugadores', subtitle: 'Permisos, administradores y lista blanca' },
     world: { title: 'Mundo', subtitle: 'Hora, clima y dificultad en tiempo real' },
+    worlds: { title: 'Mundos', subtitle: 'Crea, guarda y alterna entre tus mundos' },
     console: { title: 'Consola', subtitle: 'Salida del servidor y comandos permitidos' },
   };
 
@@ -91,6 +92,22 @@
     { key: 'stop', label: 'Deteniendo servidor', detail: 'stop limpio por RCON' },
     { key: 'start', label: 'Iniciando contenedor', detail: 'Docker levanta mc-server otra vez' },
     { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando salud del servidor' },
+  ];
+
+  const WORLD_SWITCH_FALLBACK_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'park', label: 'Guardando mundo actual', detail: 'Moviendo sus carpetas al almacén' },
+    { key: 'activate', label: 'Activando mundo destino', detail: 'Colocando sus carpetas en su sitio' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando que RCON responda' },
+  ];
+
+  const WORLD_CREATE_FALLBACK_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'park', label: 'Guardando mundo actual', detail: 'Moviendo sus carpetas al almacén' },
+    { key: 'create', label: 'Preparando mundo nuevo', detail: 'Se generará con semilla aleatoria al arrancar' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
   ];
 
   /* ------------------------------------------------------------------------
@@ -175,6 +192,29 @@
   function worldShortLabel(s) {
     const day = s && s.world ? s.world.day : null;
     return day === null || day === undefined ? getWorldClock(s) : `Día ${day}`;
+  }
+
+  function formatWorldDate(iso) {
+    if (!iso) return '';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '';
+    try {
+      return date.toLocaleDateString('es', { day: 'numeric', month: 'short', year: 'numeric' });
+    } catch (_) {
+      return date.toLocaleDateString();
+    }
+  }
+
+  function getActiveWorld(s) {
+    const worlds = s && s.worlds ? s.worlds : null;
+    if (!worlds || !Array.isArray(worlds.items)) return null;
+    return worlds.items.find((item) => item.id === worlds.activeId) || null;
+  }
+
+  function getActiveWorldName(s) {
+    const active = getActiveWorld(s);
+    if (active) return active.name;
+    return (s && s.world && s.world.name) || 'world';
   }
 
   function isDemoState(s) {
@@ -507,15 +547,31 @@
     });
   }
 
-  function runRestartFlow() {
+  /**
+   * Modal de progreso reutilizable para reinicios, cambios de mundo y creación
+   * de mundos. `execute(onStep)` debe devolver una promesa y llamar a onStep
+   * con { index, steps, done }.
+   */
+  function runProgressFlow({
+    runningTitle,
+    subtitle = '',
+    successTitle,
+    successSubtitle,
+    successNote = 'Operación completada.',
+    errorTitle,
+    successToast,
+    errorToast,
+    fallbackSteps,
+    execute,
+  }) {
     const html = `
       <div class="modal-backdrop">
         <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="restart-title" aria-describedby="restart-sub">
           <div class="restart-head">
             <div class="restart-orb" id="restart-orb">${icon('loader', 'spin')}</div>
             <div>
-              <h3 id="restart-title">Reiniciando servidor…</h3>
-              <p id="restart-sub">Esto suele tardar unos segundos. El mundo se guarda antes de apagar.</p>
+              <h3 id="restart-title">${escapeHtml(runningTitle)}</h3>
+              <p id="restart-sub">${escapeHtml(subtitle)}</p>
             </div>
           </div>
           <div class="progress-track" id="restart-track"><span id="restart-bar"></span></div>
@@ -531,7 +587,7 @@
     const modalId = ui.modal.id;
     const orb = $('#restart-orb', root);
     const title = $('#restart-title', root);
-    const subtitle = $('#restart-sub', root);
+    const subtitleEl = $('#restart-sub', root);
     const track = $('#restart-track', root);
     const bar = $('#restart-bar', root);
     const stepsList = $('#restart-steps', root);
@@ -563,8 +619,7 @@
       bar.style.width = `${pct}%`;
     };
 
-    renderSteps(RESTART_FALLBACK_STEPS, 0, false);
-
+    renderSteps(fallbackSteps, 0, false);
     doneBtn.addEventListener('click', () => closeModal(true));
 
     const finish = (success, errorMessage) => {
@@ -574,41 +629,180 @@
       if (!currentModal) return;
 
       if (success) {
-        title.textContent = 'Servidor en línea de nuevo';
-        subtitle.textContent = 'El reinicio terminó correctamente. Los jugadores ya pueden reconectarse.';
+        title.textContent = successTitle;
+        subtitleEl.textContent = successSubtitle;
         orb.classList.add('is-done');
         orb.innerHTML = icon('check');
         track.classList.add('is-done');
-        noteText.textContent = 'Reinicio completado.';
+        noteText.textContent = successNote;
         doneBtn.hidden = false;
         ui.modal.dismissible = true;
-        showToast('Servidor reiniciado correctamente', 'success');
+        showToast(successToast, 'success');
         setTimeout(() => {
           if (ui.modal && ui.modal.id === modalId) closeModal(true);
         }, 1800);
       } else {
-        title.textContent = 'No se pudo reiniciar';
-        subtitle.textContent = errorMessage || 'Revisa la consola del servidor e inténtalo de nuevo.';
+        title.textContent = errorTitle;
+        subtitleEl.textContent = errorMessage || 'Revisa la consola del servidor e inténtalo de nuevo.';
         orb.classList.add('is-error');
         orb.innerHTML = icon('alert');
         track.classList.add('is-error');
         bar.style.width = '100%';
-        noteText.textContent = 'El reinicio no se completó.';
+        noteText.textContent = 'La operación no se completó.';
         doneBtn.hidden = false;
         doneBtn.textContent = 'Cerrar';
         doneBtn.className = 'btn btn-ghost';
         ui.modal.dismissible = true;
-        showToast('No se pudo reiniciar el servidor', 'error');
+        showToast(errorToast, 'error');
       }
     };
 
-    api.restartServer(({ index, steps, done }) => {
+    const handleStep = ({ index, steps, done }) => {
       if (!ui.modal || ui.modal.id !== modalId) return;
-      const safeSteps = Array.isArray(steps) && steps.length ? steps : RESTART_FALLBACK_STEPS;
+      const safeSteps = Array.isArray(steps) && steps.length ? steps : fallbackSteps;
       renderSteps(safeSteps, index, Boolean(done));
       if (done) finish(true);
-    }).catch((err) => {
-      finish(false, err && err.message ? err.message : '');
+    };
+
+    Promise.resolve()
+      .then(() => execute(handleStep))
+      .catch((err) => finish(false, err && err.message ? err.message : ''));
+  }
+
+  function runRestartFlow() {
+    runProgressFlow({
+      runningTitle: 'Reiniciando servidor…',
+      subtitle: 'Esto suele tardar unos segundos. El mundo se guarda antes de apagar.',
+      successTitle: 'Servidor en línea de nuevo',
+      successSubtitle: 'El reinicio terminó correctamente. Los jugadores ya pueden reconectarse.',
+      successNote: 'Reinicio completado.',
+      errorTitle: 'No se pudo reiniciar',
+      successToast: 'Servidor reiniciado correctamente',
+      errorToast: 'No se pudo reiniciar el servidor',
+      fallbackSteps: RESTART_FALLBACK_STEPS,
+      execute: (onStep) => api.restartServer(onStep),
+    });
+  }
+
+  function runWorldSwitchFlow(world) {
+    runProgressFlow({
+      runningTitle: `Activando «${world.name}»…`,
+      subtitle: 'Se guardará el mundo actual, se detendrá el servidor y se iniciará con el mundo seleccionado.',
+      successTitle: 'Mundo activado',
+      successSubtitle: `«${world.name}» ya está en marcha. Los jugadores pueden reconectarse.`,
+      successNote: 'Cambio de mundo completado.',
+      errorTitle: 'No se pudo activar el mundo',
+      successToast: `Mundo «${world.name}» activado`,
+      errorToast: 'No se pudo activar el mundo',
+      fallbackSteps: WORLD_SWITCH_FALLBACK_STEPS,
+      execute: (onStep) => api.switchWorld(world.id, onStep),
+    });
+  }
+
+  function runWorldCreateFlow(name) {
+    runProgressFlow({
+      runningTitle: `Creando «${name}»…`,
+      subtitle: 'Se guardará el mundo actual y el servidor generará un mundo nuevo. Puede tardar más que un reinicio normal.',
+      successTitle: 'Mundo creado',
+      successSubtitle: `«${name}» se creó y ya está activo. Los jugadores pueden reconectarse.`,
+      successNote: 'Mundo creado y activado.',
+      errorTitle: 'No se pudo crear el mundo',
+      successToast: `Mundo «${name}» creado y activado`,
+      errorToast: 'No se pudo crear el mundo',
+      fallbackSteps: WORLD_CREATE_FALLBACK_STEPS,
+      execute: (onStep) => api.createWorld(name, onStep),
+    });
+  }
+
+  function openCreateWorldModal() {
+    if (!ui.state || ui.state.server.state !== 'online') return;
+
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="create-world-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-green">${icon('layers')}</div>
+          <h3 id="create-world-title">Crear un mundo nuevo</h3>
+          <p>Se guardará el mundo actual y el servidor generará uno nuevo con <strong>semilla aleatoria</strong>. El servidor se reiniciará; los jugadores se reconectarán al terminar.</p>
+          <form class="modal-form" id="create-world-form" novalidate autocomplete="off">
+            <label class="form-label" for="world-name-input">Nombre del mundo</label>
+            <input class="input" id="world-name-input" type="text" maxlength="32" placeholder="Ej.: Aventura, Creativo, Mundo de pruebas" spellcheck="false" autocomplete="off" />
+            <p class="form-hint">Entre 2 y 32 caracteres. El mundo nuevo usa la dificultad y la configuración actual del servidor.</p>
+            <p class="form-error" id="world-create-error" role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-primary" id="world-create-submit">${icon('plus')} Crear mundo</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#create-world-form', root);
+    const input = $('#world-name-input', root);
+    const error = $('#world-create-error', root);
+
+    if (input && document.contains(input)) input.focus({ preventScroll: true });
+
+    const showError = (message) => {
+      error.textContent = message;
+      error.hidden = false;
+    };
+
+    input.addEventListener('input', () => { error.hidden = true; });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      let name;
+      try {
+        name = api.validateWorldName(input.value);
+      } catch (err) {
+        showError(err.message);
+        input.focus();
+        return;
+      }
+      const items = (ui.state && ui.state.worlds && Array.isArray(ui.state.worlds.items)) ? ui.state.worlds.items : [];
+      if (items.some((world) => String(world.name || '').toLowerCase() === name.toLowerCase())) {
+        showError('Ya existe un mundo con ese nombre.');
+        input.focus();
+        return;
+      }
+      if (items.length >= 24) {
+        showError('Se alcanzó el máximo de 24 mundos.');
+        input.focus();
+        return;
+      }
+      closeModal();
+      runWorldCreateFlow(name);
+    });
+  }
+
+  function openSwitchWorldConfirm(worldId) {
+    if (!ui.state || ui.state.server.state !== 'online') return;
+    const worlds = ui.state.worlds || { activeId: null, items: [] };
+    const target = (worlds.items || []).find((world) => world.id === worldId);
+    if (!target) return;
+    if (worlds.activeId === worldId) {
+      showToast('Ese mundo ya está activo.', 'info');
+      return;
+    }
+    const activeName = getActiveWorldName(ui.state);
+    const safeTarget = escapeHtml(target.name);
+    const safeActive = escapeHtml(activeName);
+    openConfirm({
+      tone: 'warn',
+      iconName: 'layers',
+      title: `¿Activar «${target.name}»?`,
+      message: `Se guardará el mundo actual <strong>${safeActive}</strong>, se detendrá el servidor y se iniciará con <strong>${safeTarget}</strong>. Los jugadores conectados serán desconectados y podrán volver en unos segundos.`,
+      confirmText: 'Activar mundo',
+      cancelText: 'Cancelar',
+      onConfirm: () => runWorldSwitchFlow({ id: target.id, name: target.name }),
     });
   }
 
@@ -665,7 +859,7 @@
     const diff = DIFF_META[s.world.difficulty] || DIFF_META.normal;
     const aria = `Mundo de Minecraft: ${time.label}, ${weather.label}, ${worldDateLabel(s)}`;
     const caption = variant === 'world'
-      ? `Mundo «${s.world.name}» · ${time.label}`
+      ? `Mundo «${getActiveWorldName(s)}» · ${time.label}`
       : `${time.label} en ${s.server.name}`;
 
     return `
@@ -1161,6 +1355,84 @@
   }
 
   /* ------------------------------------------------------------------------
+     Vista: Mundos (varios mundos: crear y alternar)
+     ------------------------------------------------------------------------ */
+  function renderWorlds(s) {
+    const online = s.server.state === 'online';
+    const disabled = online ? '' : 'disabled';
+    const worlds = (s && s.worlds) || { activeId: null, items: [] };
+    const items = Array.isArray(worlds.items) ? worlds.items : [];
+    const active = items.find((w) => w.id === worlds.activeId) || null;
+    const ordered = items.slice().sort((a, b) => Number(b.id === worlds.activeId) - Number(a.id === worlds.activeId));
+    const time = TIME_META[s.world.time] || TIME_META.day;
+    const weather = WEATHER_META[s.world.weather] || WEATHER_META.clear;
+    const diff = DIFF_META[s.world.difficulty] || DIFF_META.normal;
+
+    const cards = ordered.map((world) => {
+      const isActive = world.id === worlds.activeId;
+      const createdText = world.createdAt ? `Creado el ${escapeHtml(formatWorldDate(world.createdAt))}` : 'Mundo original';
+      return `
+        <article class="card world-card${isActive ? ' is-active' : ''}">
+          <div class="world-card-top">
+            <div class="world-icon${isActive ? ' is-active' : ''}">${icon('globe')}</div>
+            <div class="world-card-badges">
+              ${isActive
+                ? `<span class="mini-pill tone-green"><span class="badge-dot"></span> Activo</span>`
+                : `<span class="mini-pill tone-neutral">${icon('save')} Guardado</span>`}
+            </div>
+          </div>
+          <div class="world-card-body">
+            <h3 class="world-name">${escapeHtml(world.name)}</h3>
+            <p class="world-meta">${icon('clock')} <span>${createdText}</span></p>
+            ${isActive
+              ? `<div class="world-detail-chips">
+                  <span class="chip">${icon(time.icon)} <span data-live="world-date">${escapeHtml(worldDateLabel(s))}</span></span>
+                  <span class="chip">${icon(diff.icon)} ${diff.label}</span>
+                  <span class="chip">${icon(weather.icon)} ${weather.label}</span>
+                </div>`
+              : `<p class="world-note">${icon('layers')} <span>Guardado en el almacén de mundos. Actívalo para jugar en él.</span></p>`}
+          </div>
+          <div class="world-card-foot">
+            ${isActive
+              ? `<button type="button" class="btn btn-ghost world-active-btn" disabled>${icon('check')} Mundo activo</button>`
+              : `<button type="button" class="btn btn-gold" data-action="switch-world" data-world-id="${escapeHtml(world.id)}" ${disabled}>${icon('rotate')} Activar mundo</button>`}
+          </div>
+        </article>`;
+    }).join('');
+
+    const createTile = `
+      <button type="button" class="card world-create-tile" data-action="open-create-world" ${disabled}>
+        <span class="world-create-icon">${icon('plus')}</span>
+        <strong>Crear mundo nuevo</strong>
+        <small>Se generará un mundo nuevo con semilla aleatoria.</small>
+      </button>`;
+
+    return `
+      <section class="card worlds-banner">
+        <div class="worlds-banner-text">
+          <div class="hero-eyebrow">
+            <span class="pulse-dot"></span>
+            <span>Biblioteca de mundos</span>
+          </div>
+          <h2>Tus mundos, bajo control</h2>
+          <p class="hero-sub">Solo un mundo está activo a la vez. Al activar o crear otro, el servidor guarda el mundo actual, se detiene y vuelve a arrancar con el mundo elegido. Los jugadores se reconectan al terminar.</p>
+          <div class="worlds-banner-actions">
+            <button type="button" class="btn btn-primary" data-action="open-create-world" ${disabled}>${icon('plus')} Crear mundo</button>
+            <span class="chip">${icon('layers')} ${items.length} ${items.length === 1 ? 'mundo' : 'mundos'}</span>
+            <span class="chip green">${icon('globe')} Activo: ${escapeHtml(active ? active.name : '—')}</span>
+          </div>
+        </div>
+      </section>
+
+      <div class="worlds-grid">${cards}${createTile}</div>
+
+      <p class="worlds-footnote">
+        ${icon('info')}
+        <span>Los mundos se guardan dentro de la carpeta de datos de Minecraft, en <code>bloque-central/worlds</code>. Los mods, plugins y la configuración son globales del servidor; al alternar solo cambian las carpetas del mundo. Crear o activar un mundo reinicia el servidor.</span>
+      </p>`;
+  }
+
+  /* ------------------------------------------------------------------------
      Vista: Consola
      ------------------------------------------------------------------------ */
   function renderConsole(s) {
@@ -1205,6 +1477,7 @@
     overview: renderOverview,
     players: renderPlayers,
     world: renderWorld,
+    worlds: renderWorlds,
     console: renderConsole,
   };
 
@@ -1628,6 +1901,12 @@
         break;
       case 'open-announce':
         openAnnounceModal();
+        break;
+      case 'open-create-world':
+        openCreateWorldModal();
+        break;
+      case 'switch-world':
+        openSwitchWorldConfirm(target.dataset.worldId);
         break;
       case 'cmd-chip':
         executeConsole(target.dataset.cmd);

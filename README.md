@@ -9,6 +9,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 - **Resumen**: estado del servidor, uptime, RAM/CPU, TPS (en Paper/Spigot; en Forge se muestra sin datos), jugadores conectados, escena CSS animada del mundo (día/mediodía/noche/medianoche y despejado/lluvia/tormenta), cambio rápido Día/Noche, dificultad, guardar mundo, anunciar y actividad reciente.
 - **Jugadores**: lista de conectados, administradores OP (dar OP por nombre o quitar con confirmación) y lista blanca (activar/desactivar, añadir y quitar).
 - **Mundo**: hora del mundo (`time set`), clima (`weather`) y dificultad (`difficulty`) con descripciones.
+- **Mundos**: biblioteca de mundos guardados: crear mundos nuevos (semilla aleatoria) y alternar entre ellos; el servidor guarda el mundo actual, se reinicia con el elegido y los jugadores se reconectan.
 - **Consola**: salida en vivo con los logs reales del contenedor y ejecución de comandos con **allowlist**: `list`, `tps`, `save-all`, `time set …`, `difficulty …`, `weather …`, `say …`, `op …`, `deop …`, `whitelist …`. Comandos como `stop` se rechazan.
 - **Reiniciar**: confirmación, modal con progreso (`save-all` → `stop` → Docker levanta de nuevo el contenedor → espera a que RCON responda) y reconexión de jugadores.
 - **Modo demo local**: si abres `bloque-central/app/static/index.html` como archivo, el panel funciona con datos simulados y sin backend.
@@ -46,6 +47,7 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 | `container_name` | `mc-server` | Nombre del contenedor Docker de Minecraft |
 | `server_address` | `homeassistant.local:25565` | Dirección que el panel muestra y copia con el botón de copiar. Solo es informativa; cámbiala por tu IP/hostname real (por ejemplo `192.168.1.100:25565`) |
 | `max_log_lines` | `220` | Máximo de líneas de log que se muestran en la consola (50–600) |
+| `data_dir` | `/share/servidor` | Carpeta de datos de Minecraft tal como la ve el add-on (el add-on monta `/share`). Solo se usa para la gestión de varios mundos |
 
 ## Qué hace en modo real
 
@@ -59,6 +61,17 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 - **Consola y actividad**: se leen los logs del contenedor y se filtran las líneas internas de RCON.
 - **Reinicio**: `save-all` → `stop` por RCON → espera a que Docker relance el contenedor (tiene `restart=unless-stopped`; si no lo hace, el add-on llama a iniciar) → espera a que RCON responda.
 - **Comandos**: se ejecutan por RCON con una allowlist validada en el backend; el panel nunca ejecuta una consola arbitraria.
+
+## Varios mundos
+
+La pestaña **Mundos** del panel permite tener varios mundos guardados en el mismo servidor y alternar entre ellos:
+
+- **Crear mundo**: pide un nombre (2–32 caracteres). El servidor guarda el mundo actual, se detiene y arranca con un mundo nuevo generado con semilla aleatoria (con la dificultad y configuración actuales). Tarda más que un reinicio normal porque hay que generar el mundo.
+- **Activar mundo**: guarda el mundo actual en el almacén, coloca el mundo elegido como activo, reinicia el servidor y espera a que RCON responda. Los jugadores conectados se desconectan y pueden volver al terminar.
+- **Dónde se guarda**: el add-on monta `/share` (mapa `share` en `config.yaml`) y accede a la carpeta de datos de Minecraft (`data_dir`, por defecto `/share/servidor`, que corresponde al `/data` del contenedor `mc-server`). El mundo activo vive en las carpetas normales (`world`, `world_nether`, `world_the_end` para Paper; `world` para Forge); los mundos guardados viven en `bloque-central/worlds/<id>/` y la lista en `bloque-central/worlds.json`.
+- **Cómo alterna**: no cambia `level-name` ni `server.properties`; mueve las carpetas del mundo (renombrado dentro del mismo sistema de archivos, instantáneo). Para que Docker no arranque el servidor mientras se mueven las carpetas, el backend pausa temporalmente la política de reinicio del contenedor (`unless-stopped` → `no`), detiene el servidor con `save-all` + `stop`, mueve las carpetas, restaura la política y vuelve a iniciar el contenedor. Si algo falla, intenta restaurar el mundo anterior y deja el servidor en marcha.
+- **Límites**: hasta 24 mundos. Solo hay un mundo activo a la vez. No hay botón para borrar mundos (se pueden borrar a mano las carpetas del almacén).
+- **Importante**: los mods, plugins, configuraciones y ajustes del servidor son globales; al alternar solo cambian las carpetas del mundo. Los mundos nuevos se crean con la configuración actual (dificultad, modo de juego, etc.). Haz copia de seguridad antes de cambiar de motor o de versión.
 
 ## Compatibilidad con Forge / NeoForge
 
@@ -78,6 +91,7 @@ Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true
 
 - El add-on usa **ingress**: se abre dentro de Home Assistant con la autenticación de HA y **no publica ningún puerto** en la red local ni en internet.
 - `docker_api: true` requiere desactivar el **Modo protección** del add-on. El add-on es local y de código abierto; revísalo antes de instalarlo.
+- Para la gestión de varios mundos, el add-on monta `/share` con lectura y escritura (`map: share`) y accede a la carpeta de datos de Minecraft (`data_dir`). No expone esa carpeta por red; solo la usa internamente para mover las carpetas de los mundos.
 - No se imprime ni se expone la contraseña de RCON: los comandos se ejecutan con `rcon-cli` dentro del contenedor de Minecraft.
 - La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
 

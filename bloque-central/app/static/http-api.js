@@ -7,6 +7,8 @@
        GET  api/state
        POST api/action   { type, ... }
        POST api/restart
+       POST api/worlds/create
+       POST api/worlds/switch
    Al servirse dentro del add-on (ingress), las rutas relativas funcionan sin
    saber el token ni el prefijo del ingress.
    ========================================================================== */
@@ -20,6 +22,22 @@
     { key: 'stop', label: 'Deteniendo servidor', detail: 'stop limpio por RCON' },
     { key: 'start', label: 'Iniciando contenedor', detail: 'Docker levanta mc-server otra vez' },
     { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando salud del servidor' },
+  ];
+
+  const WORLD_SWITCH_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'park', label: 'Guardando mundo actual', detail: 'Moviendo sus carpetas al almacén' },
+    { key: 'activate', label: 'Activando mundo destino', detail: 'Colocando sus carpetas en su sitio' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando que RCON responda' },
+  ];
+
+  const WORLD_CREATE_STEPS = [
+    { key: 'save', label: 'Guardando y deteniendo el servidor', detail: 'save-all y stop por RCON' },
+    { key: 'park', label: 'Guardando mundo actual', detail: 'Moviendo sus carpetas al almacén' },
+    { key: 'create', label: 'Preparando mundo nuevo', detail: 'Se generará con semilla aleatoria al arrancar' },
+    { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
+    { key: 'wait', label: 'Esperando conexión', detail: 'Generando el mundo y comprobando RCON' },
   ];
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -116,6 +134,15 @@
         done: Boolean(meta.restart.done),
         error: meta.restart.error || null,
       } : null;
+      const worldOp = meta.worldOp ? {
+        active: Boolean(meta.worldOp.active),
+        type: meta.worldOp.type || '',
+        step: meta.worldOp.step,
+        done: Boolean(meta.worldOp.done),
+        error: meta.worldOp.error || null,
+        targetId: meta.worldOp.targetId || '',
+      } : null;
+      const worlds = s.worlds || {};
 
       return JSON.stringify({
         server: {
@@ -138,12 +165,17 @@
         players: (s.players || []).map((p) => p.name),
         ops: s.ops || [],
         whitelist: s.whitelist || {},
+        worlds: {
+          activeId: worlds.activeId || null,
+          items: (worlds.items || []).map((w) => `${w.id}|${w.name}|${w.createdAt || ''}|${w.lastPlayedAt || ''}`),
+        },
         logs: (s.logs || []).map((l) => `${l.ts}|${l.level}|${l.text}`),
         meta: {
           demo: meta.demo,
           container: meta.container || '',
           error: meta.error || null,
           restart,
+          worldOp,
         },
       });
     }
@@ -212,6 +244,18 @@
       return name;
     }
 
+    validateWorldName(raw) {
+      const name = String(raw ?? '').replace(/\s+/g, ' ').trim();
+      if (!name) throw new Error('Escribe un nombre para el mundo.');
+      if (name.length < 2 || name.length > 32) {
+        throw new Error('El nombre del mundo debe tener entre 2 y 32 caracteres.');
+      }
+      if (!/^[\p{L}\p{N}_ -]{2,32}$/u.test(name)) {
+        throw new Error('Nombre inválido: usa letras, números, espacios, guion o guion bajo (2 a 32 caracteres).');
+      }
+      return name;
+    }
+
     isOp(name) {
       const needle = String(name ?? '').toLowerCase();
       const ops = (this._state && this._state.ops) || [];
@@ -265,6 +309,61 @@
       }
       const data = await this._action({ type: 'run_command', command });
       return (data && data.result) || { ok: true };
+    }
+
+    async _runWorldOp(endpoint, payload, steps, onStep) {
+      const notify = (payloadStep) => {
+        try { onStep?.(payloadStep); } catch (err) { console.error('[http-api] onStep error:', err); }
+      };
+
+      const data = await this._request(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+      if (data && data.state) this._applyState(data.state, true);
+
+      // El backend puede tardar hasta 420 s en crear un mundo con mods (más margen).
+      const deadline = Date.now() + 480000;
+      let lastStep = -1;
+      let networkFailures = 0;
+
+      while (Date.now() < deadline) {
+        const state = this._state;
+        const op = state && state.meta ? state.meta.worldOp : null;
+        if (op) {
+          if (op.error) throw new Error(op.error);
+          if (op.active) {
+            const index = Number.isFinite(Number(op.step)) ? Number(op.step) : 0;
+            if (index !== lastStep) {
+              lastStep = index;
+              notify({ index, steps, done: false });
+            }
+          } else if (op.done) {
+            try { await this._refresh(true); } catch (_) { /* usamos el último estado */ }
+            notify({ index: steps.length, steps, done: true });
+            return true;
+          }
+        }
+
+        await sleep(400);
+        try {
+          await this._refresh(false);
+          networkFailures = 0;
+        } catch (_) {
+          networkFailures += 1;
+          if (networkFailures > 40) {
+            throw new Error('Se perdió la conexión con el panel durante la operación de mundos.');
+          }
+        }
+      }
+
+      throw new Error('La operación de mundos tardó demasiado. Revisa la consola del servidor.');
+    }
+
+    async createWorld(rawName, onStep) {
+      const name = this.validateWorldName(rawName);
+      return this._runWorldOp('worlds/create', { name }, WORLD_CREATE_STEPS, onStep);
+    }
+
+    async switchWorld(worldId, onStep) {
+      return this._runWorldOp('worlds/switch', { id: String(worldId ?? '') }, WORLD_SWITCH_STEPS, onStep);
     }
 
     async restartServer(onStep) {
