@@ -16,6 +16,7 @@ import copy
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import math
 import mimetypes
@@ -30,6 +31,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import zipfile
 import urllib.request
 from collections import deque
 from datetime import datetime, timezone
@@ -37,7 +39,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.13.3"
+APP_VERSION = "0.14.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -79,6 +81,26 @@ MAINTENANCE_MEMORY_BYTES = 48 * 1024 * 1024
 MAINTENANCE_DEFAULT_MESSAGE1 = "§c§lMANTENIMIENTO"
 MAINTENANCE_DEFAULT_MESSAGE2 = "§7Entra y te llevamos al mundo de espera"
 MAINTENANCE_DEFAULT_OFFLINE = "§cEl mundo de espera no está disponible ahora mismo.\n§7Inténtalo de nuevo en unos segundos."
+SOFT_MAX_DELAY_SECONDS = 300.0
+DATAPACK_MAX_BYTES = 30 * 1024 * 1024
+DATAPACK_MAX_BODY_BYTES = 42 * 1024 * 1024
+DATAPACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}\.zip$", re.I)
+DATAPACK_ERROR_PATTERNS = (
+    re.compile(r"(failed to load|couldn't load|could not load|error loading|failed to parse|couldn't parse|invalid).{0,80}data ?pack", re.I),
+    re.compile(r"data ?pack.{0,80}(failed|error|invalid|couldn't|could not|exception)", re.I),
+    re.compile(r"pack\.mcmeta", re.I),
+    re.compile(r"failed to load pack", re.I),
+    re.compile(r"error reading pack", re.I),
+)
+MOD_ERROR_PATTERNS = (
+    re.compile(r"ModLoadingException", re.I),
+    re.compile(r"Failed to load mod", re.I),
+    re.compile(r"Mod .{0,80}(failed to load|encountered an error)", re.I),
+    re.compile(r"Missing or unsupported mandatory dependencies", re.I),
+    re.compile(r"Mod file .{0,80} is missing", re.I),
+    re.compile(r"Unable to load mod", re.I),
+    re.compile(r"FML encountered an error", re.I),
+)
 # --- Multiinstancia + watchdog de RAM ---
 MEMINFO_PATH = os.environ.get("BLOQUE_MEMINFO_PATH", "/proc/meminfo")
 INSTANCE_CONTAINER_PREFIX = "bc-secondary-"
@@ -1157,7 +1179,7 @@ def normalize_delay_seconds(raw, default=SOFT_DEFAULT_DELAY) -> float:
         value = float(raw if raw is not None and raw != "" else default)
     except (TypeError, ValueError):
         value = default
-    return round(max(0.0, min(60.0, value)), 1)
+    return round(max(0.0, min(SOFT_MAX_DELAY_SECONDS, value)), 1)
 
 
 def normalize_transfer_host(raw) -> str:
@@ -1848,6 +1870,7 @@ class MinecraftBridge:
         self._soft_op = None
         self._maintenance_prefs = self._default_maintenance_prefs()
         self._addon_image_ref = None
+        self._last_health_check = None
 
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
@@ -1962,6 +1985,7 @@ class MinecraftBridge:
             "panel": self._compose_panel_access_locked(),
             "instances": self._compose_instances_locked(),
             "soft": copy.deepcopy(self._soft_state),
+            "healthCheck": copy.deepcopy(self._last_health_check),
             "ram": copy.deepcopy(self._ram_state),
             "watchdog": self._compose_watchdog_state_locked(),
             "logs": [dict(item) for item in logs],
@@ -4425,6 +4449,166 @@ class MinecraftBridge:
             self._watchdog_alert = None
         return {}
 
+    # ----------------------------- datapacks ------------------------------
+    def _datapacks_world_options(self) -> list[dict]:
+        with self._state_lock:
+            active_id = self._worlds_active_id
+            items = copy.deepcopy(self._worlds_items)
+        active = next((w for w in items if w.get("id") == active_id), None)
+        active_name = (active.get("name") if active else None) or "Mundo principal"
+        options = [{"id": active_id, "name": active_name, "active": True}]
+        for item in items:
+            if item.get("id") != active_id:
+                options.append({"id": item.get("id"), "name": item.get("name") or item.get("id"), "active": False})
+        return options
+
+    def _resolve_world_datapack_dir(self, raw_world_id=None):
+        with self._state_lock:
+            active_id = self._worlds_active_id
+            items = copy.deepcopy(self._worlds_items)
+        active = next((w for w in items if w.get("id") == active_id), None)
+        active_name = (active.get("name") if active else None) or "Mundo principal"
+        level = self._safe_level_name()
+        world_id = str(raw_world_id if raw_world_id is not None else "").strip() or active_id
+        if world_id == active_id:
+            world_root = os.path.join(self.data_dir, level)
+            world_name = active_name
+            is_active = True
+        else:
+            item = next((w for w in items if w.get("id") == world_id), None)
+            if item is None:
+                raise ActionError("El mundo seleccionado no existe.", 404)
+            world_root = os.path.join(self._worlds_storage_root(), world_id, level)
+            world_name = item.get("name") or world_id
+            is_active = False
+        return world_id, world_name, os.path.join(world_root, "datapacks"), is_active
+
+    def _datapack_entries(self, datapacks_dir: str) -> list[dict]:
+        entries = []
+        if not os.path.isdir(datapacks_dir):
+            return entries
+        try:
+            names = sorted(os.listdir(datapacks_dir), key=lambda value: value.lower())
+        except OSError:
+            return entries
+        for name in names:
+            if name.startswith("."):
+                continue
+            full = os.path.join(datapacks_dir, name)
+            if os.path.isdir(full):
+                total = 0
+                for base, _dirs, files in os.walk(full):
+                    for filename in files:
+                        try:
+                            total += os.path.getsize(os.path.join(base, filename))
+                        except OSError:
+                            pass
+                entries.append({"name": name, "type": "folder", "sizeBytes": total})
+            elif name.lower().endswith(".zip"):
+                try:
+                    size = os.path.getsize(full)
+                except OSError:
+                    size = 0
+                entries.append({"name": name, "type": "zip", "sizeBytes": size})
+        return entries
+
+    def list_datapacks(self, raw_world_id=None) -> dict:
+        with self._state_lock:
+            active_world = bool(not raw_world_id or str(raw_world_id).strip() == self._worlds_active_id)
+        world_id, _world_name, datapacks_dir, is_active = self._resolve_world_datapack_dir(raw_world_id)
+        return {
+            "worldId": world_id,
+            "activeWorld": is_active,
+            "worlds": self._datapacks_world_options(),
+            "datapacks": self._datapack_entries(datapacks_dir),
+        }
+
+    def upload_datapack(self, raw_world_id, raw_filename, raw_base64, overwrite: bool = False) -> dict:
+        world_id, world_name, datapacks_dir, is_active = self._resolve_world_datapack_dir(raw_world_id)
+        filename = str(raw_filename or "").strip()
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or not DATAPACK_NAME_RE.match(filename)
+        ):
+            raise ActionError(
+                "Nombre de datapack inválido. Usa un archivo .zip sin rutas (letras, números, espacios, guion o guion bajo).",
+                400,
+            )
+        encoded = str(raw_base64 or "").strip()
+        if encoded.startswith("data:") and "," in encoded:
+            encoded = encoded.split(",", 1)[1]
+        if not encoded:
+            raise ActionError("No se recibió el archivo del datapack.", 400)
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except Exception:
+            raise ActionError("El archivo del datapack no es base64 válido.", 400)
+        if not data:
+            raise ActionError("El archivo del datapack está vacío.", 400)
+        if len(data) > DATAPACK_MAX_BYTES:
+            raise ActionError(
+                f"El datapack supera el máximo permitido de {DATAPACK_MAX_BYTES // (1024 * 1024)} MB.",
+                413,
+            )
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                names = archive.namelist()
+                if "pack.mcmeta" not in names:
+                    raise ActionError(
+                        "El archivo no parece un datapack válido: falta pack.mcmeta en la raíz del ZIP.",
+                        400,
+                    )
+                meta_text = archive.read("pack.mcmeta").decode("utf-8", "replace")
+                try:
+                    meta = json.loads(meta_text)
+                except Exception:
+                    raise ActionError("pack.mcmeta no contiene JSON válido.", 400)
+                if not isinstance(meta, dict) or not isinstance(meta.get("pack"), dict):
+                    raise ActionError("pack.mcmeta no tiene el formato de datapack esperado.", 400)
+        except zipfile.BadZipFile:
+            raise ActionError("El archivo no es un ZIP válido.", 400)
+        dest = os.path.join(datapacks_dir, filename)
+        if os.path.exists(dest) and not overwrite:
+            raise ActionError(f"Ya existe un datapack llamado «{filename}». Bórralo primero o usa otro nombre.", 409)
+        try:
+            os.makedirs(datapacks_dir, exist_ok=True)
+            tmp = dest + ".tmp"
+            with open(tmp, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp, dest)
+        except OSError as exc:
+            raise ActionError(f"No se pudo guardar el datapack: {exc}", 500) from exc
+        self._add_action_log("info", f"Datapack «{filename}» subido al mundo «{world_name}».")
+        return {
+            "worldId": world_id,
+            "name": filename,
+            "needsRestart": is_active,
+            "datapacks": self._datapack_entries(datapacks_dir),
+        }
+
+    def delete_datapack(self, raw_world_id, raw_name) -> dict:
+        world_id, world_name, datapacks_dir, is_active = self._resolve_world_datapack_dir(raw_world_id)
+        name = str(raw_name or "").strip()
+        if not name or "/" in name or "\\" in name or name in (".", "..") or name.startswith("."):
+            raise ActionError("Nombre de datapack inválido.", 400)
+        target = os.path.join(datapacks_dir, name)
+        if not os.path.exists(target):
+            raise ActionError("El datapack no existe.", 404)
+        try:
+            self._remove_path(target)
+        except OSError as exc:
+            raise ActionError(f"No se pudo eliminar el datapack: {exc}", 500) from exc
+        self._add_action_log("info", f"Datapack «{name}» eliminado del mundo «{world_name}».")
+        return {
+            "worldId": world_id,
+            "name": name,
+            "needsRestart": is_active,
+            "datapacks": self._datapack_entries(datapacks_dir),
+        }
+
     # ----------------------------- apagado suave + barra de jefe ----------
     def _default_soft_state(self) -> dict:
         return {
@@ -5368,6 +5552,396 @@ class MinecraftBridge:
             except Exception:
                 pass
 
+    # ----------------------------- reinicio seguro ------------------------
+    def run_startup_health_check(self, started_at_iso: str) -> dict:
+        """Comprueba mods y datapacks del servidor principal tras un reinicio."""
+        errors = []
+        _world_id, _world_name, datapacks_dir, _is_active = self._resolve_world_datapack_dir(None)
+        datapack_names = [entry["name"] for entry in self._datapack_entries(datapacks_dir)]
+
+        recent_texts = []
+        try:
+            raw_logs = self.docker.logs(self.container, tail=1200)
+            parsed = parse_docker_log_lines(raw_logs)
+            for entry in parsed:
+                ts = str(entry.get("ts") or "")
+                if started_at_iso and ts and ts < started_at_iso:
+                    continue
+                recent_texts.append(str(entry.get("text") or ""))
+        except DockerError:
+            pass
+
+        for text in recent_texts:
+            if any(pattern.search(text) for pattern in DATAPACK_ERROR_PATTERNS):
+                errors.append(f"Datapack: {text[:220]}")
+            elif any(pattern.search(text) for pattern in MOD_ERROR_PATTERNS):
+                errors.append(f"Mod: {text[:220]}")
+
+        if datapack_names:
+            listed = self._rcon_safe("datapack list", timeout=8.0)
+            if listed is None:
+                errors.append("No se pudo comprobar la lista de datapacks por RCON.")
+            else:
+                clean_list = strip_ansi(listed)
+                lowered = clean_list.lower()
+                if "unknown or incomplete command" not in lowered and "unknown command" not in lowered:
+                    for name in datapack_names:
+                        if name not in clean_list:
+                            errors.append(f"Datapack no instalado/cargado: {name}")
+
+        if self._rcon_safe("list", timeout=5.0) is None:
+            errors.append("El servidor no respondió por RCON tras el reinicio.")
+
+        mods_count = 0
+        try:
+            mods_dir = os.path.join(self.data_dir, "mods")
+            if os.path.isdir(mods_dir):
+                mods_count = len([name for name in os.listdir(mods_dir) if name.lower().endswith(".jar")])
+        except OSError:
+            pass
+
+        deduped = list(dict.fromkeys(errors))[:10]
+        report = {
+            "ok": not deduped,
+            "errors": deduped,
+            "datapacks": datapack_names,
+            "modsCount": mods_count,
+            "checkedAt": utc_now_iso(),
+            "startedAt": started_at_iso,
+        }
+        with self._state_lock:
+            self._last_health_check = report
+        return report
+
+    def start_safe_restart(
+        self,
+        raw_destination_id,
+        raw_bossbar_text=None,
+        raw_color=None,
+        raw_host=None,
+        raw_port=None,
+        raw_delay=None,
+    ) -> None:
+        destination_id = str(raw_destination_id if raw_destination_id is not None else "").strip()
+        with self._action_lock:
+            with self._state_lock:
+                if self._soft_op and self._soft_op.get("active"):
+                    raise ActionError("Ya hay un apagado suave, un reinicio seguro o una devolución en curso.", 409)
+                if self._soft_state.get("active"):
+                    raise ActionError("Hay un apagado suave activo. Devuelve primero a los jugadores al mundo original.", 409)
+                if self._restart and self._restart.get("active"):
+                    raise ActionError("Hay un reinicio en curso. Espera a que termine.", 409)
+                if self._world_op and self._world_op.get("active"):
+                    raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
+                if self._profile_op and self._profile_op.get("active"):
+                    raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
+                if self._server_cache.get("state") != "online":
+                    raise ActionError("El servidor principal no está en línea en este momento.", 409)
+                primary_port = int(self._primary_port or MINECRAFT_PORT)
+            with self._instances_lock:
+                defn = next((copy.deepcopy(d) for d in self._instances_items if d.get("id") == destination_id), None)
+            if defn is None:
+                raise ActionError("La instancia destino no existe.", 404)
+            label = defn.get("worldName") or defn.get("name") or defn["id"]
+            default_text = f"Reinicio del servidor: te llevamos a «{label}» mientras se aplican los cambios…"
+            text = normalize_bossbar_text(raw_bossbar_text, default=default_text)
+            color = normalize_bossbar_color(raw_color)
+            delay = normalize_delay_seconds(raw_delay, SOFT_DEFAULT_DELAY)
+            fallback_target = self._target_from_tunnel_for_port(defn["port"]) or self._target_from_lan(defn["port"])
+            has_host = raw_host is not None and str(raw_host).strip() != ""
+            has_port = raw_port is not None and str(raw_port).strip() != ""
+            if has_host or has_port:
+                host = normalize_transfer_host(raw_host) if has_host else normalize_transfer_host(fallback_target["host"])
+                port = normalize_transfer_port(raw_port, fallback_target["port"]) if has_port else normalize_transfer_port(None, fallback_target["port"])
+                target = {"host": host, "port": port, "source": "manual", "tunnel": None}
+            else:
+                target = fallback_target
+            primary_target = self._target_from_tunnel_for_port(primary_port) or self._target_from_lan(primary_port)
+            old_policy = self._get_restart_policy() or "unless-stopped"
+            with self._state_lock:
+                maintenance_prefs = copy.deepcopy(self._maintenance_prefs)
+                self._soft_op = {
+                    "active": True,
+                    "type": "restart",
+                    "step": 0,
+                    "done": False,
+                    "error": None,
+                    "message": "Preparando el reinicio seguro…",
+                    "destinationId": destination_id,
+                    "destinationName": label,
+                }
+            self._add_action_log(
+                "warn",
+                f"Reinicio seguro solicitado: los jugadores esperarán en «{label}» ({target['host']}:{target['port']}) mientras se comprueban mods y datapacks.",
+            )
+            threading.Thread(
+                target=self._safe_restart_worker,
+                args=(defn, target, primary_target, text, color, delay, old_policy, maintenance_prefs),
+                name="mc-safe-restart",
+                daemon=True,
+            ).start()
+
+    def _safe_restart_worker(self, defn, target, primary_target, text, color, delay, old_policy, maintenance_prefs) -> None:
+        step = 0
+        label = defn.get("worldName") or defn.get("name") or defn["id"]
+        cname = self._secondary_container_name(defn)
+        try:
+            # Paso 0: mundo de espera listo.
+            step = 0
+            if self._secondary_is_running(defn):
+                self._set_soft_step(step, f"Comprobando el mundo de espera «{label}»…")
+                self._ensure_secondary_accepts_transfers(defn)
+            else:
+                self._set_soft_step(step, f"Iniciando el mundo de espera «{label}»…")
+                self._start_secondary_container(defn)
+                if not self._wait_secondary_rcon_ready(cname, RCON_READY_TIMEOUT):
+                    raise RuntimeError(f"La instancia destino «{label}» no respondió por RCON.")
+                self._refresh_instances_runtime()
+                self._add_action_log("info", f"Instancia destino «{label}» iniciada y lista para recibir jugadores.")
+
+            # Paso 1: barra de jefe, cuenta atrás y transferencia al mundo de espera.
+            step = 1
+            self._set_soft_step(step, f"Avisando y transfiriendo jugadores a «{label}»…")
+            self._show_bossbar(self.container, text, color)
+            self._add_action_log("rcon", f"bossbar add {BOSSBAR_ID} {json.dumps({'text': text}, ensure_ascii=False)}")
+            if delay > 0:
+                self._soft_countdown(self.container, delay)
+            transfer_cmd = f"transfer {target['host']} {int(target['port'])} @a"
+            self._rcon_in(self.container, transfer_cmd, required=True)
+            self._add_action_log("rcon", transfer_cmd)
+            self._add_action_log("ok", f"Jugadores transferidos a «{label}» ({target['host']}:{target['port']}).")
+            self._hide_bossbar(self.container)
+            if self._stop_event.wait(2.0):
+                pass
+            try:
+                self._show_bossbar(cname, text, color)
+            except Exception:
+                pass
+
+            # Paso 2: guardar y detener el principal (sin reinicio automático mientras comprobamos).
+            step = 2
+            self._set_soft_step(step, "Guardando y deteniendo el servidor principal para aplicar los cambios…")
+            self._rcon_in(self.container, "save-all", timeout=12.0, required=False)
+            self._update_restart_policy("no")
+            self._add_action_log("rcon", "stop")
+            self._rcon_in(self.container, "stop", timeout=8.0, required=False)
+            if not self._wait_container_running(False, timeout=30.0):
+                try:
+                    self.docker.stop(self.container, timeout=15)
+                except DockerError:
+                    pass
+                if not self._wait_container_running(False, timeout=10.0):
+                    raise RuntimeError("El servidor principal no se detuvo a tiempo.")
+
+            # Paso 3: pasarela de mantenimiento y estado de apagado suave (para poder devolver a mano si falla).
+            step = 3
+            self._set_soft_step(step, "Activando el modo mantenimiento en la dirección original…")
+            self._start_maintenance_gateway(int(defn.get("port") or 0), maintenance_prefs)
+            now = utc_now_iso()
+            with self._state_lock:
+                self._soft_state = {
+                    **self._default_soft_state(),
+                    "active": True,
+                    "destinationId": defn["id"],
+                    "destinationName": label,
+                    "destinationPort": int(defn.get("port") or 0),
+                    "destinationHost": target["host"],
+                    "destinationTransferPort": int(target["port"]),
+                    "destinationSource": target.get("source"),
+                    "primaryName": self.container,
+                    "primaryTarget": copy.deepcopy(primary_target),
+                    "primaryOldPolicy": old_policy,
+                    "bossbarText": text,
+                    "bossbarColor": color,
+                    "startedAt": now,
+                }
+            self._persist_soft_state()
+
+            # Paso 4: drenar la pasarela (libera 25565 sin cortar conexiones) y arrancar el principal.
+            step = 4
+            self._set_soft_step(step, "Iniciando el servidor principal…")
+            drained = self._drain_maintenance_gateway(timeout=4.0)
+            if drained:
+                self._add_action_log(
+                    "info",
+                    "Pasarela de mantenimiento en drenaje: puerto original liberado; las conexiones existentes siguen activas.",
+                )
+            else:
+                self._add_action_log("warn", "La pasarela de mantenimiento no confirmó el drenaje; se detendrá para liberar el puerto.")
+                self._stop_maintenance_gateway(remove=True)
+            ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
+            self._update_restart_policy("no")
+            restart_started = utc_now_iso()
+            try:
+                self.docker.start(self.container)
+            except DockerError as exc:
+                raise RuntimeError(f"No se pudo iniciar el contenedor principal: {exc}") from exc
+            if not self._wait_container_running(True, timeout=35.0):
+                raise RuntimeError("El contenedor principal no volvió a iniciarse.")
+            if not self._wait_rcon_ready(RCON_READY_TIMEOUT):
+                raise RuntimeError("El servidor principal no respondió por RCON después de iniciar.")
+            self.refresh_state()
+            self._add_action_log("info", "Servidor principal iniciado. Comprobando mods y datapacks…")
+
+            # Paso 5: comprobar que mods y datapacks están instalados y sin errores.
+            step = 5
+            self._set_soft_step(step, "Comprobando que los mods y datapacks estén instalados y sin errores…")
+            if self._stop_event.wait(1.5):
+                pass
+            report = self.run_startup_health_check(restart_started)
+            if not report["ok"]:
+                summary = "; ".join(report["errors"][:3])
+                message = (
+                    f"El servidor principal arrancó con errores: {summary}. "
+                    f"Los jugadores siguen en «{label}» y la dirección original muestra el mantenimiento; "
+                    "revisa el Registro y pulsa «Devolver a todos» cuando lo corrijas."
+                )
+                self._update_restart_policy("no")
+                self._rcon_in(self.container, "stop", timeout=8.0, required=False)
+                if not self._wait_container_running(False, timeout=20.0):
+                    try:
+                        self.docker.stop(self.container, timeout=10)
+                    except DockerError:
+                        pass
+                self._stop_maintenance_gateway(remove=True)
+                gateway_error = None
+                try:
+                    self._start_maintenance_gateway(int(defn.get("port") or 0), maintenance_prefs)
+                except Exception as gw_exc:
+                    gateway_error = str(gw_exc)
+                    message += f" (No se pudo reactivar la pasarela de mantenimiento: {gw_exc})"
+                with self._state_lock:
+                    self._soft_op = {
+                        "active": False,
+                        "type": "restart",
+                        "step": 5,
+                        "done": True,
+                        "error": message,
+                        "message": message,
+                        "destinationId": defn["id"],
+                        "destinationName": label,
+                    }
+                self._add_action_log("error", f"Reinicio seguro detenido: {message}")
+                self.refresh_state()
+                self._refresh_instances_runtime()
+                return
+
+            # Paso 6: todo correcto; restaurar política y devolver a todos al mundo original.
+            step = 6
+            self._set_soft_step(step, "Todo correcto. Devolviendo a los jugadores al mundo original…")
+            self._update_restart_policy(old_policy)
+            if self._secondary_is_running(defn):
+                return_text = "Reinicio completado. Volviendo al mundo original…"
+                self._show_bossbar(cname, return_text, "green")
+                if self._stop_event.wait(2.0):
+                    pass
+                transfer_back = f"transfer {primary_target['host']} {int(primary_target['port'])} @a"
+                self._rcon_in(cname, transfer_back, required=True)
+                self._add_action_log("rcon", transfer_back)
+                self._add_action_log("ok", f"Jugadores devueltos al mundo original ({primary_target['host']}:{primary_target['port']}).")
+                self._hide_bossbar(cname)
+                if self._stop_event.wait(2.0):
+                    pass
+            else:
+                self._add_action_log("warn", "La instancia destino no está en ejecución; no había jugadores que devolver.")
+            self._stop_maintenance_gateway(remove=True)
+            now = utc_now_iso()
+            with self._state_lock:
+                self._soft_state = {
+                    **self._default_soft_state(),
+                    "active": False,
+                    "lastReturnAt": now,
+                    "lastDestinationId": defn["id"],
+                    "lastDestinationName": label,
+                }
+            self._persist_soft_state()
+            self.refresh_state()
+            self._refresh_instances_runtime()
+            with self._state_lock:
+                self._soft_op = {
+                    "active": False,
+                    "type": "restart",
+                    "step": 7,
+                    "done": True,
+                    "error": None,
+                    "message": "Reinicio seguro completado.",
+                    "destinationId": defn["id"],
+                    "destinationName": label,
+                }
+            self._add_action_log("ok", "Reinicio seguro completado: mods y datapacks comprobados sin errores y jugadores devueltos al mundo original.")
+        except Exception as exc:
+            message = str(exc) or "Error inesperado durante el reinicio seguro."
+            with self._state_lock:
+                soft_active = bool(self._soft_state.get("active"))
+            if soft_active:
+                # Mantener a los jugadores en el mundo de espera y la dirección original en mantenimiento.
+                try:
+                    self._update_restart_policy("no")
+                    self._rcon_in(self.container, "stop", timeout=8.0, required=False)
+                    if not self._wait_container_running(False, timeout=20.0):
+                        try:
+                            self.docker.stop(self.container, timeout=10)
+                        except DockerError:
+                            pass
+                except Exception:
+                    pass
+                self._stop_maintenance_gateway(remove=True)
+                try:
+                    self._start_maintenance_gateway(int(defn.get("port") or 0), maintenance_prefs)
+                except Exception as gw_exc:
+                    message += f" (No se pudo reactivar la pasarela de mantenimiento: {gw_exc})"
+                with self._state_lock:
+                    self._soft_op = {
+                        "active": False,
+                        "type": "restart",
+                        "step": step,
+                        "done": True,
+                        "error": message,
+                        "message": message,
+                        "destinationId": defn["id"],
+                        "destinationName": label,
+                    }
+                self._add_action_log("error", f"Reinicio seguro detenido: {message}")
+                try:
+                    self.refresh_state()
+                    self._refresh_instances_runtime()
+                except Exception:
+                    pass
+                return
+            try:
+                self._hide_bossbar(self.container)
+            except Exception:
+                pass
+            self._stop_maintenance_gateway(remove=True)
+            try:
+                inspect = self.docker.inspect(self.container)
+                primary_running = bool(((inspect.get("State") or {}).get("Running")))
+            except DockerError:
+                primary_running = False
+            if not primary_running:
+                try:
+                    self._update_restart_policy(old_policy)
+                    self.docker.start(self.container)
+                except Exception:
+                    pass
+            with self._state_lock:
+                self._soft_op = {
+                    "active": False,
+                    "type": "restart",
+                    "step": step,
+                    "done": True,
+                    "error": message,
+                    "message": message,
+                    "destinationId": defn["id"],
+                    "destinationName": label,
+                }
+            self._add_action_log("error", f"No se pudo completar el reinicio seguro: {message}")
+            try:
+                self.refresh_state()
+                self._refresh_instances_runtime()
+            except Exception:
+                pass
+
     def action_bossbar_announce(self, raw_message, raw_color=None) -> dict:
         text = normalize_bossbar_text(raw_message)
         color = normalize_bossbar_color(raw_color)
@@ -5754,12 +6328,12 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         except ActionError:
             return {}
 
-    def _read_json_body(self):
+    def _read_json_body(self, max_bytes: int = 65536):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
             length = 0
-        if length > 65536:
+        if length > max_bytes:
             raise ActionError("El cuerpo de la petición es demasiado grande.", 413)
         raw = self.rfile.read(length) if length > 0 else b""
         if not raw:
@@ -6052,10 +6626,24 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 p.get("message"),
                 p.get("color") or p.get("bossbarColor"),
             ),
+            "/api/soft/restart": lambda p: self.bridge.start_safe_restart(
+                p.get("destinationId"),
+                p.get("bossbarText"),
+                p.get("bossbarColor"),
+                p.get("destinationHost"),
+                p.get("destinationPort"),
+                p.get("delaySeconds"),
+            ),
+            "/api/datapacks/list": lambda p: self.bridge.list_datapacks(p.get("worldId")),
+            "/api/datapacks/upload": lambda p: self.bridge.upload_datapack(
+                p.get("worldId"), p.get("filename"), p.get("dataBase64"), bool(p.get("overwrite"))
+            ),
+            "/api/datapacks/delete": lambda p: self.bridge.delete_datapack(p.get("worldId"), p.get("name")),
         }
         if path in instance_routes or path in soft_routes:
             try:
-                payload = self._read_json_body()
+                max_bytes = DATAPACK_MAX_BODY_BYTES if path == "/api/datapacks/upload" else 65536
+                payload = self._read_json_body(max_bytes=max_bytes)
                 result = (instance_routes.get(path) or soft_routes[path])(payload)
                 self._send_json(200, {"ok": True, "state": self.bridge.get_state(), "result": result})
             except ActionError as exc:

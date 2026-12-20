@@ -18,7 +18,8 @@
        POST api/instances/estimate | create | start | stop | update | delete | sync
        POST api/instances/primary-memory
        POST api/watchdog/dismiss
-       POST api/soft/options | shutdown | return | bossbar
+       POST api/soft/options | shutdown | return | bossbar | maintenance | restart
+       POST api/datapacks/list | upload | delete
    Al servirse dentro del add-on (ingress), las rutas relativas funcionan sin
    saber el token ni el prefijo del ingress.
    ========================================================================== */
@@ -76,6 +77,16 @@
     { key: 'start', label: 'Iniciando el servidor principal', detail: 'Deteniendo mantenimiento, arrancando mc-server y esperando RCON' },
     { key: 'transfer', label: 'Avisando y devolviendo a todos', detail: 'Barra de jefe en el mundo destino y transferencia al mundo original' },
     { key: 'finish', label: 'Finalizando', detail: 'Servidor principal de vuelta en línea' },
+  ];
+
+  const SOFT_RESTART_STEPS = [
+    { key: 'prepare', label: 'Preparando el mundo de espera', detail: 'Iniciando la instancia y aceptando transferencias' },
+    { key: 'transfer', label: 'Avisando y transfiriendo jugadores', detail: 'Barra de jefe y paso al mundo de espera' },
+    { key: 'stop', label: 'Deteniendo el servidor principal', detail: 'Guardando el mundo para aplicar los cambios' },
+    { key: 'maintenance', label: 'Activando el modo mantenimiento', detail: 'La dirección original redirige al mundo de espera' },
+    { key: 'start', label: 'Iniciando el servidor principal', detail: 'Esperando a que RCON responda' },
+    { key: 'check', label: 'Comprobando mods y datapacks', detail: 'Verificando instalación y errores de carga' },
+    { key: 'return', label: 'Devolviendo a los jugadores', detail: 'Volviendo al mundo original si todo está correcto' },
   ];
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -279,6 +290,7 @@
       const panel = s.panel || {};
       const publicTunnel = panel.publicTunnel || null;
       const soft = s.soft || {};
+      const healthCheck = s.healthCheck || null;
 
       return JSON.stringify({
         server: {
@@ -332,6 +344,14 @@
           lastReturnAt: soft.lastReturnAt || null,
           lastDestinationName: soft.lastDestinationName || null,
         },
+        healthCheck: healthCheck ? {
+          ok: Boolean(healthCheck.ok),
+          checkedAt: healthCheck.checkedAt || null,
+          errors: healthCheck.errors || [],
+          datapacks: healthCheck.datapacks || [],
+          modsCount: healthCheck.modsCount || 0,
+        } : null,
+        healthCheckOk: healthCheck ? Boolean(healthCheck.ok) : null,
         panel: {
           publicPort: panel.publicPort === undefined ? null : panel.publicPort,
           publicTarget: panel.publicTarget || '',
@@ -656,7 +676,7 @@
       };
       const data = await this._request(endpoint, { method: 'POST', body: JSON.stringify(payload || {}) });
       if (data && data.state) this._applyState(data.state, true);
-      const deadline = Date.now() + 480000;
+      const deadline = Date.now() + 900000;
       let lastStep = -1;
       let networkFailures = 0;
       while (Date.now() < deadline) {
@@ -683,11 +703,11 @@
         } catch (_) {
           networkFailures += 1;
           if (networkFailures > 40) {
-            throw new Error('Se perdió la conexión con el panel durante el apagado suave.');
+            throw new Error('Se perdió la conexión con el panel durante la operación.');
           }
         }
       }
-      throw new Error('La operación de apagado suave tardó demasiado. Revisa la consola del servidor.');
+      throw new Error('La operación tardó demasiado. Revisa la consola del servidor.');
     }
 
     async startSoftShutdown(payload, onStep) {
@@ -696,6 +716,32 @@
 
     async startSoftReturn(payload, onStep) {
       return this._runSoftOp('soft/return', payload, SOFT_RETURN_STEPS, onStep);
+    }
+
+    async startSafeRestart(payload, onStep) {
+      return this._runSoftOp('soft/restart', payload, SOFT_RESTART_STEPS, onStep);
+    }
+
+    async listDatapacks(worldId) {
+      const payload = worldId ? { worldId: String(worldId) } : {};
+      const data = await this._request('datapacks/list', { method: 'POST', body: JSON.stringify(payload) });
+      return data ? data.result : null;
+    }
+
+    async uploadDatapack(worldId, filename, dataBase64) {
+      const data = await this._request('datapacks/upload', {
+        method: 'POST',
+        body: JSON.stringify({ worldId: String(worldId ?? ''), filename: String(filename ?? ''), dataBase64: String(dataBase64 ?? '') }),
+      });
+      return data ? data.result : null;
+    }
+
+    async deleteDatapack(worldId, name) {
+      const data = await this._request('datapacks/delete', {
+        method: 'POST',
+        body: JSON.stringify({ worldId: String(worldId ?? ''), name: String(name ?? '') }),
+      });
+      return data ? data.result : null;
     }
 
     async sendBossbar(message, color = 'yellow') {

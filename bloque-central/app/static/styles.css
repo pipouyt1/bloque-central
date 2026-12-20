@@ -3507,3 +3507,75 @@ code {
   font-size: .63rem;
   white-space: nowrap;
 }
+
+/* --------------------------------------------------------------------------
+   Datapacks y reinicio seguro
+   -------------------------------------------------------------------------- */
+.datapacks-upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0;
+}
+.datapacks-upload-row .form-hint { margin: 0; }
+.datapack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 10px 0 8px;
+}
+.datapack-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, .06);
+  background: rgba(0, 0, 0, .16);
+}
+.datapack-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .04);
+  color: var(--text-soft);
+}
+.datapack-icon .icon { width: 16px; height: 16px; }
+.datapack-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.datapack-info strong { color: #f0f8f1; font-size: .8rem; font-weight: 720; overflow-wrap: anywhere; }
+.datapack-info small { color: var(--muted); font-size: .68rem; }
+.datapack-del { flex: none; color: var(--muted); }
+.datapack-del:hover:not(:disabled) { background: rgba(240, 104, 92, .12); border-color: rgba(240, 104, 92, .28); color: #ffb1a9; }
+.datapack-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 18px 12px;
+  border-radius: 11px;
+  border: 1px dashed rgba(255, 255, 255, .1);
+  color: var(--muted);
+  font-size: .76rem;
+}
+.datapack-empty .icon { width: 16px; height: 16px; }
+.soft-health-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(240, 104, 92, .3);
+  background: rgba(240, 104, 92, .09);
+  color: #ffc4be;
+  font-size: .74rem;
+  line-height: 1.45;
+}
+.soft-health-error > .icon { width: 14px; height: 14px; margin-top: 2px; flex: none; }
+.modal-form .input optgroup { background: #131d17; color: #eef6f0; }

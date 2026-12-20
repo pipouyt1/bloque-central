@@ -65,6 +65,7 @@
     /** Reinicia el estado de la demo a su punto inicial. */
     reset() {
       nextLogId = 1;
+      this._datapacks = { principal: [], creativo: [], aventura: [] };
 
       this.state = {
         server: {
@@ -171,6 +172,7 @@
           message2: '§7Entra y te llevamos al mundo de espera',
           iconBase64: null,
         },
+        healthCheck: null,
         soft: {
           active: false,
           destinationId: null,
@@ -1096,6 +1098,126 @@
         maintenance: this.state.maintenance,
         gatewayRunning: Boolean(this.state.soft && this.state.soft.active),
         gatewayPort: 25565,
+      });
+    }
+
+    async startSafeRestart(payload = {}, onStep) {
+      this._assertOnline();
+      const destinationId = String(payload.destinationId || '');
+      const dest = this.state.instances.items.find((i) => i.id === destinationId);
+      if (!dest) throw new Error('La instancia destino no existe.');
+      const steps = [0, 1, 2, 3, 4, 5, 6];
+      for (const index of steps) {
+        onStep?.({ index, steps: null, done: false });
+        await delay(190);
+      }
+      const label = dest.worldName || dest.name;
+      const target = this._mockTransferTarget(dest.port) || { host: '192.168.1.100', port: dest.port };
+      const primaryTarget = this._mockTransferTarget(25565) || { host: '192.168.1.100', port: 25565 };
+      const text = String(payload.bossbarText || `Reinicio del servidor: te llevamos a «${label}» mientras se aplican los cambios…`).trim();
+      const color = String(payload.bossbarColor || 'yellow').toLowerCase();
+      dest.running = true;
+      dest.state = 'running';
+      dest.memUsageGb = 1.4;
+      this._log('info', `Instancia destino «${label}» iniciada y lista para recibir jugadores.`);
+      this._log('rcon', `bossbar add bloque:aviso ${JSON.stringify({ text })}`);
+      this._log('rcon', `bossbar set bloque:aviso color ${color}`);
+      this._log('rcon', `transfer ${target.host} ${target.port} @a`);
+      this._log('ok', `Jugadores transferidos a «${label}» (${target.host}:${target.port}).`);
+      this._log('rcon', 'stop');
+      this._log('ok', 'Modo mantenimiento activo en el puerto 25565 mientras se reinicia el principal.');
+      this._log('info', 'Servidor principal iniciado. Comprobando mods y datapacks…');
+      const datapacks = (this._datapacks[this.state.worlds.activeId] || []).map((d) => d.name);
+      this.state.healthCheck = {
+        ok: true,
+        errors: [],
+        datapacks,
+        modsCount: 0,
+        checkedAt: new Date().toISOString(),
+        startedAt: new Date().toISOString(),
+      };
+      this._log('ok', 'Mods y datapacks comprobados sin errores.');
+      this._log('rcon', `transfer ${primaryTarget.host} ${primaryTarget.port} @a`);
+      this._log('ok', `Jugadores devueltos al mundo original (${primaryTarget.host}:${primaryTarget.port}).`);
+      this._log('ok', 'Reinicio seguro completado: jugadores devueltos al mundo original.');
+      this.state.server.state = 'online';
+      this.state.server.uptimeSeconds = 3;
+      this.state.server.tps = 20.0;
+      this.state.server.cpu = 12;
+      this.state.server.ramUsed = 2.8;
+      this.state.soft = {
+        ...this.state.soft,
+        active: false,
+        lastReturnAt: new Date().toISOString(),
+        lastDestinationId: dest.id,
+        lastDestinationName: label,
+      };
+      this._emit();
+      onStep?.({ index: steps.length, steps: null, done: true });
+      return true;
+    }
+
+    async listDatapacks(worldId) {
+      await delay(100);
+      const activeId = this.state.worlds.activeId;
+      const items = this.state.worlds.items || [];
+      const activeItem = items.find((w) => w.id === activeId);
+      const worlds = [
+        { id: activeId, name: (activeItem && activeItem.name) || 'Mundo principal', active: true },
+        ...items.filter((w) => w.id !== activeId).map((w) => ({ id: w.id, name: w.name, active: false })),
+      ];
+      const wid = worldId ? String(worldId) : activeId;
+      if (!worlds.some((w) => w.id === wid)) throw new Error('El mundo seleccionado no existe.');
+      if (!this._datapacks[wid]) this._datapacks[wid] = [];
+      return clone({
+        worldId: wid,
+        activeWorld: wid === activeId,
+        worlds,
+        datapacks: (this._datapacks[wid] || []).slice().sort((a, b) => a.name.localeCompare(b.name)),
+      });
+    }
+
+    async uploadDatapack(worldId, filename, dataBase64) {
+      await delay(220);
+      const activeId = this.state.worlds.activeId;
+      const wid = worldId ? String(worldId) : activeId;
+      if (!(this.state.worlds.items || []).some((w) => w.id === wid)) throw new Error('El mundo seleccionado no existe.');
+      const name = String(filename || '').trim();
+      if (!/\.zip$/i.test(name) || name.includes('/') || name.includes('\\')) {
+        throw new Error('El datapack debe ser un archivo .zip con un nombre válido.');
+      }
+      if (!String(dataBase64 || '').trim()) throw new Error('No se recibió el archivo del datapack.');
+      if (!this._datapacks[wid]) this._datapacks[wid] = [];
+      if (this._datapacks[wid].some((d) => d.name.toLowerCase() === name.toLowerCase())) {
+        throw new Error(`Ya existe un datapack llamado «${name}». Bórralo primero o usa otro nombre.`);
+      }
+      const sizeBytes = Math.round((String(dataBase64).length * 3) / 4);
+      this._datapacks[wid].push({ name, type: 'zip', sizeBytes });
+      this._log('info', `Datapack «${name}» subido.`);
+      this._emit();
+      return clone({
+        worldId: wid,
+        name,
+        needsRestart: wid === activeId,
+        datapacks: this._datapacks[wid].slice().sort((a, b) => a.name.localeCompare(b.name)),
+      });
+    }
+
+    async deleteDatapack(worldId, name) {
+      await delay(180);
+      const activeId = this.state.worlds.activeId;
+      const wid = worldId ? String(worldId) : activeId;
+      const list = this._datapacks[wid] || [];
+      const index = list.findIndex((d) => d.name === String(name || ''));
+      if (index < 0) throw new Error('El datapack no existe.');
+      const [removed] = list.splice(index, 1);
+      this._log('info', `Datapack «${removed.name}» eliminado.`);
+      this._emit();
+      return clone({
+        worldId: wid,
+        name: removed.name,
+        needsRestart: wid === activeId,
+        datapacks: list.slice().sort((a, b) => a.name.localeCompare(b.name)),
       });
     }
 

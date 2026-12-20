@@ -130,6 +130,11 @@ El modal **Anunciar** del Resumen permite elegir entre:
 
 Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundido de 0,5 s), `title @a subtitle {"text":"..."}` si hay subtítulo y `title @a title {"text":"..."}`. El texto va como componente JSON de Minecraft, por lo que comillas y caracteres especiales funcionan; queda en la actividad reciente como `Pantalla completa: título — subtítulo`.
 
+## Datapacks y Reinicio Seguro
+
+- **Datapacks**: en **Mundos → Datapacks** se pueden listar, subir (`.zip` hasta 30 MB con `pack.mcmeta` válido) y eliminar datapacks de cada mundo (activo o guardado). En el mundo activo, los cambios abren un **Reinicio Seguro** para aplicarlos.
+- **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
+
 ## Modo mantenimiento en la dirección original
 
 Durante el Apagado Suave, el add-on arranca un contenedor mínimo (`bc-maintenance`, reutiliza la propia imagen local del add-on basada en `python:3.12-alpine` sin descargar imágenes, red del host, límite 48 MB) que escucha en el mismo puerto del servidor principal (`25565`):

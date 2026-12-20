@@ -150,6 +150,36 @@
     { value: 'white', label: 'Blanco' },
   ];
 
+  const SOFT_RESTART_FALLBACK_STEPS = [
+    { key: 'prepare', label: 'Preparando el mundo de espera', detail: 'Iniciando la instancia y aceptando transferencias' },
+    { key: 'transfer', label: 'Avisando y transfiriendo jugadores', detail: 'Barra de jefe y paso al mundo de espera' },
+    { key: 'stop', label: 'Deteniendo el servidor principal', detail: 'Guardando el mundo para aplicar los cambios' },
+    { key: 'maintenance', label: 'Activando el modo mantenimiento', detail: 'La dirección original redirige al mundo de espera' },
+    { key: 'start', label: 'Iniciando el servidor principal', detail: 'Esperando a que RCON responda' },
+    { key: 'check', label: 'Comprobando mods y datapacks', detail: 'Verificando instalación y errores de carga' },
+    { key: 'return', label: 'Devolviendo a los jugadores', detail: 'Volviendo al mundo original si todo está correcto' },
+  ];
+
+  const DELAY_OPTIONS_SECONDS = [
+    { value: 3, label: '3 segundos' },
+    { value: 5, label: '5 segundos' },
+    { value: 8, label: '8 segundos' },
+    { value: 12, label: '12 segundos' },
+  ];
+  const DELAY_OPTIONS_MINUTES = [
+    { value: 60, label: '1 minuto' },
+    { value: 120, label: '2 minutos' },
+    { value: 180, label: '3 minutos' },
+    { value: 240, label: '4 minutos' },
+    { value: 300, label: '5 minutos' },
+  ];
+
+  function delayOptionsHtml(selected = 5) {
+    const selectedValue = Number(selected);
+    const render = (items) => items.map((item) => `<option value="${item.value}"${item.value === selectedValue ? ' selected' : ''}>${item.label}</option>`).join('');
+    return `<optgroup label="Segundos">${render(DELAY_OPTIONS_SECONDS)}</optgroup><optgroup label="Minutos">${render(DELAY_OPTIONS_MINUTES)}</optgroup>`;
+  }
+
   const SERVER_ICON_FALLBACK_SVG = `<svg viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true">
     <rect x="4" y="7" width="24" height="19" fill="#8a5a34"/>
     <rect x="4" y="7" width="24" height="8" fill="#67c84a"/>
@@ -2009,6 +2039,7 @@
           <p class="hero-sub">Solo un mundo está activo a la vez. Al activar o crear otro, el servidor guarda el mundo actual, se detiene y vuelve a arrancar con el mundo elegido. Los jugadores se reconectan al terminar.</p>
           <div class="worlds-banner-actions">
             <button type="button" class="btn btn-primary" data-action="open-create-world" ${disabled}>${icon('plus')} Crear mundo</button>
+            <button type="button" class="btn btn-ghost" data-action="open-datapacks">${icon('hard-drive')} Datapacks</button>
             <span class="chip">${icon('layers')} ${items.length} ${items.length === 1 ? 'mundo' : 'mundos'}</span>
             <span class="chip green">${icon('globe')} Activo: ${escapeHtml(active ? active.name : '—')}</span>
           </div>
@@ -2394,12 +2425,18 @@
     const destName = escapeHtml(soft.destinationName || 'el mundo alternativo');
     const host = escapeHtml(soft.destinationHost || '—');
     const port = escapeHtml(String(soft.destinationTransferPort || '—'));
+    const health = s && s.healthCheck ? s.healthCheck : null;
+    const healthFailed = Boolean(health && health.ok === false);
+    const healthNote = healthFailed
+      ? `<span class="soft-health-error">${icon('alert')} <span>El último reinicio seguro no devolvió a los jugadores: ${escapeHtml((health.errors || []).slice(0, 3).join(' · ') || 'revisa el Registro del add-on')}</span></span>`
+      : '';
     return `
       <div class="soft-banner" role="status">
         <span class="soft-banner-ico">${icon('power')}</span>
         <div class="ram-banner-text">
           <strong>Servidor principal apagado suavemente</strong>
           <span>La dirección original muestra el <strong>mensaje de mantenimiento</strong> y redirige al mundo de espera. Los jugadores están en <strong>«${destName}»</strong> (<code>${host}:${port}</code>). Pulsa <strong>Devolver a todos</strong> para reactivar el mundo original y traerlos de vuelta.</span>
+          ${healthNote}
         </div>
         <div class="ram-banner-actions">
           <button type="button" class="btn btn-ghost btn-sm" data-action="open-bossbar-announce">${icon('bar-chart')} Barra de jefe</button>
@@ -3318,10 +3355,7 @@
               <div>
                 <label class="form-label" for="soft-delay">Aviso antes de transferir</label>
                 <select class="input" id="soft-delay">
-                  <option value="3">3 segundos</option>
-                  <option value="5" selected>5 segundos</option>
-                  <option value="8">8 segundos</option>
-                  <option value="12">12 segundos</option>
+                  ${delayOptionsHtml(5)}
                 </select>
               </div>
             </div>
@@ -3476,9 +3510,7 @@
               <div>
                 <label class="form-label" for="soft-return-delay">Aviso antes de transferir</label>
                 <select class="input" id="soft-return-delay">
-                  <option value="3">3 segundos</option>
-                  <option value="5" selected>5 segundos</option>
-                  <option value="8">8 segundos</option>
+                  ${delayOptionsHtml(5)}
                 </select>
               </div>
             </div>
@@ -3583,6 +3615,368 @@
         submitBtn.innerHTML = original;
         submitBtn.disabled = false;
       }
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     Reinicio seguro + datapacks
+     ------------------------------------------------------------------------ */
+  function formatBytes(value) {
+    const n = Number(value) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || '');
+        resolve(result.includes(',') ? result.split(',', 2)[1] : result);
+      };
+      reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function runSafeRestartFlow(payload) {
+    runProgressFlow({
+      runningTitle: 'Reinicio seguro en curso',
+      subtitle: 'Los jugadores esperan en el mundo de espera mientras se reinicia y comprueba el servidor principal…',
+      successTitle: 'Reinicio seguro completado',
+      successSubtitle: 'Mods y datapacks comprobados sin errores. Todos vuelven al mundo original.',
+      successNote: 'Los jugadores han sido devueltos automáticamente al mundo original.',
+      errorTitle: 'El reinicio seguro se detuvo',
+      successToast: 'Reinicio seguro completado',
+      errorToast: 'El reinicio seguro necesita atención',
+      fallbackSteps: SOFT_RESTART_FALLBACK_STEPS,
+      execute: (onStep) => api.startSafeRestart(payload, onStep),
+    });
+  }
+
+  function handleRestartClick() {
+    if (!ui.state || ui.state.server.state !== 'online' || actionLock) return;
+    openSafeRestartModal();
+  }
+
+  async function openSafeRestartModal(preset = {}) {
+    if (!ui.state || actionLock) return;
+    if (ui.state.server.state !== 'online') {
+      showToast('El servidor principal no está en línea en este momento.', 'error');
+      return;
+    }
+    let options = null;
+    try {
+      options = await api.softOptions();
+    } catch (err) {
+      showToast(err && err.message ? err.message : 'No se pudieron cargar los mundos de espera.', 'error');
+      return;
+    }
+    const destinations = (options && Array.isArray(options.destinations)) ? options.destinations : [];
+    if (!destinations.length) {
+      if (preset && preset.fromDatapack) {
+        openConfirm({
+          tone: 'warn',
+          iconName: 'rotate',
+          title: 'Reiniciar para aplicar los datapacks',
+          message: 'No hay ninguna instancia de espera creada, así que el reinicio normal desconectará a los jugadores unos segundos. Para que esperen en otro mundo, crea una instancia secundaria en <strong>Instancias</strong>.',
+          confirmText: 'Reiniciar ahora',
+          cancelText: 'Más tarde',
+          onConfirm: runRestartFlow,
+        });
+      } else {
+        openRestartConfirm();
+      }
+      return;
+    }
+    const targetFor = (dest) => dest.transferTarget || dest.lanTarget || { host: '', port: dest.port, source: 'lan' };
+    const first = destinations[0];
+    const initialTarget = targetFor(first);
+    const initialText = preset.bossbarText || `Reinicio del servidor: te llevamos a «${first.name}» mientras se aplican los cambios…`;
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="safe-restart-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon('rotate')}</div>
+          <h3 id="safe-restart-title">Reinicio seguro del servidor</h3>
+          <p>${preset.reason ? `<strong>${escapeHtml(preset.reason)}.</strong> ` : ''}Los jugadores serán avisados con una <strong>barra de jefe</strong> y transferidos al mundo de espera. Después se reiniciará el servidor principal, se comprobará que los mods y datapacks estén instalados y sin errores, y si todo está bien volverán automáticamente al mundo original.</p>
+          <form class="modal-form" id="safe-restart-form" novalidate autocomplete="off">
+            <label class="form-label" for="safe-restart-dest">Mundo de espera</label>
+            <select class="input" id="safe-restart-dest">
+              ${destinations.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)} · puerto ${escapeHtml(String(d.port))} · ${d.running ? 'en línea' : 'detenida'}</option>`).join('')}
+            </select>
+            <p class="form-hint soft-target-hint" id="safe-restart-target-hint"></p>
+            <div class="instance-form-row">
+              <div>
+                <label class="form-label" for="safe-restart-host">Host de destino</label>
+                <input class="input" id="safe-restart-host" type="text" value="${escapeHtml(String(initialTarget.host || ''))}" placeholder="dominio.playit.gg o IP" spellcheck="false" autocomplete="off" />
+              </div>
+              <div>
+                <label class="form-label" for="safe-restart-port">Puerto de destino</label>
+                <input class="input" id="safe-restart-port" type="number" min="1" max="65535" value="${escapeHtml(String(initialTarget.port || first.port))}" />
+              </div>
+            </div>
+            <label class="form-label" for="safe-restart-bossbar">Anuncio en barra de jefe</label>
+            <input class="input" id="safe-restart-bossbar" type="text" maxlength="160" value="${escapeHtml(initialText)}" />
+            <div class="char-count" id="safe-restart-count">${initialText.length} / 160</div>
+            <div class="instance-form-row">
+              <div>
+                <label class="form-label" for="safe-restart-color">Color de la barra</label>
+                <select class="input" id="safe-restart-color">
+                  ${BOSSBAR_COLORS.map((c) => `<option value="${c.value}"${c.value === 'yellow' ? ' selected' : ''}>${c.label}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="form-label" for="safe-restart-delay">Aviso antes de transferir</label>
+                <select class="input" id="safe-restart-delay">
+                  ${delayOptionsHtml(5)}
+                </select>
+              </div>
+            </div>
+            <p class="form-hint">Mientras el servidor principal se reinicia, la dirección original mostrará el mensaje de mantenimiento configurado y redirigirá al mundo de espera. Si la comprobación de mods o datapacks falla, los jugadores se quedan en el mundo de espera y podrás devolverlos a mano.</p>
+            <label class="protect-check">
+              <input type="checkbox" id="safe-restart-confirm" />
+              <span>Entiendo que el servidor se reiniciará y los jugadores esperarán en el mundo destino.</span>
+            </label>
+            <p class="form-error" data-error role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-warn" id="safe-restart-submit">${icon('rotate')} Reiniciar con espera</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#safe-restart-form', root);
+    const select = $('#safe-restart-dest', root);
+    const hostInput = $('#safe-restart-host', root);
+    const portInput = $('#safe-restart-port', root);
+    const hint = $('#safe-restart-target-hint', root);
+    const bossInput = $('#safe-restart-bossbar', root);
+    const bossCount = $('#safe-restart-count', root);
+    const colorSelect = $('#safe-restart-color', root);
+    const delaySelect = $('#safe-restart-delay', root);
+    const confirmCheck = $('#safe-restart-confirm', root);
+    const error = form.querySelector('[data-error]');
+    let currentDefaultText = initialText;
+
+    const updateTargetFields = (dest) => {
+      const target = targetFor(dest);
+      hostInput.value = target.host || '';
+      portInput.value = String(target.port || dest.port || '');
+      if (dest.transferTarget) {
+        hint.className = 'form-hint soft-target-hint is-ok';
+        hint.innerHTML = `${icon('check')} <span>Túnel de playit detectado para el puerto ${escapeHtml(String(dest.port))}: <code>${escapeHtml(String(dest.transferTarget.host))}</code>${Number(dest.transferTarget.port) !== 25565 ? ` · puerto ${escapeHtml(String(dest.transferTarget.port))}` : ''}.</span>`;
+      } else {
+        hint.className = 'form-hint soft-target-hint is-warn';
+        hint.innerHTML = `${icon('alert')} <span>Sin túnel de playit activo para el puerto ${escapeHtml(String(dest.port))}. Se usará la dirección LAN; los jugadores remotos no podrán entrar salvo que escribas aquí el dominio y puerto públicos.</span>`;
+      }
+    };
+    updateTargetFields(first);
+    select.addEventListener('change', () => {
+      const dest = destinations[select.selectedIndex] || destinations[0];
+      updateTargetFields(dest);
+      const newDefault = `Reinicio del servidor: te llevamos a «${dest.name}» mientras se aplican los cambios…`;
+      if (!bossInput.value.trim() || bossInput.value.trim() === currentDefaultText) {
+        bossInput.value = newDefault;
+        bossCount.textContent = `${newDefault.length} / 160`;
+        bossCount.classList.toggle('is-near', newDefault.length >= 140);
+      }
+      currentDefaultText = newDefault;
+      error.hidden = true;
+    });
+    bossInput.addEventListener('input', () => {
+      bossCount.textContent = `${bossInput.value.length} / 160`;
+      bossCount.classList.toggle('is-near', bossInput.value.length >= 140);
+      error.hidden = true;
+    });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      const dest = destinations[select.selectedIndex] || destinations[0];
+      const host = hostInput.value.trim();
+      const port = Number(portInput.value);
+      const text = bossInput.value.trim();
+      if (!host || /[\s/]/.test(host)) {
+        error.textContent = 'Escribe un host de destino válido (sin espacios ni barras).';
+        error.hidden = false;
+        hostInput.focus();
+        return;
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        error.textContent = 'El puerto de destino debe estar entre 1 y 65535.';
+        error.hidden = false;
+        portInput.focus();
+        return;
+      }
+      if (!text) {
+        error.textContent = 'Escribe un mensaje para la barra de jefe.';
+        error.hidden = false;
+        bossInput.focus();
+        return;
+      }
+      if (!confirmCheck.checked) {
+        error.textContent = 'Marca la casilla para confirmar el reinicio seguro.';
+        error.hidden = false;
+        confirmCheck.focus();
+        return;
+      }
+      closeModal();
+      runSafeRestartFlow({
+        destinationId: dest.id,
+        destinationHost: host,
+        destinationPort: port,
+        bossbarText: text,
+        bossbarColor: colorSelect.value || 'yellow',
+        delaySeconds: Number(delaySelect.value) || 5,
+      });
+    });
+  }
+
+  async function openDatapacksModal(worldId = null) {
+    if (!ui.state) return;
+    let data = null;
+    try {
+      data = await api.listDatapacks(worldId || undefined);
+    } catch (err) {
+      showToast(err && err.message ? err.message : 'No se pudieron cargar los datapacks.', 'error');
+      return;
+    }
+    if (!data) return;
+    const worlds = Array.isArray(data.worlds) ? data.worlds : [];
+    const currentWorld = data.worldId;
+    const entries = Array.isArray(data.datapacks) ? data.datapacks : [];
+    const rows = entries.length
+      ? entries.map((entry) => `
+          <div class="datapack-row">
+            <div class="datapack-icon">${icon(entry.type === 'folder' ? 'layers' : 'hard-drive')}</div>
+            <div class="datapack-info">
+              <strong>${escapeHtml(entry.name)}</strong>
+              <small>${entry.type === 'folder' ? 'Carpeta' : 'ZIP'} · ${escapeHtml(formatBytes(entry.sizeBytes))}</small>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm datapack-del" data-action="datapack-delete" data-world-id="${escapeHtml(String(currentWorld))}" data-name="${escapeHtml(String(entry.name))}" title="Eliminar datapack" aria-label="Eliminar datapack ${escapeHtml(String(entry.name))}">${icon('trash')}</button>
+          </div>`).join('')
+      : `<div class="datapack-empty">${icon('hard-drive')} <span>No hay datapacks instalados en este mundo.</span></div>`;
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="datapacks-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon('hard-drive')}</div>
+          <h3 id="datapacks-title">Datapacks</h3>
+          <p>Gestiona los datapacks de cada mundo. Los archivos se guardan en la carpeta <code>datapacks</code> del mundo.</p>
+          <div class="modal-form">
+            <label class="form-label" for="datapacks-world-select">Mundo</label>
+            <select class="input" id="datapacks-world-select">
+              ${worlds.map((w) => `<option value="${escapeHtml(String(w.id))}"${w.id === currentWorld ? ' selected' : ''}>${escapeHtml(w.name)}${w.active ? ' · activo' : ''}</option>`).join('')}
+            </select>
+            <div class="datapacks-upload-row">
+              <input type="file" id="datapacks-file-input" accept=".zip,application/zip" hidden />
+              <button type="button" class="btn btn-primary btn-sm" id="datapacks-upload-btn">${icon('upload')} Subir datapack (.zip)</button>
+              <span class="form-hint" id="datapacks-upload-status">Máx. 30 MB · debe incluir <code>pack.mcmeta</code></span>
+            </div>
+            <div class="datapack-list">${rows}</div>
+            <p class="form-hint">${data.activeWorld
+              ? 'Estás viendo el mundo activo: al subir o borrar un datapack se aplicará con un <strong>Reinicio Seguro</strong> (los jugadores esperan en el mundo de espera mientras se comprueba que no haya errores).'
+              : 'Mundo guardado inactivo: los cambios se aplicarán cuando lo actives como mundo principal.'}</p>
+            <p class="form-error" id="datapacks-error" role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cerrar</button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const select = $('#datapacks-world-select', root);
+    const uploadBtn = $('#datapacks-upload-btn', root);
+    const fileInput = $('#datapacks-file-input', root);
+    const status = $('#datapacks-upload-status', root);
+    const error = $('#datapacks-error', root);
+    const defaultStatus = 'Máx. 30 MB · debe incluir pack.mcmeta';
+
+    const showErr = (message) => {
+      error.textContent = message;
+      error.hidden = false;
+    };
+
+    select.addEventListener('change', () => {
+      openDatapacksModal(select.value);
+    });
+    uploadBtn.addEventListener('click', () => {
+      if (!uploadBtn.disabled) fileInput.click();
+    });
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      fileInput.value = '';
+      if (!file) return;
+      error.hidden = true;
+      if (!/\.zip$/i.test(file.name)) {
+        showErr('El datapack debe ser un archivo .zip.');
+        return;
+      }
+      if (file.size > 30 * 1024 * 1024) {
+        showErr('El datapack supera el máximo de 30 MB.');
+        return;
+      }
+      uploadBtn.disabled = true;
+      status.textContent = 'Leyendo archivo…';
+      try {
+        const base64 = await readFileAsBase64(file);
+        status.textContent = 'Subiendo datapack…';
+        const res = await api.uploadDatapack(currentWorld, file.name, base64);
+        showToast(`Datapack «${file.name}» subido`, 'success');
+        if (res && res.needsRestart) {
+          closeModal();
+          openSafeRestartModal({
+            fromDatapack: true,
+            reason: `Aplicar el datapack «${file.name}»`,
+            bossbarText: `Reinicio para aplicar el datapack «${file.name}»…`,
+          });
+        } else {
+          openDatapacksModal(currentWorld);
+        }
+      } catch (err) {
+        showErr(err && err.message ? err.message : 'No se pudo subir el datapack.');
+        status.textContent = defaultStatus;
+        uploadBtn.disabled = false;
+      }
+    });
+  }
+
+  function confirmDatapackDelete(worldId, name) {
+    if (!ui.state || actionLock) return;
+    const activeId = ui.state.worlds ? ui.state.worlds.activeId : null;
+    const isActive = worldId === activeId;
+    openConfirm({
+      tone: 'danger',
+      iconName: 'trash',
+      title: `¿Eliminar el datapack «${name}»?`,
+      message: `Se borrará <code>${escapeHtml(name)}</code> del mundo. ${isActive ? 'Al ser el mundo activo, se aplicará con un <strong>Reinicio Seguro</strong>.' : 'El mundo está guardado; se aplicará cuando lo actives.'}`,
+      confirmText: 'Eliminar datapack',
+      cancelText: 'Cancelar',
+      onConfirm: async () => {
+        try {
+          const res = await api.deleteDatapack(worldId, name);
+          showToast(`Datapack «${name}» eliminado`, 'success');
+          if (res && res.needsRestart) {
+            if (normalizeInstances(ui.state).items.length > 0) {
+              openSafeRestartModal({
+                fromDatapack: true,
+                reason: `Aplicar la eliminación de «${name}»`,
+                bossbarText: 'Reinicio para aplicar los cambios en los datapacks…',
+              });
+            } else {
+              openDatapacksModal(worldId);
+            }
+          } else {
+            openDatapacksModal(worldId);
+          }
+        } catch (err) {
+          showToast(err && err.message ? err.message : 'No se pudo eliminar el datapack.', 'error');
+        }
+      },
     });
   }
 
@@ -4177,7 +4571,13 @@
         openRestartPlayitConfirm();
         break;
       case 'restart':
-        openRestartConfirm();
+        handleRestartClick();
+        break;
+      case 'open-datapacks':
+        openDatapacksModal();
+        break;
+      case 'datapack-delete':
+        confirmDatapackDelete(target.dataset.worldId, target.dataset.name);
         break;
       case 'logout':
         handleLogout();
