@@ -37,7 +37,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.11.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -65,6 +65,14 @@ AUTH_FAILURE_WINDOW = 300.0
 AUTH_LOCK_SECONDS = 300.0
 AUTH_PBKDF2_ITERATIONS = 210000
 AUTH_GENERATED_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+# --- Apagado suave + barra de jefe ---
+SOFT_STATE_FILENAME = "soft-shutdown.json"
+BOSSBAR_ID = "bloque:aviso"
+BOSSBAR_COLORS = ("blue", "green", "pink", "purple", "red", "yellow", "white")
+BOSSBAR_DEFAULT_COLOR = "yellow"
+BOSSBAR_MAX_LENGTH = 160
+SOFT_DEFAULT_DELAY = 5.0
+TRANSFER_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?$")
 # --- Multiinstancia + watchdog de RAM ---
 MEMINFO_PATH = os.environ.get("BLOQUE_MEMINFO_PATH", "/proc/meminfo")
 INSTANCE_CONTAINER_PREFIX = "bc-secondary-"
@@ -1111,6 +1119,129 @@ def cookie_session_token(cookie_header: str | None) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Apagado suave, transferencia entre instancias y barra de jefe (utilidades)
+# ---------------------------------------------------------------------------
+def normalize_bossbar_text(raw, default=None) -> str:
+    text = re.sub(r"[\r\n]+", " ", str(raw if raw is not None else "")).strip()
+    if not text:
+        if default is not None:
+            return default
+        raise ActionError("Escribe un mensaje para la barra de jefe.")
+    if len(text) > BOSSBAR_MAX_LENGTH:
+        raise ActionError(f"El mensaje de la barra de jefe no puede superar los {BOSSBAR_MAX_LENGTH} caracteres.")
+    return text
+
+
+def normalize_bossbar_color(raw) -> str:
+    color = str(raw if raw is not None else "").strip().lower()
+    return color if color in BOSSBAR_COLORS else BOSSBAR_DEFAULT_COLOR
+
+
+def normalize_delay_seconds(raw, default=SOFT_DEFAULT_DELAY) -> float:
+    try:
+        value = float(raw if raw is not None and raw != "" else default)
+    except (TypeError, ValueError):
+        value = default
+    return round(max(0.0, min(60.0, value)), 1)
+
+
+def normalize_transfer_host(raw) -> str:
+    host = str(raw if raw is not None else "").strip()
+    if not host or len(host) > 253 or not TRANSFER_HOST_RE.match(host):
+        raise ActionError("Host de destino inválido. Usa un dominio o IP sin puerto ni espacios.", 400)
+    return host
+
+
+def normalize_transfer_port(raw, default=None) -> int:
+    if raw is None or raw == "":
+        if default is not None:
+            return int(default)
+        raise ActionError("Puerto de destino inválido.", 400)
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ActionError("Puerto de destino inválido.", 400)
+    if not (1 <= port <= 65535):
+        raise ActionError("El puerto de destino debe estar entre 1 y 65535.", 400)
+    return port
+
+
+def split_host_port(value, default_port=25565) -> tuple[str, int]:
+    """Separa 'host', 'host:puerto' o '[ipv6]:puerto' en (host, puerto)."""
+    text = str(value or "").strip()
+    if not text:
+        return "", int(default_port)
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0].strip()
+    if text.startswith("["):
+        end = text.find("]")
+        if end > 0:
+            host = text[1:end]
+            rest = text[end + 1:]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return host, int(rest[1:])
+            return host, int(default_port)
+    if text.count(":") == 1:
+        host, port_text = text.rsplit(":", 1)
+        if port_text.isdigit():
+            return host, int(port_text)
+    return text, int(default_port)
+
+
+def properties_flag_is_true(properties_path: str, key: str) -> bool:
+    try:
+        with open(properties_path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if stripped.startswith(key + "="):
+                    return stripped.split("=", 1)[1].strip().lower() == "true"
+    except OSError:
+        return False
+    return False
+
+
+def ensure_accepts_transfers(properties_path: str) -> bool:
+    """Pone accepts-transfers=true en server.properties (lo necesita /transfer). Devuelve True si cambió."""
+    try:
+        with open(properties_path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+        existed = True
+    except FileNotFoundError:
+        lines = ["#Minecraft server properties"]
+        existed = False
+    except OSError as exc:
+        raise RuntimeError(f"No se pudo leer {properties_path}: {exc}") from exc
+    new_lines = []
+    found = False
+    changed = False
+    for line in lines:
+        if line.strip().startswith("accepts-transfers="):
+            found = True
+            if line.strip() != "accepts-transfers=true":
+                new_lines.append("accepts-transfers=true")
+                changed = True
+            else:
+                new_lines.append(line)
+        else:
+            new_lines.append(line)
+    if not found:
+        new_lines.append("accepts-transfers=true")
+        changed = True
+    if changed or not existed:
+        try:
+            os.makedirs(os.path.dirname(properties_path) or ".", exist_ok=True)
+            tmp = properties_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n".join(new_lines) + "\n")
+            os.replace(tmp, properties_path)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo actualizar {properties_path}: {exc}") from exc
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Multiinstancia + watchdog de RAM: utilidades puras (testeables)
 # ---------------------------------------------------------------------------
 def read_host_memory(path: str | None = None) -> dict:
@@ -1683,6 +1814,9 @@ class MinecraftBridge:
         self._watchdog_last_action = None
         self._watchdog_alert = None
         self._oom_notified: set = set()
+        # Apagado suave + barra de jefe
+        self._soft_state = self._default_soft_state()
+        self._soft_op = None
 
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
@@ -1753,6 +1887,10 @@ class MinecraftBridge:
             self._refresh_instances_meta()
         except Exception:
             pass
+        try:
+            self._refresh_soft_meta()
+        except Exception as exc:
+            print(f"[bloque-central] Aviso leyendo apagado suave: {exc}", flush=True)
 
     # ----------------------------- estado ---------------------------------
     def _compose_state_locked(self) -> dict:
@@ -1767,6 +1905,7 @@ class MinecraftBridge:
             "restart": copy.deepcopy(self._restart) if self._restart else None,
             "worldOp": copy.deepcopy(self._world_op) if self._world_op else None,
             "profileOp": copy.deepcopy(self._profile_op) if self._profile_op else None,
+            "softOp": copy.deepcopy(self._soft_op) if self._soft_op else None,
             "updatedAt": utc_now_iso(),
         }
         return {
@@ -1786,6 +1925,7 @@ class MinecraftBridge:
             "playit": copy.deepcopy(self._playit_state),
             "panel": self._compose_panel_access_locked(),
             "instances": self._compose_instances_locked(),
+            "soft": copy.deepcopy(self._soft_state),
             "ram": copy.deepcopy(self._ram_state),
             "watchdog": self._compose_watchdog_state_locked(),
             "logs": [dict(item) for item in logs],
@@ -2332,6 +2472,9 @@ class MinecraftBridge:
             profile_op = self._profile_op
             if profile_op and profile_op.get("active"):
                 raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
+            soft_op = self._soft_op
+            if soft_op and soft_op.get("active"):
+                raise ActionError("Hay un apagado suave o una devolución en curso. Espera a que termine.", 409)
             if self._server_cache.get("state") != "online":
                 raise ActionError("El servidor no está en línea en este momento.", 409)
 
@@ -2717,6 +2860,8 @@ class MinecraftBridge:
                     raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
                 if self._profile_op and self._profile_op.get("active"):
                     raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
+                if self._soft_op and self._soft_op.get("active"):
+                    raise ActionError("Hay un apagado suave o una devolución en curso. Espera a que termine.", 409)
                 if self._server_cache.get("state") != "online":
                     raise ActionError("El servidor no está en línea en este momento.", 409)
                 self._restart = {"active": True, "step": 0, "done": False, "error": None}
@@ -3728,6 +3873,8 @@ class MinecraftBridge:
             raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
         if self._profile_op and self._profile_op.get("active"):
             raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
+        if self._soft_op and self._soft_op.get("active"):
+            raise ActionError("Hay un apagado suave o una devolución en curso. Espera a que termine.", 409)
 
     # ----------------------------- ciclo de vida de secundarias -----------
     def _secondary_container_name(self, defn: dict) -> str:
@@ -3867,6 +4014,10 @@ class MinecraftBridge:
                 "NetworkMode": "bridge",
             },
         }
+        try:
+            ensure_accepts_transfers(os.path.join(self._secondary_data_dir(defn["id"]), "server.properties"))
+        except Exception as exc:
+            raise ActionError(f"No se pudo preparar server.properties de la instancia: {exc}", 500) from exc
         try:
             self.docker.remove(cname, force=True)
         except DockerError:
@@ -4212,6 +4363,7 @@ class MinecraftBridge:
                     if os.path.isfile(src_file):
                         shutil.copy2(src_file, os.path.join(dst, filename))
                         copied.append(filename)
+                ensure_accepts_transfers(os.path.join(dst, "server.properties"))
             except OSError as exc:
                 raise ActionError(f"No se pudo sincronizar la instancia: {exc}", 500) from exc
             label = defn.get("worldName") or defn.get("name") or instance_id
@@ -4223,6 +4375,618 @@ class MinecraftBridge:
         with self._state_lock:
             self._watchdog_alert = None
         return {}
+
+    # ----------------------------- apagado suave + barra de jefe ----------
+    def _default_soft_state(self) -> dict:
+        return {
+            "active": False,
+            "destinationId": None,
+            "destinationName": None,
+            "destinationPort": None,
+            "destinationHost": None,
+            "destinationTransferPort": None,
+            "destinationSource": None,
+            "primaryName": self.container if hasattr(self, "container") else "mc-server",
+            "primaryTarget": None,
+            "primaryOldPolicy": "unless-stopped",
+            "bossbarText": None,
+            "bossbarColor": None,
+            "startedAt": None,
+            "lastReturnAt": None,
+            "lastDestinationId": None,
+            "lastDestinationName": None,
+        }
+
+    def _soft_state_path(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, SOFT_STATE_FILENAME)
+
+    def _parse_soft_state(self, text):
+        try:
+            data = json.loads(text or "")
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        state = self._default_soft_state()
+        state["active"] = bool(data.get("active"))
+        dest_id = str(data.get("destinationId") or "").strip()
+        state["destinationId"] = dest_id if WORLD_ID_RE.match(dest_id) else None
+        for key in ("destinationName", "destinationHost", "bossbarText", "bossbarColor", "startedAt", "lastReturnAt", "lastDestinationName"):
+            value = data.get(key)
+            state[key] = value if isinstance(value, str) and value else None
+        last_id = str(data.get("lastDestinationId") or "").strip()
+        state["lastDestinationId"] = last_id if WORLD_ID_RE.match(last_id) else None
+        for key in ("destinationPort", "destinationTransferPort"):
+            try:
+                value = int(data.get(key)) if data.get(key) is not None else None
+            except (TypeError, ValueError):
+                value = None
+            state[key] = value if value and 1 <= value <= 65535 else None
+        target = data.get("primaryTarget")
+        if isinstance(target, dict) and target.get("host") and target.get("port"):
+            try:
+                state["primaryTarget"] = {
+                    "host": normalize_transfer_host(target.get("host")),
+                    "port": normalize_transfer_port(target.get("port")),
+                    "source": str(target.get("source") or "playit"),
+                    "tunnel": target.get("tunnel") if isinstance(target.get("tunnel"), dict) else None,
+                }
+            except ActionError:
+                state["primaryTarget"] = None
+        policy = str(data.get("primaryOldPolicy") or "").strip()
+        state["primaryOldPolicy"] = policy if policy in ("no", "always", "unless-stopped", "on-failure") else "unless-stopped"
+        state["destinationSource"] = str(data.get("destinationSource") or "") or None
+        return state
+
+    def _refresh_soft_meta(self) -> None:
+        state = None
+        try:
+            with open(self._soft_state_path(), "r", encoding="utf-8") as handle:
+                state = self._parse_soft_state(handle.read())
+        except OSError:
+            state = None
+        if state is not None:
+            with self._state_lock:
+                self._soft_state = state
+
+    def _persist_soft_state(self) -> None:
+        with self._state_lock:
+            payload = copy.deepcopy(self._soft_state)
+        path = self._soft_state_path()
+        tmp = path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo guardar {path}: {exc}") from exc
+
+    def _rcon_in(self, container_name: str, command: str, timeout: float = 8.0, required: bool = False):
+        try:
+            return self.docker.exec_run(container_name, ["rcon-cli", command], timeout=timeout)
+        except DockerError as exc:
+            if required:
+                raise ActionError(
+                    f"No se pudo ejecutar el comando por RCON en {container_name}: {exc}",
+                    502,
+                ) from exc
+            return None
+
+    def _show_bossbar(self, container_name: str, text: str, color: str) -> dict:
+        text = normalize_bossbar_text(text)
+        color = normalize_bossbar_color(color)
+        payload = json.dumps({"text": text}, ensure_ascii=False)
+        self._rcon_in(container_name, f"bossbar remove {BOSSBAR_ID}", required=False)
+        commands = [
+            f"bossbar add {BOSSBAR_ID} {payload}",
+            f"bossbar set {BOSSBAR_ID} color {color}",
+            f"bossbar set {BOSSBAR_ID} style progress",
+            f"bossbar set {BOSSBAR_ID} max 100",
+            f"bossbar set {BOSSBAR_ID} value 100",
+            f"bossbar set {BOSSBAR_ID} players @a",
+            f"bossbar set {BOSSBAR_ID} visible true",
+        ]
+        for cmd in commands:
+            self._rcon_in(container_name, cmd, required=True)
+        return {"text": text, "color": color}
+
+    def _hide_bossbar(self, container_name: str) -> None:
+        self._rcon_in(container_name, f"bossbar remove {BOSSBAR_ID}", required=False)
+
+    def _soft_countdown(self, container_name: str, seconds: float) -> None:
+        total = float(seconds or 0.0)
+        if total <= 0:
+            return
+        remaining = total
+        while remaining > 0 and not self._stop_event.is_set():
+            value = max(0, min(100, int(round((remaining / total) * 100))))
+            self._rcon_in(container_name, f"bossbar set {BOSSBAR_ID} value {value}", required=False)
+            chunk = min(1.0, remaining)
+            self._stop_event.wait(chunk)
+            remaining -= chunk
+
+    def _secondary_is_running(self, defn: dict) -> bool:
+        cname = self._secondary_container_name(defn)
+        try:
+            inspect = self.docker.inspect(cname)
+            return bool(((inspect.get("State") or {}).get("Running")))
+        except DockerError:
+            return False
+
+    def _wait_secondary_rcon_ready(self, container_name: str, timeout: float) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self._stop_event.is_set():
+            text = self._rcon_in(container_name, "list", timeout=4.0, required=False)
+            if text is not None:
+                return True
+            time.sleep(1.5)
+        return False
+
+    def _ensure_secondary_accepts_transfers(self, defn: dict) -> None:
+        props_path = os.path.join(self._secondary_data_dir(defn["id"]), "server.properties")
+        was_true = properties_flag_is_true(props_path, "accepts-transfers")
+        ensure_accepts_transfers(props_path)
+        if was_true:
+            return
+        if self._secondary_is_running(defn):
+            label = defn.get("worldName") or defn.get("name") or defn.get("id")
+            self._add_action_log("info", f"Aplicando accepts-transfers=true en «{label}» (reinicio necesario)…")
+            self._stop_secondary_container(defn)
+            self._start_secondary_container(defn)
+            if not self._wait_secondary_rcon_ready(self._secondary_container_name(defn), RCON_READY_TIMEOUT):
+                raise RuntimeError(f"La instancia destino «{label}» no respondió por RCON tras aplicar accepts-transfers=true.")
+            self._refresh_instances_runtime()
+
+    def _active_tunnels_snapshot(self) -> list[dict]:
+        with self._state_lock:
+            tunnels = self._playit_state.get("tunnels") if isinstance(self._playit_state, dict) else []
+            return copy.deepcopy(tunnels) if isinstance(tunnels, list) else []
+
+    def _target_from_tunnel_for_port(self, port, tunnels=None) -> dict | None:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return None
+        if tunnels is None:
+            tunnels = self._active_tunnels_snapshot()
+        candidates = []
+        for tunnel in tunnels:
+            if not isinstance(tunnel, dict):
+                continue
+            if not tunnel.get("active") or not tunnel.get("domain"):
+                continue
+            if tunnel.get("localPort") != port:
+                continue
+            tunnel_type = str(tunnel.get("tunnelType") or "").lower()
+            if tunnel_type in ("https", "http"):
+                continue
+            candidates.append(tunnel)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda t: 0 if "minecraft" in str(t.get("tunnelType") or "").lower() else 1)
+        tunnel = candidates[0]
+        host, transfer_port = split_host_port(tunnel.get("domain"), 25565)
+        if not host:
+            return None
+        return {
+            "host": host,
+            "port": transfer_port,
+            "source": "playit",
+            "tunnel": {
+                "id": tunnel.get("id"),
+                "name": tunnel.get("name"),
+                "domain": tunnel.get("domain"),
+                "tunnelType": tunnel.get("tunnelType"),
+                "localPort": tunnel.get("localPort"),
+            },
+        }
+
+    def _target_from_lan(self, port: int) -> dict:
+        host, _addr_port = split_host_port(self.address, 25565)
+        return {
+            "host": host or "127.0.0.1",
+            "port": int(port or 25565),
+            "source": "lan",
+            "tunnel": None,
+        }
+
+    def soft_options(self) -> dict:
+        with self._instances_lock:
+            items = copy.deepcopy(self._instances_items)
+        with self._state_lock:
+            runtime = copy.deepcopy(self._instances_runtime)
+            tunnels = copy.deepcopy(self._playit_state.get("tunnels") or []) if isinstance(self._playit_state, dict) else []
+            primary_port = int(self._primary_port or MINECRAFT_PORT)
+        destinations = []
+        for defn in items:
+            target = self._target_from_tunnel_for_port(defn.get("port"), tunnels)
+            destinations.append({
+                "id": defn["id"],
+                "name": defn.get("worldName") or defn.get("name") or defn["id"],
+                "port": defn["port"],
+                "running": bool(runtime.get(defn["id"], {}).get("running")),
+                "protected": bool(defn.get("protected")),
+                "transferTarget": target,
+                "lanTarget": self._target_from_lan(defn["port"]),
+                "tunnel": target["tunnel"] if target else None,
+            })
+        primary_target = self._target_from_tunnel_for_port(primary_port, tunnels) or self._target_from_lan(primary_port)
+        return {"destinations": destinations, "primaryTarget": primary_target}
+
+    def _set_soft_step(self, step: int, message: str) -> None:
+        with self._state_lock:
+            self._soft_op = {
+                **(self._soft_op or {}),
+                "active": True,
+                "step": int(step),
+                "done": False,
+                "error": None,
+                "message": message,
+            }
+
+    def start_soft_shutdown(
+        self,
+        raw_destination_id,
+        raw_bossbar_text=None,
+        raw_color=None,
+        raw_host=None,
+        raw_port=None,
+        raw_delay=None,
+    ) -> None:
+        destination_id = str(raw_destination_id if raw_destination_id is not None else "").strip()
+        with self._action_lock:
+            with self._state_lock:
+                if self._soft_op and self._soft_op.get("active"):
+                    raise ActionError("Ya hay un apagado suave o una devolución en curso.", 409)
+                if self._soft_state.get("active"):
+                    raise ActionError("El servidor principal ya está apagado suavemente. Devuélvelo al mundo original antes de repetirlo.", 409)
+                if self._restart and self._restart.get("active"):
+                    raise ActionError("Hay un reinicio en curso. Espera a que termine.", 409)
+                if self._world_op and self._world_op.get("active"):
+                    raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
+                if self._profile_op and self._profile_op.get("active"):
+                    raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
+                if self._server_cache.get("state") != "online":
+                    raise ActionError("El servidor principal no está en línea en este momento.", 409)
+                primary_port = int(self._primary_port or MINECRAFT_PORT)
+            with self._instances_lock:
+                defn = next((copy.deepcopy(d) for d in self._instances_items if d.get("id") == destination_id), None)
+            if defn is None:
+                raise ActionError("La instancia destino no existe.", 404)
+            label = defn.get("worldName") or defn.get("name") or defn["id"]
+            default_text = f"El servidor principal se apaga. Te llevamos a «{label}»…"
+            text = normalize_bossbar_text(raw_bossbar_text, default=default_text)
+            color = normalize_bossbar_color(raw_color)
+            delay = normalize_delay_seconds(raw_delay, SOFT_DEFAULT_DELAY)
+            fallback_target = self._target_from_tunnel_for_port(defn["port"]) or self._target_from_lan(defn["port"])
+            has_host = raw_host is not None and str(raw_host).strip() != ""
+            has_port = raw_port is not None and str(raw_port).strip() != ""
+            if has_host or has_port:
+                host = normalize_transfer_host(raw_host) if has_host else normalize_transfer_host(fallback_target["host"])
+                port = normalize_transfer_port(raw_port, fallback_target["port"]) if has_port else normalize_transfer_port(None, fallback_target["port"])
+                target = {"host": host, "port": port, "source": "manual", "tunnel": None}
+            else:
+                target = fallback_target
+            primary_target = self._target_from_tunnel_for_port(primary_port) or self._target_from_lan(primary_port)
+            old_policy = self._get_restart_policy() or "unless-stopped"
+            with self._state_lock:
+                self._soft_op = {
+                    "active": True,
+                    "type": "shutdown",
+                    "step": 0,
+                    "done": False,
+                    "error": None,
+                    "message": "Preparando el apagado suave…",
+                    "destinationId": destination_id,
+                    "destinationName": label,
+                }
+            self._add_action_log(
+                "warn",
+                f"Apagado suave solicitado: los jugadores se transferirán a «{label}» ({target['host']}:{target['port']}).",
+            )
+            threading.Thread(
+                target=self._soft_shutdown_worker,
+                args=(defn, target, primary_target, text, color, delay, old_policy),
+                name="soft-shutdown",
+                daemon=True,
+            ).start()
+
+    def _soft_shutdown_worker(self, defn, target, primary_target, text, color, delay, old_policy) -> None:
+        step = 0
+        label = defn.get("worldName") or defn.get("name") or defn["id"]
+        cname = self._secondary_container_name(defn)
+        try:
+            # Paso 0: instancia destino lista (y con accepts-transfers=true).
+            step = 0
+            if self._secondary_is_running(defn):
+                self._set_soft_step(step, f"Comprobando la instancia destino «{label}»…")
+                self._ensure_secondary_accepts_transfers(defn)
+            else:
+                self._set_soft_step(step, f"Iniciando la instancia destino «{label}»…")
+                self._start_secondary_container(defn)
+                if not self._wait_secondary_rcon_ready(cname, RCON_READY_TIMEOUT):
+                    raise RuntimeError(f"La instancia destino «{label}» no respondió por RCON.")
+                self._refresh_instances_runtime()
+                self._add_action_log("info", f"Instancia destino «{label}» iniciada y lista para recibir jugadores.")
+
+            # Paso 1: anuncio en barra de jefe en el servidor principal.
+            step = 1
+            self._set_soft_step(step, "Mostrando el anuncio en la barra de jefe…")
+            self._show_bossbar(self.container, text, color)
+            self._add_action_log("rcon", f"bossbar add {BOSSBAR_ID} {json.dumps({'text': text}, ensure_ascii=False)}")
+            if delay > 0:
+                self._soft_countdown(self.container, delay)
+
+            # Paso 2: transferir a todos los jugadores al mundo destino.
+            step = 2
+            self._set_soft_step(step, f"Transfiriendo jugadores a «{label}»…")
+            transfer_cmd = f"transfer {target['host']} {int(target['port'])} @a"
+            self._rcon_in(self.container, transfer_cmd, required=True)
+            self._add_action_log("rcon", transfer_cmd)
+            self._add_action_log("ok", f"Jugadores transferidos a «{label}» ({target['host']}:{target['port']}).")
+            self._hide_bossbar(self.container)
+            if not self._stop_event.wait(2.0):
+                pass
+            try:
+                self._show_bossbar(cname, text, color)
+            except Exception:
+                pass
+
+            # Paso 3: guardar y apagar el servidor principal sin reinicio automático.
+            step = 3
+            self._set_soft_step(step, "Apagando el servidor principal…")
+            self._rcon_in(self.container, "save-all", timeout=12.0, required=False)
+            self._update_restart_policy("no")
+            self._add_action_log("rcon", "stop")
+            self._rcon_in(self.container, "stop", timeout=8.0, required=False)
+            if not self._wait_container_running(False, timeout=30.0):
+                try:
+                    self.docker.stop(self.container, timeout=15)
+                except DockerError:
+                    pass
+                if not self._wait_container_running(False, timeout=10.0):
+                    raise RuntimeError("El servidor principal no se detuvo a tiempo.")
+
+            # Paso 4: persistir el estado activo del apagado suave.
+            step = 4
+            self._set_soft_step(step, "Guardando el estado del apagado suave…")
+            now = utc_now_iso()
+            with self._state_lock:
+                self._soft_state = {
+                    **self._default_soft_state(),
+                    "active": True,
+                    "destinationId": defn["id"],
+                    "destinationName": label,
+                    "destinationPort": int(defn.get("port") or 0),
+                    "destinationHost": target["host"],
+                    "destinationTransferPort": int(target["port"]),
+                    "destinationSource": target.get("source"),
+                    "primaryName": self.container,
+                    "primaryTarget": copy.deepcopy(primary_target),
+                    "primaryOldPolicy": old_policy,
+                    "bossbarText": text,
+                    "bossbarColor": color,
+                    "startedAt": now,
+                }
+            self._persist_soft_state()
+            self.refresh_state()
+            with self._state_lock:
+                self._soft_op = {
+                    "active": False,
+                    "type": "shutdown",
+                    "step": 5,
+                    "done": True,
+                    "error": None,
+                    "message": "Apagado suave completado.",
+                    "destinationId": defn["id"],
+                    "destinationName": label,
+                }
+            self._add_action_log("ok", f"Apagado suave completado: servidor principal apagado y jugadores en «{label}».")
+        except Exception as exc:
+            message = str(exc) or "Error inesperado durante el apagado suave."
+            try:
+                self._hide_bossbar(self.container)
+            except Exception:
+                pass
+            # Si el principal quedó detenido por un fallo antes de guardar el estado, intentar recuperarlo.
+            with self._state_lock:
+                soft_active = bool(self._soft_state.get("active"))
+            if not soft_active:
+                try:
+                    inspect = self.docker.inspect(self.container)
+                    primary_running = bool(((inspect.get("State") or {}).get("Running")))
+                except DockerError:
+                    primary_running = False
+                if not primary_running:
+                    try:
+                        self._update_restart_policy(old_policy)
+                    except Exception:
+                        pass
+                    try:
+                        self.docker.start(self.container)
+                    except Exception:
+                        pass
+            with self._state_lock:
+                self._soft_op = {
+                    "active": False,
+                    "type": "shutdown",
+                    "step": step,
+                    "done": True,
+                    "error": message,
+                    "message": message,
+                    "destinationId": defn["id"],
+                    "destinationName": label,
+                }
+            self._add_action_log("error", f"No se pudo completar el apagado suave: {message}")
+            try:
+                self.refresh_state()
+                self._refresh_instances_runtime()
+            except Exception:
+                pass
+
+    def start_soft_return(self, raw_bossbar_text=None, raw_color=None, raw_delay=None) -> None:
+        with self._action_lock:
+            with self._state_lock:
+                if self._soft_op and self._soft_op.get("active"):
+                    raise ActionError("Ya hay un apagado suave o una devolución en curso.", 409)
+                if not self._soft_state.get("active"):
+                    raise ActionError("No hay ningún apagado suave activo.", 409)
+                if self._restart and self._restart.get("active"):
+                    raise ActionError("Hay un reinicio en curso. Espera a que termine.", 409)
+                if self._world_op and self._world_op.get("active"):
+                    raise ActionError("Hay una operación de mundos en curso. Espera a que termine.", 409)
+                if self._profile_op and self._profile_op.get("active"):
+                    raise ActionError("Hay una actualización del perfil en curso. Espera a que termine.", 409)
+                soft_snapshot = copy.deepcopy(self._soft_state)
+                primary_port = int(self._primary_port or MINECRAFT_PORT)
+            dest_name = soft_snapshot.get("destinationName") or "el mundo alternativo"
+            default_text = f"El mundo original está listo. Te devolvemos desde «{dest_name}»…"
+            text = normalize_bossbar_text(raw_bossbar_text, default=default_text)
+            color = normalize_bossbar_color(raw_color)
+            delay = normalize_delay_seconds(raw_delay, 4.0)
+            primary_target = soft_snapshot.get("primaryTarget")
+            if not isinstance(primary_target, dict) or not primary_target.get("host"):
+                primary_target = self._target_from_tunnel_for_port(primary_port) or self._target_from_lan(primary_port)
+            with self._state_lock:
+                self._soft_op = {
+                    "active": True,
+                    "type": "return",
+                    "step": 0,
+                    "done": False,
+                    "error": None,
+                    "message": "Preparando el regreso al mundo original…",
+                }
+            self._add_action_log("warn", "Devolución al mundo original solicitada. Iniciando el servidor principal…")
+            threading.Thread(
+                target=self._soft_return_worker,
+                args=(soft_snapshot, primary_target, text, color, delay),
+                name="soft-return",
+                daemon=True,
+            ).start()
+
+    def _soft_return_worker(self, soft_snapshot, primary_target, text, color, delay) -> None:
+        step = 0
+        old_policy = soft_snapshot.get("primaryOldPolicy") or "unless-stopped"
+        try:
+            # Paso 0: preparar y arrancar el servidor principal (aceptando transfers).
+            step = 0
+            self._set_soft_step(step, "Iniciando el servidor principal…")
+            ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
+            self._update_restart_policy(old_policy)
+            try:
+                inspect = self.docker.inspect(self.container)
+                primary_running = bool(((inspect.get("State") or {}).get("Running")))
+            except DockerError:
+                primary_running = False
+            if not primary_running:
+                try:
+                    self.docker.start(self.container)
+                except DockerError as exc:
+                    raise RuntimeError(f"No se pudo iniciar el contenedor principal: {exc}") from exc
+                if not self._wait_container_running(True, timeout=35.0):
+                    raise RuntimeError("El contenedor principal no volvió a iniciarse.")
+            if not self._wait_rcon_ready(RCON_READY_TIMEOUT):
+                raise RuntimeError("El servidor principal no respondió por RCON después de iniciar.")
+            self.refresh_state()
+            self._add_action_log("ok", "Servidor principal de nuevo en línea.")
+
+            # Paso 1: avisar en la instancia destino y devolver a todos los jugadores.
+            step = 1
+            dest_id = soft_snapshot.get("destinationId")
+            with self._instances_lock:
+                dest_defn = next((copy.deepcopy(d) for d in self._instances_items if d.get("id") == dest_id), None)
+            dest_name = soft_snapshot.get("destinationName") or (dest_defn.get("worldName") if dest_defn else None) or dest_id or "el mundo alternativo"
+            if dest_defn is not None and self._secondary_is_running(dest_defn):
+                cname = self._secondary_container_name(dest_defn)
+                self._set_soft_step(step, f"Devolviendo jugadores desde «{dest_name}»…")
+                self._show_bossbar(cname, text, color)
+                if delay > 0:
+                    self._soft_countdown(cname, delay)
+                transfer_cmd = f"transfer {primary_target['host']} {int(primary_target['port'])} @a"
+                self._rcon_in(cname, transfer_cmd, required=True)
+                self._add_action_log("rcon", transfer_cmd)
+                self._add_action_log("ok", f"Jugadores devueltos al mundo original ({primary_target['host']}:{primary_target['port']}).")
+                self._hide_bossbar(cname)
+                if self._stop_event.wait(2.0):
+                    pass
+            else:
+                self._add_action_log("warn", "La instancia destino no está en ejecución; no había jugadores que devolver.")
+
+            # Paso 2: limpiar el estado de apagado suave.
+            step = 2
+            self._set_soft_step(step, "Finalizando la devolución…")
+            now = utc_now_iso()
+            with self._state_lock:
+                self._soft_state = {
+                    **self._default_soft_state(),
+                    "active": False,
+                    "lastReturnAt": now,
+                    "lastDestinationId": dest_id,
+                    "lastDestinationName": dest_name,
+                }
+            self._persist_soft_state()
+            self.refresh_state()
+            with self._state_lock:
+                self._soft_op = {
+                    "active": False,
+                    "type": "return",
+                    "step": 3,
+                    "done": True,
+                    "error": None,
+                    "message": "Jugadores devueltos al mundo original.",
+                }
+            self._add_action_log("ok", "Todos los jugadores han vuelto al mundo original. El servidor principal está en línea.")
+        except Exception as exc:
+            message = str(exc) or "Error inesperado durante la devolución al mundo original."
+            with self._state_lock:
+                self._soft_op = {
+                    "active": False,
+                    "type": "return",
+                    "step": step,
+                    "done": True,
+                    "error": message,
+                    "message": message,
+                }
+            self._add_action_log("error", f"No se pudo devolver a todos al mundo original: {message}")
+            try:
+                self.refresh_state()
+                self._refresh_instances_runtime()
+            except Exception:
+                pass
+
+    def action_bossbar_announce(self, raw_message, raw_color=None) -> dict:
+        text = normalize_bossbar_text(raw_message)
+        color = normalize_bossbar_color(raw_color)
+        with self._action_lock:
+            with self._state_lock:
+                if self._soft_op and self._soft_op.get("active"):
+                    raise ActionError("Hay un apagado suave o una devolución en curso. Espera a que termine.", 409)
+                soft_active = bool(self._soft_state.get("active"))
+                soft_snapshot = copy.deepcopy(self._soft_state)
+                primary_online = self._server_cache.get("state") == "online"
+            targets = []
+            if soft_active:
+                with self._instances_lock:
+                    dest_defn = next(
+                        (copy.deepcopy(d) for d in self._instances_items if d.get("id") == soft_snapshot.get("destinationId")),
+                        None,
+                    )
+                if dest_defn is not None and self._secondary_is_running(dest_defn):
+                    cname = self._secondary_container_name(dest_defn)
+                    self._show_bossbar(cname, text, color)
+                    targets.append(cname)
+            if primary_online:
+                self._show_bossbar(self.container, text, color)
+                targets.append(self.container)
+            if not targets:
+                raise ActionError("No hay ningún servidor en línea donde mostrar la barra de jefe.", 409)
+            payload = json.dumps({"text": text}, ensure_ascii=False)
+            self._add_action_log("rcon", f"bossbar add {BOSSBAR_ID} {payload}")
+            self._add_action_log("chat", f"Barra de jefe: {text}")
+            self._add_action_log("ok", f"Anuncio en barra de jefe enviado a {', '.join(targets)}.")
+            self._refresh_after_action()
+        return {"text": text, "color": color, "targets": targets}
 
     # ----------------------------- watchdog de RAM ------------------------
     def _set_watchdog_alert(self, level: str, title: str, message: str, instance_id=None) -> None:
@@ -4846,10 +5610,30 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/instances/primary-memory": lambda p: self.bridge.set_primary_memory(p.get("memoryGb")),
             "/api/watchdog/dismiss": lambda p: self.bridge.dismiss_watchdog_alert(),
         }
-        if path in instance_routes:
+        soft_routes = {
+            "/api/soft/options": lambda p: self.bridge.soft_options(),
+            "/api/soft/shutdown": lambda p: self.bridge.start_soft_shutdown(
+                p.get("destinationId"),
+                p.get("bossbarText"),
+                p.get("bossbarColor"),
+                p.get("destinationHost"),
+                p.get("destinationPort"),
+                p.get("delaySeconds"),
+            ),
+            "/api/soft/return": lambda p: self.bridge.start_soft_return(
+                p.get("bossbarText"),
+                p.get("bossbarColor"),
+                p.get("delaySeconds"),
+            ),
+            "/api/soft/bossbar": lambda p: self.bridge.action_bossbar_announce(
+                p.get("message"),
+                p.get("color") or p.get("bossbarColor"),
+            ),
+        }
+        if path in instance_routes or path in soft_routes:
             try:
                 payload = self._read_json_body()
-                result = instance_routes[path](payload)
+                result = (instance_routes.get(path) or soft_routes[path])(payload)
                 self._send_json(200, {"ok": True, "state": self.bridge.get_state(), "result": result})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
@@ -4900,6 +5684,11 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 payload.get("subtitle"),
                 payload.get("mode") or "chat",
                 payload.get("times"),
+            )
+        if action_type in ("bossbar_announce", "announce_bossbar"):
+            return bridge.action_bossbar_announce(
+                payload.get("message"),
+                payload.get("color") or payload.get("bossbarColor"),
             )
         if action_type == "run_command":
             return bridge.action_run_command(payload.get("command"))

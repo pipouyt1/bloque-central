@@ -130,6 +130,18 @@ El modal **Anunciar** del Resumen permite elegir entre:
 
 Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundido de 0,5 s), `title @a subtitle {"text":"..."}` si hay subtítulo y `title @a title {"text":"..."}`. El texto va como componente JSON de Minecraft, por lo que comillas y caracteres especiales funcionan; queda en la actividad reciente como `Pantalla completa: título — subtítulo`.
 
+## Apagado suave y barra de jefe
+
+En la tarjeta de la instancia principal de **Instancias** hay un botón **Apagado suave** para apagar `mc-server` sin dejar tirados a los jugadores:
+
+- **Destino**: eliges una instancia secundaria; si está detenida se arranca sola y el panel se asegura de poner `accepts-transfers=true` en su `server.properties`. La dirección de destino se rellena con el dominio del túnel de playit activo de esa instancia (puerto 25565 para túneles Minecraft Java) o con la dirección LAN, y se puede editar a mano.
+- **Barra de jefe**: el modal permite escribir el mensaje, elegir color y segundos de aviso. El backend usa `/bossbar` (`bossbar add bloque:aviso ...`, `color`, `style`, `max`, `value` decreciente durante la cuenta atrás, `players @a`, `visible`) y muestra la barra también en el mundo destino al llegar.
+- **Transferencia y apagado**: ejecuta `transfer <host> <puerto> @a` por RCON (requiere Minecraft Java 1.20.5+ en servidor y cliente), guarda, pausa el reinicio automático y detiene el contenedor principal.
+- **Mientras está activo**: aparece un aviso global con los botones **Barra de jefe** (manda anuncios al mundo destino) y **Devolver a todos**. El estado se guarda en `bloque-central/soft-shutdown.json` y sobrevive a reinicios del add-on.
+- **Devolver al mundo original**: arranca el servidor principal (con `accepts-transfers=true` y su política de reinicio restaurada), espera a RCON, avisa con otra barra de jefe en la instancia destino y ejecuta `transfer` desde el destino hacia el dominio del túnel principal para devolver a todos los jugadores.
+- **Anunciar → Barra de jefe**: el modal **Anunciar** tiene una tercera pestaña para enviar anuncios con barra de jefe en cualquier momento (al mundo destino si hay apagado suave activo; si no, al servidor principal).
+- **Requisitos**: los jugadores que entran por playit.gg necesitan un túnel activo para el puerto de la instancia destino (y para el principal de vuelta) con dominio válido. La operación se bloquea mientras haya otro reinicio, cambio de mundo o actualización de perfil en curso.
+
 ## Inicio de sesión del panel
 
 El panel añade su propio inicio de sesión con usuario y contraseña, **independiente de las cuentas de Home Assistant**, para que una cuenta invitado o alguien no deseado con acceso al panel desde HA no pueda ver ni controlar el servidor:

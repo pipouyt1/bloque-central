@@ -124,6 +124,31 @@
     { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando que RCON responda' },
   ];
 
+  const SOFT_SHUTDOWN_FALLBACK_STEPS = [
+    { key: 'prepare', label: 'Preparando el mundo destino', detail: 'Iniciando la instancia secundaria y aceptando transferencias' },
+    { key: 'notice', label: 'Mostrando la barra de jefe', detail: 'Avisando a los jugadores conectados' },
+    { key: 'transfer', label: 'Transfiriendo jugadores', detail: 'Enviando a todos al mundo destino' },
+    { key: 'stop', label: 'Apagando el servidor principal', detail: 'Guardando el mundo y deteniendo mc-server' },
+    { key: 'save', label: 'Guardando estado', detail: 'El servidor principal queda apagado suavemente' },
+  ];
+
+  const SOFT_RETURN_FALLBACK_STEPS = [
+    { key: 'start', label: 'Iniciando el servidor principal', detail: 'Arrancando mc-server y esperando RCON' },
+    { key: 'notice', label: 'Avisando en el mundo destino', detail: 'Barra de jefe con la cuenta atrás' },
+    { key: 'transfer', label: 'Devolviendo a todos', detail: 'Transfiriendo jugadores al mundo original' },
+    { key: 'finish', label: 'Finalizando', detail: 'Servidor principal de vuelta en línea' },
+  ];
+
+  const BOSSBAR_COLORS = [
+    { value: 'yellow', label: 'Amarillo' },
+    { value: 'green', label: 'Verde' },
+    { value: 'blue', label: 'Azul' },
+    { value: 'red', label: 'Rojo' },
+    { value: 'purple', label: 'Morado' },
+    { value: 'pink', label: 'Rosa' },
+    { value: 'white', label: 'Blanco' },
+  ];
+
   const SERVER_ICON_FALLBACK_SVG = `<svg viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true">
     <rect x="4" y="7" width="24" height="19" fill="#8a5a34"/>
     <rect x="4" y="7" width="24" height="8" fill="#67c84a"/>
@@ -494,8 +519,11 @@
     if (cancel && document.contains(cancel)) cancel.focus({ preventScroll: true });
   }
 
-  function openAnnounceModal() {
-    if (!ui.state || ui.state.server.state !== 'online') return;
+  function openAnnounceModal(initialMode = 'chat') {
+    if (!ui.state) return;
+    const startMode = initialMode === 'bossbar' ? 'bossbar' : initialMode === 'title' ? 'title' : 'chat';
+    const softActive = Boolean(ui.state.soft && ui.state.soft.active);
+    if (ui.state.server.state !== 'online' && !(softActive && startMode === 'bossbar')) return;
 
     const html = `
       <div class="modal-backdrop">
@@ -507,6 +535,7 @@
           <div class="announce-mode-tabs" role="group" aria-label="Tipo de anuncio">
             <button type="button" class="announce-mode-btn active" data-announce-mode="chat" aria-pressed="true">${icon('megaphone')} Chat</button>
             <button type="button" class="announce-mode-btn" data-announce-mode="title" aria-pressed="false">${icon('monitor')} Pantalla completa</button>
+            <button type="button" class="announce-mode-btn" data-announce-mode="bossbar" aria-pressed="false">${icon('bar-chart')} Barra de jefe</button>
           </div>
           <form class="modal-form" id="announce-form" novalidate>
             <label class="form-label" for="announce-input" id="announce-main-label">Mensaje</label>
@@ -526,12 +555,22 @@
                 <option value="8">8 segundos</option>
               </select>
             </div>
+            <div id="announce-bossbar-color-wrap" hidden>
+              <label class="form-label" for="announce-bossbar-color">Color de la barra de jefe</label>
+              <select class="input" id="announce-bossbar-color">
+                ${BOSSBAR_COLORS.map((c) => `<option value="${c.value}"${c.value === 'yellow' ? ' selected' : ''}>${c.label}</option>`).join('')}
+              </select>
+            </div>
             <div id="announce-preview" class="announce-preview" hidden aria-hidden="true">
               <div class="announce-preview-bar">${icon('monitor')} Vista previa en el juego</div>
               <div class="announce-preview-screen">
                 <div class="announce-preview-title" id="announce-preview-title">Tu título aquí</div>
                 <div class="announce-preview-sub" id="announce-preview-sub"></div>
               </div>
+            </div>
+            <div id="announce-bossbar-preview" class="announce-bossbar-preview" data-color="yellow" hidden aria-hidden="true">
+              <div class="announce-bossbar-label"><span id="announce-bossbar-preview-text">Tu anuncio aquí</span></div>
+              <div class="announce-bossbar-track"><span></span></div>
             </div>
             <p class="form-error" id="announce-error" role="alert" hidden></p>
             <div class="modal-actions">
@@ -553,9 +592,13 @@
     const subtitleCount = $('#announce-subtitle-count', root);
     const durationWrap = $('#announce-duration-wrap', root);
     const durationSelect = $('#announce-duration', root);
+    const bossbarColorWrap = $('#announce-bossbar-color-wrap', root);
+    const bossbarColor = $('#announce-bossbar-color', root);
     const preview = $('#announce-preview', root);
     const previewTitle = $('#announce-preview-title', root);
     const previewSub = $('#announce-preview-sub', root);
+    const bossbarPreview = $('#announce-bossbar-preview', root);
+    const bossbarPreviewText = $('#announce-bossbar-preview-text', root);
     const error = $('#announce-error', root);
     const sendBtn = $('#announce-send', root);
 
@@ -574,6 +617,11 @@
     };
 
     const updatePreview = () => {
+      if (mode === 'bossbar') {
+        bossbarPreviewText.textContent = input.value.trim() || 'Tu anuncio aquí';
+        bossbarPreview.dataset.color = bossbarColor.value || 'yellow';
+        return;
+      }
       if (mode !== 'title') return;
       const title = input.value.trim();
       const subtitle = subtitleInput.value.trim();
@@ -583,8 +631,9 @@
     };
 
     const setMode = (nextMode) => {
-      mode = nextMode === 'title' ? 'title' : 'chat';
+      mode = nextMode === 'title' ? 'title' : nextMode === 'bossbar' ? 'bossbar' : 'chat';
       const isTitle = mode === 'title';
+      const isBossbar = mode === 'bossbar';
       $$('.announce-mode-btn', root).forEach((btn) => {
         const active = btn.dataset.announceMode === mode;
         btn.classList.toggle('active', active);
@@ -592,14 +641,22 @@
       });
       help.innerHTML = isTitle
         ? 'El título aparecerá <strong>en toda la pantalla</strong> de todos los jugadores con letra grande. El subtítulo es opcional y se muestra debajo.'
-        : 'El mensaje aparecerá en el chat de todos los jugadores conectados mediante <code>say</code>.';
-      mainLabel.textContent = isTitle ? 'Título (letra grande)' : 'Mensaje';
-      input.maxLength = isTitle ? 90 : 200;
-      input.rows = isTitle ? 2 : 3;
-      input.placeholder = isTitle ? 'Ej.: ¡EVENTO PVP!' : 'Ej.: ¡Evento PvP esta noche a las 21:00!';
+        : isBossbar
+          ? 'El mensaje aparecerá en la <strong>barra de jefe</strong> (la barra superior de la pantalla) de los jugadores. Durante un apagado suave se envía al mundo destino; si no, al servidor principal.'
+          : 'El mensaje aparecerá en el chat de todos los jugadores conectados mediante <code>say</code>.';
+      mainLabel.textContent = isTitle ? 'Título (letra grande)' : isBossbar ? 'Mensaje para la barra de jefe' : 'Mensaje';
+      input.maxLength = isTitle ? 90 : isBossbar ? 160 : 200;
+      input.rows = isTitle || isBossbar ? 2 : 3;
+      input.placeholder = isTitle
+        ? 'Ej.: ¡EVENTO PVP!'
+        : isBossbar
+          ? 'Ej.: ¡Evento PvP en 10 minutos!'
+          : 'Ej.: ¡Evento PvP esta noche a las 21:00!';
       subtitleWrap.hidden = !isTitle;
       durationWrap.hidden = !isTitle;
       preview.hidden = !isTitle;
+      bossbarColorWrap.hidden = !isBossbar;
+      bossbarPreview.hidden = !isBossbar;
       error.hidden = true;
       updateCounts();
       updatePreview();
@@ -621,6 +678,10 @@
       updatePreview();
       error.hidden = true;
     });
+    bossbarColor.addEventListener('change', () => {
+      updatePreview();
+      error.hidden = true;
+    });
 
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
@@ -638,6 +699,28 @@
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const message = input.value.trim();
+      if (mode === 'bossbar') {
+        if (!message) {
+          showError('Escribe un mensaje para la barra de jefe.');
+          input.focus();
+          return;
+        }
+        if (message.length > 160) {
+          showError('El mensaje de la barra de jefe no puede superar los 160 caracteres.');
+          input.focus();
+          return;
+        }
+        if (actionLock) return;
+        const color = bossbarColor.value || 'yellow';
+        sendBtn.disabled = true;
+        sendBtn.innerHTML = `${icon('loader', 'spin')} Enviando…`;
+        closeModal();
+        await performAction(
+          () => api.announce({ mode: 'bossbar', message, color }),
+          'Anuncio en barra de jefe enviado'
+        );
+        return;
+      }
       if (mode === 'title') {
         if (!message) {
           showError('Escribe un título para mostrar en pantalla completa.');
@@ -681,7 +764,7 @@
       await performAction(() => api.announce({ mode: 'chat', message }), 'Anuncio enviado al chat');
     });
 
-    setMode('chat');
+    setMode(startMode);
   }
 
   async function performAction(fn, successMessage) {
@@ -2290,12 +2373,34 @@
     return '';
   }
 
+  function renderSoftBanner(s) {
+    const soft = (s && s.soft) || {};
+    if (!soft.active) return '';
+    const destName = escapeHtml(soft.destinationName || 'el mundo alternativo');
+    const host = escapeHtml(soft.destinationHost || '—');
+    const port = escapeHtml(String(soft.destinationTransferPort || '—'));
+    return `
+      <div class="soft-banner" role="status">
+        <span class="soft-banner-ico">${icon('power')}</span>
+        <div class="ram-banner-text">
+          <strong>Servidor principal apagado suavemente</strong>
+          <span>Los jugadores están en <strong>«${destName}»</strong> (<code>${host}:${port}</code>). El mundo original está guardado; pulsa <strong>Devolver a todos</strong> para reactivarlo y traerlos de vuelta.</span>
+        </div>
+        <div class="ram-banner-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-action="open-bossbar-announce">${icon('bar-chart')} Barra de jefe</button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="soft-return">${icon('rotate')} Devolver a todos</button>
+        </div>
+      </div>`;
+  }
+
   function renderInstances(s) {
     const inst = normalizeInstances(s);
     const primary = inst.primary;
     const items = inst.items;
     const ram = s.ram || {};
     const wd = s.watchdog || {};
+    const soft = (s && s.soft) || {};
+    const softActive = Boolean(soft.active);
     const inactiveWorlds = getInactiveWorlds(s);
     const ramOk = Boolean(ram.ok);
     const total = Number(ram.totalGb) || 0;
@@ -2469,7 +2574,7 @@
               <h3 class="world-name">${escapeHtml(primary.name || 'mc-server')}</h3>
               <p class="world-meta">${icon('shield')} Instancia principal · siempre protegida</p>
             </div>
-            <span class="mini-pill tone-${s.server.state === 'online' ? 'green' : 'neutral'}">${icon(s.server.state === 'online' ? 'zap' : 'clock')} ${escapeHtml(primaryState.label)}</span>
+            <span class="mini-pill tone-${softActive && s.server.state !== 'online' ? 'red' : s.server.state === 'online' ? 'green' : 'neutral'}">${icon(softActive && s.server.state !== 'online' ? 'power' : s.server.state === 'online' ? 'zap' : 'clock')} ${escapeHtml(softActive && s.server.state !== 'online' ? 'Apagado suave' : primaryState.label)}</span>
           </div>
           <div class="instance-facts">
             <span class="chip">${icon('wifi')} Puerto ${escapeHtml(String(primary.port ?? 25565))}</span>
@@ -2485,6 +2590,22 @@
             </div>
             <p class="form-hint">Presupuesto declarado que se muestra en el panel; los estimados de nuevas instancias usan la RAM disponible real del host (disponible − reserva HA). La RAM real del contenedor principal se ajusta con <code>MEMORY</code> en su configuración de Docker; el panel no lo recrea para no interrumpir el servidor.</p>
           </form>
+          <div class="primary-soft-actions">
+            ${softActive ? `
+              <div class="instance-paused-note soft-note">
+                ${icon('power')}
+                <div>
+                  <strong>Apagado suave activo.</strong>
+                  <span>Los jugadores están en «${escapeHtml(soft.destinationName || 'el mundo alternativo')}» (${escapeHtml(String(soft.destinationHost || '—'))}:${escapeHtml(String(soft.destinationTransferPort || '—'))}). El servidor principal está apagado; pulsa «Devolver al mundo original» para arrancarlo y traerlos de vuelta.</span>
+                </div>
+              </div>
+              <div class="instance-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-action="open-bossbar-announce">${icon('bar-chart')} Anuncio barra de jefe</button>
+                <button type="button" class="btn btn-primary btn-sm" data-action="soft-return">${icon('rotate')} Devolver al mundo original</button>
+              </div>` : `
+              <button type="button" class="btn btn-warn btn-sm primary-soft-btn" data-action="soft-shutdown" ${s.server.state === 'online' && items.length ? '' : 'disabled'} title="${items.length ? 'Apaga el servidor principal transfiriendo a los jugadores a otro mundo' : 'Crea primero una instancia secundaria (otro mundo)'}">${icon('power')} Apagado suave</button>
+              <p class="form-hint">${items.length ? 'Transfiere a los jugadores a una instancia secundaria con barra de jefe y apaga el principal; después podrás devolverlos.' : 'Crea una instancia secundaria en esta misma pestaña para poder transferir jugadores a otro mundo.'}</p>`}
+          </div>
         </article>
         ${secondaryMarkup}
         ${createTile}
@@ -2594,7 +2715,10 @@
   }
 
   function updateChrome(s) {
-    const st = STATE_META[s.server.state] || STATE_META.offline;
+    const softActive = Boolean(s.soft && s.soft.active);
+    const st = (softActive && s.server.state !== 'online')
+      ? { label: 'Apagado suave', status: 'offline', side: 'is-offline', hero: 'is-offline', busy: false }
+      : (STATE_META[s.server.state] || STATE_META.offline);
     const online = s.server.state === 'online';
 
     const pill = $('#status-pill');
@@ -2618,7 +2742,7 @@
     if (badge) badge.textContent = String(s.players.length);
 
     const bannerRoot = $('#ram-banner-root');
-    if (bannerRoot) bannerRoot.innerHTML = renderRamBanner(s);
+    if (bannerRoot) bannerRoot.innerHTML = renderSoftBanner(s) + renderRamBanner(s);
 
     const instBadge = $('#nav-instances-badge');
     if (instBadge) {
@@ -2947,6 +3071,298 @@
     closeModal(true);
     ui.drafts = Object.create(null);
     showAuthScreen('Has cerrado sesión. Vuelve a iniciar sesión para entrar.');
+  }
+
+  /* ------------------------------------------------------------------------
+     Apagado suave + devolución al mundo original
+     ------------------------------------------------------------------------ */
+  function softDefaultText(destName) {
+    return `El servidor principal se apaga. Te llevamos a «${destName}»…`;
+  }
+
+  function runSoftShutdownFlow(payload) {
+    runProgressFlow({
+      runningTitle: 'Apagado suave en curso',
+      subtitle: 'Preparando el mundo destino, avisando con la barra de jefe y apagando el servidor principal…',
+      successTitle: 'Apagado suave completado',
+      successSubtitle: 'El servidor principal está apagado y los jugadores están en el mundo destino.',
+      successNote: 'Usa «Devolver a todos» cuando quieras traerlos de vuelta.',
+      errorTitle: 'No se pudo completar el apagado suave',
+      successToast: 'Apagado suave completado',
+      errorToast: 'Falló el apagado suave',
+      fallbackSteps: SOFT_SHUTDOWN_FALLBACK_STEPS,
+      execute: (onStep) => api.startSoftShutdown(payload, onStep),
+    });
+  }
+
+  function runSoftReturnFlow(payload) {
+    runProgressFlow({
+      runningTitle: 'Devolviendo a todos al mundo original',
+      subtitle: 'Iniciando el servidor principal, avisando en el mundo destino y transfiriendo a los jugadores…',
+      successTitle: 'Todos de vuelta en el mundo original',
+      successSubtitle: 'El servidor principal está en línea y los jugadores han sido devueltos.',
+      successNote: 'El mundo destino sigue disponible en la pestaña Instancias.',
+      errorTitle: 'No se pudo completar la devolución',
+      successToast: 'Jugadores devueltos al mundo original',
+      errorToast: 'Falló la devolución al mundo original',
+      fallbackSteps: SOFT_RETURN_FALLBACK_STEPS,
+      execute: (onStep) => api.startSoftReturn(payload, onStep),
+    });
+  }
+
+  async function openSoftShutdownModal() {
+    if (!ui.state || actionLock) return;
+    if (ui.state.server.state !== 'online') {
+      showToast('El servidor principal no está en línea en este momento.', 'error');
+      return;
+    }
+    let options = null;
+    try {
+      options = await api.softOptions();
+    } catch (err) {
+      showToast(err && err.message ? err.message : 'No se pudieron cargar los mundos destino.', 'error');
+      return;
+    }
+    const destinations = (options && Array.isArray(options.destinations)) ? options.destinations : [];
+    if (!destinations.length) {
+      openConfirm({
+        tone: 'gold',
+        iconName: 'server',
+        title: 'No hay mundo destino',
+        message: 'Para hacer un apagado suave necesitas al menos una <strong>instancia secundaria</strong> (otro mundo en otro puerto) que reciba a los jugadores. Créala primero en la pestaña Instancias.',
+        confirmText: 'Ir a Instancias',
+        cancelText: 'Cerrar',
+        onConfirm: () => { switchView('instances'); },
+      });
+      return;
+    }
+    const targetFor = (dest) => dest.transferTarget || dest.lanTarget || { host: '', port: dest.port, source: 'lan' };
+    const first = destinations[0];
+    const initialTarget = targetFor(first);
+    const initialText = softDefaultText(first.name);
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="soft-shutdown-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon('power')}</div>
+          <h3 id="soft-shutdown-title">Apagado suave del servidor principal</h3>
+          <p>Los jugadores serán avisados con una <strong>barra de jefe</strong> y transferidos automáticamente a otro mundo. Después el servidor principal se apagará sin reiniciarse; podrás devolverlos cuando quieras.</p>
+          <form class="modal-form" id="soft-shutdown-form" novalidate autocomplete="off">
+            <label class="form-label" for="soft-dest-select">Mundo destino (instancia secundaria)</label>
+            <select class="input" id="soft-dest-select">
+              ${destinations.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)} · puerto ${escapeHtml(String(d.port))} · ${d.running ? 'en línea' : 'detenida'}</option>`).join('')}
+            </select>
+            <p class="form-hint soft-target-hint" id="soft-target-hint"></p>
+            <div class="instance-form-row">
+              <div>
+                <label class="form-label" for="soft-dest-host">Host de destino</label>
+                <input class="input" id="soft-dest-host" type="text" value="${escapeHtml(String(initialTarget.host || ''))}" placeholder="dominio.playit.gg o IP" spellcheck="false" autocomplete="off" />
+              </div>
+              <div>
+                <label class="form-label" for="soft-dest-port">Puerto de destino</label>
+                <input class="input" id="soft-dest-port" type="number" min="1" max="65535" value="${escapeHtml(String(initialTarget.port || first.port))}" />
+              </div>
+            </div>
+            <p class="form-hint">Los jugadores se conectan a esta dirección con <code>/transfer</code>. Para jugadores que entran por playit.gg debe ser el dominio del túnel de la instancia destino (los túneles Minecraft Java usan el puerto 25565).</p>
+            <label class="form-label" for="soft-bossbar-text">Anuncio en barra de jefe</label>
+            <input class="input" id="soft-bossbar-text" type="text" maxlength="160" value="${escapeHtml(initialText)}" placeholder="Mensaje para los jugadores" />
+            <div class="char-count" id="soft-bossbar-count">${initialText.length} / 160</div>
+            <div class="instance-form-row">
+              <div>
+                <label class="form-label" for="soft-bossbar-color">Color de la barra</label>
+                <select class="input" id="soft-bossbar-color">
+                  ${BOSSBAR_COLORS.map((c) => `<option value="${c.value}"${c.value === 'yellow' ? ' selected' : ''}>${c.label}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="form-label" for="soft-delay">Aviso antes de transferir</label>
+                <select class="input" id="soft-delay">
+                  <option value="3">3 segundos</option>
+                  <option value="5" selected>5 segundos</option>
+                  <option value="8">8 segundos</option>
+                  <option value="12">12 segundos</option>
+                </select>
+              </div>
+            </div>
+            <label class="protect-check">
+              <input type="checkbox" id="soft-confirm-check" />
+              <span>Entiendo que el servidor principal se apagará y los jugadores serán transferidos al mundo destino.</span>
+            </label>
+            <p class="form-error" data-error role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-warn" id="soft-shutdown-submit">${icon('power')} Apagar y transferir</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#soft-shutdown-form', root);
+    const select = $('#soft-dest-select', root);
+    const hostInput = $('#soft-dest-host', root);
+    const portInput = $('#soft-dest-port', root);
+    const hint = $('#soft-target-hint', root);
+    const bossInput = $('#soft-bossbar-text', root);
+    const bossCount = $('#soft-bossbar-count', root);
+    const colorSelect = $('#soft-bossbar-color', root);
+    const delaySelect = $('#soft-delay', root);
+    const confirmCheck = $('#soft-confirm-check', root);
+    const error = form.querySelector('[data-error]');
+    let currentDefaultText = initialText;
+
+    const updateTargetFields = (dest) => {
+      const target = targetFor(dest);
+      hostInput.value = target.host || '';
+      portInput.value = String(target.port || dest.port || '');
+      if (dest.transferTarget) {
+        hint.className = 'form-hint soft-target-hint is-ok';
+        hint.innerHTML = `${icon('check')} <span>Túnel de playit detectado para el puerto ${escapeHtml(String(dest.port))}: <code>${escapeHtml(String(dest.transferTarget.host))}</code>${Number(dest.transferTarget.port) !== 25565 ? ` · puerto ${escapeHtml(String(dest.transferTarget.port))}` : ''}.</span>`;
+      } else {
+        hint.className = 'form-hint soft-target-hint is-warn';
+        hint.innerHTML = `${icon('alert')} <span>Sin túnel de playit activo para el puerto ${escapeHtml(String(dest.port))}. Se usará la dirección LAN; los jugadores remotos no podrán entrar salvo que escribas aquí el dominio y puerto públicos.</span>`;
+      }
+    };
+    updateTargetFields(first);
+
+    select.addEventListener('change', () => {
+      const dest = destinations[select.selectedIndex] || destinations[0];
+      updateTargetFields(dest);
+      const newDefault = softDefaultText(dest.name);
+      if (!bossInput.value.trim() || bossInput.value.trim() === currentDefaultText) {
+        bossInput.value = newDefault;
+        bossCount.textContent = `${newDefault.length} / 160`;
+        bossCount.classList.toggle('is-near', newDefault.length >= 140);
+      }
+      currentDefaultText = newDefault;
+      error.hidden = true;
+    });
+    bossInput.addEventListener('input', () => {
+      bossCount.textContent = `${bossInput.value.length} / 160`;
+      bossCount.classList.toggle('is-near', bossInput.value.length >= 140);
+      error.hidden = true;
+    });
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      const dest = destinations[select.selectedIndex] || destinations[0];
+      const host = hostInput.value.trim();
+      const port = Number(portInput.value);
+      const text = bossInput.value.trim();
+      if (!host || /[\s/]/.test(host)) {
+        error.textContent = 'Escribe un host de destino válido (sin espacios ni barras).';
+        error.hidden = false;
+        hostInput.focus();
+        return;
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        error.textContent = 'El puerto de destino debe estar entre 1 y 65535.';
+        error.hidden = false;
+        portInput.focus();
+        return;
+      }
+      if (!text) {
+        error.textContent = 'Escribe un mensaje para la barra de jefe.';
+        error.hidden = false;
+        bossInput.focus();
+        return;
+      }
+      if (!confirmCheck.checked) {
+        error.textContent = 'Marca la casilla para confirmar el apagado suave.';
+        error.hidden = false;
+        confirmCheck.focus();
+        return;
+      }
+      closeModal();
+      runSoftShutdownFlow({
+        destinationId: dest.id,
+        destinationHost: host,
+        destinationPort: port,
+        bossbarText: text,
+        bossbarColor: colorSelect.value || 'yellow',
+        delaySeconds: Number(delaySelect.value) || 5,
+      });
+    });
+  }
+
+  function openSoftReturnModal() {
+    if (!ui.state || actionLock) return;
+    const soft = ui.state.soft || {};
+    if (!soft.active) {
+      showToast('No hay ningún apagado suave activo.', 'error');
+      return;
+    }
+    const destName = soft.destinationName || 'el mundo alternativo';
+    const defaultText = `El mundo original está listo. Te devolvemos desde «${destName}»…`;
+    const primaryTarget = soft.primaryTarget || {};
+    const targetLabel = primaryTarget.host ? `${primaryTarget.host}${primaryTarget.port ? `:${primaryTarget.port}` : ''}` : 'el mundo original';
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="soft-return-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-green">${icon('rotate')}</div>
+          <h3 id="soft-return-title">Devolver a todos al mundo original</h3>
+          <p>Se iniciará el servidor principal (<strong>${escapeHtml(soft.primaryName || 'mc-server')}</strong>), se avisará en <strong>«${escapeHtml(destName)}»</strong> con una barra de jefe y se transferirán todos los jugadores de vuelta a <code>${escapeHtml(targetLabel)}</code>.</p>
+          <form class="modal-form" id="soft-return-form" novalidate autocomplete="off">
+            <label class="form-label" for="soft-return-bossbar">Anuncio en barra de jefe (en el mundo destino)</label>
+            <input class="input" id="soft-return-bossbar" type="text" maxlength="160" value="${escapeHtml(defaultText)}" />
+            <div class="char-count" id="soft-return-count">${defaultText.length} / 160</div>
+            <div class="instance-form-row">
+              <div>
+                <label class="form-label" for="soft-return-color">Color de la barra</label>
+                <select class="input" id="soft-return-color">
+                  ${BOSSBAR_COLORS.map((c) => `<option value="${c.value}"${c.value === 'green' ? ' selected' : ''}>${c.label}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="form-label" for="soft-return-delay">Aviso antes de transferir</label>
+                <select class="input" id="soft-return-delay">
+                  <option value="3">3 segundos</option>
+                  <option value="5" selected>5 segundos</option>
+                  <option value="8">8 segundos</option>
+                </select>
+              </div>
+            </div>
+            <p class="form-error" data-error role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-primary" id="soft-return-submit">${icon('rotate')} Iniciar y devolver</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const form = $('#soft-return-form', root);
+    const bossInput = $('#soft-return-bossbar', root);
+    const count = $('#soft-return-count', root);
+    const colorSelect = $('#soft-return-color', root);
+    const delaySelect = $('#soft-return-delay', root);
+    const error = form.querySelector('[data-error]');
+
+    bossInput.addEventListener('input', () => {
+      count.textContent = `${bossInput.value.length} / 160`;
+      count.classList.toggle('is-near', bossInput.value.length >= 140);
+      error.hidden = true;
+    });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      const text = bossInput.value.trim();
+      if (!text) {
+        error.textContent = 'Escribe un mensaje para la barra de jefe.';
+        error.hidden = false;
+        bossInput.focus();
+        return;
+      }
+      closeModal();
+      runSoftReturnFlow({
+        bossbarText: text,
+        bossbarColor: colorSelect.value || 'yellow',
+        delaySeconds: Number(delaySelect.value) || 4,
+      });
+    });
   }
 
   /* ------------------------------------------------------------------------
@@ -3571,6 +3987,15 @@
         break;
       case 'open-announce':
         openAnnounceModal();
+        break;
+      case 'open-bossbar-announce':
+        openAnnounceModal('bossbar');
+        break;
+      case 'soft-shutdown':
+        openSoftShutdownModal();
+        break;
+      case 'soft-return':
+        openSoftReturnModal();
         break;
       case 'open-create-world':
         openCreateWorldModal();

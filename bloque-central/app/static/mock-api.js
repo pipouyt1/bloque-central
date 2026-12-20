@@ -165,6 +165,22 @@
           publicTunnel: null,
           publicUrl: '',
         },
+        soft: {
+          active: false,
+          destinationId: null,
+          destinationName: null,
+          destinationPort: null,
+          destinationHost: null,
+          destinationTransferPort: null,
+          destinationSource: null,
+          primaryTarget: null,
+          bossbarText: null,
+          bossbarColor: null,
+          startedAt: null,
+          lastReturnAt: null,
+          lastDestinationId: null,
+          lastDestinationName: null,
+        },
         instances: {
           primary: {
             id: 'primary',
@@ -221,7 +237,7 @@
           { id: nextLogId++, ts: isoAgo(2920), level: 'join', text: 'AlexCraft se ha unido al juego.' },
           { id: nextLogId++, ts: isoAgo(1340), level: 'join', text: 'LunaMine se ha unido al juego.' },
         ],
-        meta: { demo: true },
+        meta: { demo: true, softOp: null },
       };
     }
 
@@ -428,8 +444,21 @@
       const data = rawMessage && typeof rawMessage === 'object'
         ? { ...rawMessage }
         : { message: rawMessage, ...(options || {}) };
-      const mode = String(data.mode || 'chat').toLowerCase() === 'title' ? 'title' : 'chat';
+      const requestedMode = String(data.mode || 'chat').toLowerCase();
+      const mode = requestedMode === 'title' ? 'title' : requestedMode === 'bossbar' ? 'bossbar' : 'chat';
       const message = String(data.message ?? data.title ?? '').trim();
+      if (mode === 'bossbar') {
+        if (!message) throw new Error('Escribe un mensaje para la barra de jefe.');
+        if (message.length > 160) throw new Error('El mensaje de la barra de jefe no puede superar los 160 caracteres.');
+        const color = String(data.color || 'yellow').toLowerCase();
+        await delay(280);
+        this._log('rcon', `bossbar add bloque:aviso ${JSON.stringify({ text: message })}`);
+        this._log('rcon', `bossbar set bloque:aviso color ${color}`);
+        this._log('chat', `Barra de jefe: ${message}`);
+        this._log('ok', `Anuncio en barra de jefe enviado (${color}).`);
+        this._emit();
+        return;
+      }
       if (mode === 'title') {
         if (!message) throw new Error('Escribe un título para mostrar en pantalla completa.');
         if (message.length > 90) throw new Error('El título no puede superar los 90 caracteres.');
@@ -1008,6 +1037,156 @@
     async dismissWatchdog() {
       await delay(100);
       this.state.watchdog.alert = null;
+      this._emit();
+      return {};
+    }
+
+    /* ----------------------------------------------------------------------
+       Apagado suave + barra de jefe (simulación para la demo)
+       ---------------------------------------------------------------------- */
+
+    _mockTransferTarget(port) {
+      const tunnel = (this.state.playit.tunnels || []).find((t) => {
+        const type = String(t.tunnelType || '').toLowerCase();
+        return t.active && t.domain && Number(t.localPort) === Number(port) && type !== 'https' && type !== 'http';
+      });
+      if (!tunnel) return null;
+      const parts = String(tunnel.domain).split(':');
+      const host = parts[0];
+      const portNum = parts[1] && /^\d+$/.test(parts[1]) ? Number(parts[1]) : 25565;
+      return {
+        host,
+        port: portNum,
+        source: 'playit',
+        tunnel: { id: tunnel.id, name: tunnel.name, domain: tunnel.domain, tunnelType: tunnel.tunnelType, localPort: tunnel.localPort },
+      };
+    }
+
+    async softOptions() {
+      await delay(120);
+      const destinations = this.state.instances.items.map((item) => {
+        const target = this._mockTransferTarget(item.port);
+        return {
+          id: item.id,
+          name: item.worldName || item.name,
+          port: item.port,
+          running: Boolean(item.running),
+          protected: Boolean(item.protected),
+          transferTarget: target,
+          lanTarget: { host: '192.168.1.100', port: item.port, source: 'lan', tunnel: null },
+          tunnel: target ? target.tunnel : null,
+        };
+      });
+      const primaryTarget = this._mockTransferTarget(25565) || { host: '192.168.1.100', port: 25565, source: 'lan', tunnel: null };
+      return clone({ destinations, primaryTarget });
+    }
+
+    async startSoftShutdown(payload = {}, onStep) {
+      this._assertOnline();
+      const destinationId = String(payload.destinationId || '');
+      const dest = this.state.instances.items.find((i) => i.id === destinationId);
+      if (!dest) throw new Error('La instancia destino no existe.');
+      const steps = [0, 1, 2, 3, 4];
+      for (const index of steps) {
+        onStep?.({ index, steps: null, done: false });
+        await delay(220);
+      }
+      const label = dest.worldName || dest.name;
+      const text = String(payload.bossbarText || `El servidor principal se apaga. Te llevamos a «${label}»…`).trim();
+      const color = String(payload.bossbarColor || 'yellow').toLowerCase();
+      const host = String(payload.destinationHost || this._mockTransferTarget(dest.port)?.host || '192.168.1.100');
+      const port = Number(payload.destinationPort || this._mockTransferTarget(dest.port)?.port || dest.port);
+      dest.running = true;
+      dest.state = 'running';
+      dest.memUsageGb = 1.4;
+      this._log('info', `Instancia destino «${label}» iniciada y lista para recibir jugadores.`);
+      this._log('rcon', `bossbar add bloque:aviso ${JSON.stringify({ text })}`);
+      this._log('rcon', `bossbar set bloque:aviso color ${color}`);
+      this._log('rcon', `transfer ${host} ${port} @a`);
+      this._log('ok', `Jugadores transferidos a «${label}» (${host}:${port}).`);
+      this._log('rcon', 'stop');
+      this._softPlayersBackup = clone(this.state.players);
+      this.state.players = [];
+      this.state.server.state = 'offline';
+      this.state.server.uptimeSeconds = 0;
+      this.state.server.cpu = 0;
+      this.state.server.ramUsed = 0;
+      this.state.server.tps = null;
+      const primaryTarget = this._mockTransferTarget(25565) || { host: '192.168.1.100', port: 25565, source: 'lan', tunnel: null };
+      this.state.soft = {
+        ...this.state.soft,
+        active: true,
+        destinationId: dest.id,
+        destinationName: label,
+        destinationPort: dest.port,
+        destinationHost: host,
+        destinationTransferPort: port,
+        destinationSource: payload.destinationHost ? 'manual' : (this._mockTransferTarget(dest.port) ? 'playit' : 'lan'),
+        primaryTarget,
+        bossbarText: text,
+        bossbarColor: color,
+        startedAt: new Date().toISOString(),
+      };
+      this._log('ok', `Apagado suave completado: servidor principal apagado y jugadores en «${label}».`);
+      this._emit();
+      onStep?.({ index: steps.length, steps: null, done: true });
+      return true;
+    }
+
+    async startSoftReturn(payload = {}, onStep) {
+      if (!this.state.soft || !this.state.soft.active) throw new Error('No hay ningún apagado suave activo.');
+      const steps = [0, 1, 2];
+      for (const index of steps) {
+        onStep?.({ index, steps: null, done: false });
+        await delay(240);
+      }
+      const dest = this.state.instances.items.find((i) => i.id === this.state.soft.destinationId);
+      const label = this.state.soft.destinationName || (dest && dest.name) || 'el mundo alternativo';
+      const text = String(payload.bossbarText || `El mundo original está listo. Te devolvemos desde «${label}»…`).trim();
+      const color = String(payload.bossbarColor || 'yellow').toLowerCase();
+      const target = this.state.soft.primaryTarget || { host: '192.168.1.100', port: 25565 };
+      this._log('ok', 'Servidor principal de nuevo en línea.');
+      if (dest && dest.running) {
+        this._log('rcon', `bossbar add bloque:aviso ${JSON.stringify({ text })}`);
+        this._log('rcon', `bossbar set bloque:aviso color ${color}`);
+        this._log('rcon', `transfer ${target.host} ${target.port} @a`);
+        this._log('ok', `Jugadores devueltos al mundo original (${target.host}:${target.port}).`);
+      }
+      this.state.server.state = 'online';
+      this.state.server.uptimeSeconds = 3;
+      this.state.server.tps = 20.0;
+      this.state.server.cpu = 12;
+      this.state.server.ramUsed = 2.8;
+      this.state.players = this._softPlayersBackup || [];
+      this.state.soft = {
+        ...this.state.soft,
+        active: false,
+        destinationId: null,
+        destinationName: null,
+        destinationHost: null,
+        destinationTransferPort: null,
+        primaryTarget: null,
+        bossbarText: null,
+        bossbarColor: null,
+        lastReturnAt: new Date().toISOString(),
+        lastDestinationId: dest ? dest.id : this.state.soft.destinationId,
+        lastDestinationName: label,
+      };
+      this._log('ok', 'Todos los jugadores han vuelto al mundo original. El servidor principal está en línea.');
+      this._emit();
+      onStep?.({ index: steps.length, steps: null, done: true });
+      return true;
+    }
+
+    async sendBossbar(message, color = 'yellow') {
+      const text = String(message ?? '').trim();
+      if (!text) throw new Error('Escribe un mensaje para la barra de jefe.');
+      if (text.length > 160) throw new Error('El mensaje de la barra de jefe no puede superar los 160 caracteres.');
+      await delay(200);
+      this._log('rcon', `bossbar add bloque:aviso ${JSON.stringify({ text })}`);
+      this._log('rcon', `bossbar set bloque:aviso color ${String(color || 'yellow').toLowerCase()}`);
+      this._log('chat', `Barra de jefe: ${text}`);
+      this._log('ok', 'Anuncio en barra de jefe enviado.');
       this._emit();
       return {};
     }

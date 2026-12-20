@@ -18,6 +18,7 @@
        POST api/instances/estimate | create | start | stop | update | delete | sync
        POST api/instances/primary-memory
        POST api/watchdog/dismiss
+       POST api/soft/options | shutdown | return | bossbar
    Al servirse dentro del add-on (ingress), las rutas relativas funcionan sin
    saber el token ni el prefijo del ingress.
    ========================================================================== */
@@ -59,6 +60,21 @@
     { key: 'apply', label: 'Aplicando descripción e icono', detail: 'Editando server.properties y server-icon.png' },
     { key: 'start', label: 'Iniciando servidor', detail: 'Docker levanta mc-server de nuevo' },
     { key: 'wait', label: 'Esperando conexión', detail: 'Comprobando que RCON responda' },
+  ];
+
+  const SOFT_SHUTDOWN_STEPS = [
+    { key: 'prepare', label: 'Preparando el mundo destino', detail: 'Iniciando la instancia secundaria y aceptando transferencias' },
+    { key: 'notice', label: 'Mostrando la barra de jefe', detail: 'Avisando a los jugadores conectados' },
+    { key: 'transfer', label: 'Transfiriendo jugadores', detail: 'Enviando a todos al mundo destino' },
+    { key: 'stop', label: 'Apagando el servidor principal', detail: 'Guardando el mundo y deteniendo mc-server' },
+    { key: 'save', label: 'Guardando estado', detail: 'El servidor principal queda apagado suavemente' },
+  ];
+
+  const SOFT_RETURN_STEPS = [
+    { key: 'start', label: 'Iniciando el servidor principal', detail: 'Arrancando mc-server y esperando RCON' },
+    { key: 'notice', label: 'Avisando en el mundo destino', detail: 'Barra de jefe con la cuenta atrás' },
+    { key: 'transfer', label: 'Devolviendo a todos', detail: 'Transfiriendo jugadores al mundo original' },
+    { key: 'finish', label: 'Finalizando', detail: 'Servidor principal de vuelta en línea' },
   ];
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -238,6 +254,14 @@
         error: meta.worldOp.error || null,
         targetId: meta.worldOp.targetId || '',
       } : null;
+      const softOp = meta.softOp ? {
+        active: Boolean(meta.softOp.active),
+        type: meta.softOp.type || '',
+        step: meta.softOp.step,
+        done: Boolean(meta.softOp.done),
+        error: meta.softOp.error || null,
+        message: meta.softOp.message || '',
+      } : null;
       const profileOp = meta.profileOp ? {
         active: Boolean(meta.profileOp.active),
         step: meta.profileOp.step,
@@ -253,6 +277,7 @@
       const watchdog = s.watchdog || {};
       const panel = s.panel || {};
       const publicTunnel = panel.publicTunnel || null;
+      const soft = s.soft || {};
 
       return JSON.stringify({
         server: {
@@ -294,6 +319,17 @@
           apiError: playit.apiError || null,
           tunnels: (playit.tunnels || []).map((t) => `${t.id}|${t.name}|${t.domain}|${t.active}|${t.disabledReason || ''}|${t.localIp}|${t.localPort}|${t.proto}|${t.tunnelType}`),
         },
+        soft: {
+          active: Boolean(soft.active),
+          destinationId: soft.destinationId || '',
+          destinationName: soft.destinationName || '',
+          destinationPort: soft.destinationPort || null,
+          destinationHost: soft.destinationHost || '',
+          destinationTransferPort: soft.destinationTransferPort || null,
+          primaryTarget: soft.primaryTarget ? `${soft.primaryTarget.host}:${soft.primaryTarget.port}` : '',
+          lastReturnAt: soft.lastReturnAt || null,
+          lastDestinationName: soft.lastDestinationName || null,
+        },
         panel: {
           publicPort: panel.publicPort === undefined ? null : panel.publicPort,
           publicTarget: panel.publicTarget || '',
@@ -332,6 +368,7 @@
           restart,
           worldOp,
           profileOp,
+          softOp,
         },
       });
     }
@@ -454,8 +491,16 @@
       const data = rawMessage && typeof rawMessage === 'object'
         ? { ...rawMessage }
         : { message: rawMessage, ...(options || {}) };
-      const mode = String(data.mode || 'chat').toLowerCase() === 'title' ? 'title' : 'chat';
+      const requestedMode = String(data.mode || 'chat').toLowerCase();
+      const mode = requestedMode === 'title' ? 'title' : requestedMode === 'bossbar' ? 'bossbar' : 'chat';
       const message = String(data.message ?? data.title ?? '').trim();
+      if (mode === 'bossbar') {
+        if (!message) throw new Error('Escribe un mensaje para la barra de jefe.');
+        if (message.length > 160) throw new Error('El mensaje de la barra de jefe no puede superar los 160 caracteres.');
+        const color = String(data.color || 'yellow').toLowerCase();
+        await this._action({ type: 'bossbar_announce', message, color });
+        return;
+      }
       if (mode === 'title') {
         if (!message) throw new Error('Escribe un título para mostrar en pantalla completa.');
         if (message.length > 90) throw new Error('El título no puede superar los 90 caracteres.');
@@ -594,6 +639,65 @@
 
     async dismissWatchdog() {
       return this._post('watchdog/dismiss', {});
+    }
+
+    /* --------------------- apagado suave + barra de jefe ----------------- */
+    async softOptions() {
+      const data = await this._request('soft/options', { method: 'POST', body: JSON.stringify({}) });
+      if (data && data.state) this._applyState(data.state, true);
+      return data ? data.result : null;
+    }
+
+    async _runSoftOp(endpoint, payload, steps, onStep) {
+      const notify = (payloadStep) => {
+        try { onStep?.(payloadStep); } catch (err) { console.error('[http-api] onStep error:', err); }
+      };
+      const data = await this._request(endpoint, { method: 'POST', body: JSON.stringify(payload || {}) });
+      if (data && data.state) this._applyState(data.state, true);
+      const deadline = Date.now() + 480000;
+      let lastStep = -1;
+      let networkFailures = 0;
+      while (Date.now() < deadline) {
+        const state = this._state;
+        const op = state && state.meta ? state.meta.softOp : null;
+        if (op) {
+          if (op.error) throw new Error(op.error);
+          if (op.active) {
+            const index = Number.isFinite(Number(op.step)) ? Number(op.step) : 0;
+            if (index !== lastStep) {
+              lastStep = index;
+              notify({ index, steps, done: false });
+            }
+          } else if (op.done) {
+            try { await this._refresh(true); } catch (_) { /* usamos el último estado */ }
+            notify({ index: steps.length, steps, done: true });
+            return true;
+          }
+        }
+        await sleep(400);
+        try {
+          await this._refresh(false);
+          networkFailures = 0;
+        } catch (_) {
+          networkFailures += 1;
+          if (networkFailures > 40) {
+            throw new Error('Se perdió la conexión con el panel durante el apagado suave.');
+          }
+        }
+      }
+      throw new Error('La operación de apagado suave tardó demasiado. Revisa la consola del servidor.');
+    }
+
+    async startSoftShutdown(payload, onStep) {
+      return this._runSoftOp('soft/shutdown', payload, SOFT_SHUTDOWN_STEPS, onStep);
+    }
+
+    async startSoftReturn(payload, onStep) {
+      return this._runSoftOp('soft/return', payload, SOFT_RETURN_STEPS, onStep);
+    }
+
+    async sendBossbar(message, color = 'yellow') {
+      return this._action({ type: 'bossbar_announce', message, color });
     }
 
     async updateServerProfile(payload, onStep) {
