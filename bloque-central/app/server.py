@@ -40,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.16.0"
+APP_VERSION = "0.16.1"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -5027,11 +5027,11 @@ class MinecraftBridge:
             return ""
         return f"{base}/resourcepack/{meta['token']}/{quote(str(meta['filename']))}"
 
-    def _resourcepack_expected_properties(self, meta: dict) -> dict:
+    def _resourcepack_expected_properties(self, meta: dict, required_allowed: bool = True) -> dict:
         enabled = bool(meta.get("enabled")) and self._resourcepack_has_file()
         url = self._resourcepack_effective_url(meta) if enabled else ""
         sha1 = str(meta.get("sha1") or "").strip().lower() if url else ""
-        required = bool(meta.get("required")) if url else False
+        required = (bool(meta.get("required")) and required_allowed) if url else False
         prompt_json = resourcepack_prompt_json(meta.get("prompt") or "") if url else ""
         prompt_value = resourcepack_properties_escape(prompt_json) if url else ""
         return {
@@ -5074,16 +5074,21 @@ class MinecraftBridge:
         return paths
 
     def _apply_resourcepack_to_properties(self, properties_path: str) -> bool:
-        """Escribe en server.properties el resource pack configurado actualmente."""
+        """Escribe en server.properties de una secundaria el resource pack configurado.
+
+        En las instancias secundarias el pack se ofrece pero nunca es obligatorio:
+        así nadie queda bloqueado al ser transferido al mundo de espera (por ejemplo
+        si su cliente no vuelve a mostrar el prompt o falla la descarga).
+        """
         with self._resourcepack_lock:
             meta = copy.deepcopy(self._resourcepack_meta)
-        expected = self._resourcepack_expected_properties(meta)
+        expected = self._resourcepack_expected_properties(meta, required_allowed=False)
         raw_prompt = resourcepack_prompt_json(meta.get("prompt") or "") if expected["resource-pack"] else ""
         return write_resourcepack_properties(
             properties_path,
             url=expected["resource-pack"],
             sha1=expected["resource-pack-sha1"],
-            required=expected["require-resource-pack"] == "true",
+            required=False,
             prompt=raw_prompt,
             pack_id=expected["resource-pack-id"],
         )
@@ -5092,24 +5097,28 @@ class MinecraftBridge:
         """Aplica el resource pack al server.properties del principal y de las secundarias."""
         with self._resourcepack_lock:
             meta = copy.deepcopy(self._resourcepack_meta)
-        expected = self._resourcepack_expected_properties(meta)
-        raw_prompt = resourcepack_prompt_json(meta.get("prompt") or "") if expected["resource-pack"] else ""
-        kwargs = {
-            "url": expected["resource-pack"],
-            "sha1": expected["resource-pack-sha1"],
-            "required": expected["require-resource-pack"] == "true",
-            "prompt": raw_prompt,
-            "pack_id": expected["resource-pack-id"],
-        }
+        expected_primary = self._resourcepack_expected_properties(meta, required_allowed=True)
+        expected_secondary = self._resourcepack_expected_properties(meta, required_allowed=False)
+        raw_prompt = resourcepack_prompt_json(meta.get("prompt") or "") if expected_primary["resource-pack"] else ""
+
+        def _kwargs(expected: dict) -> dict:
+            return {
+                "url": expected["resource-pack"],
+                "sha1": expected["resource-pack-sha1"],
+                "required": expected["require-resource-pack"] == "true",
+                "prompt": raw_prompt,
+                "pack_id": expected["resource-pack-id"],
+            }
+
         primary = os.path.join(self.data_dir, "server.properties")
         try:
-            write_resourcepack_properties(primary, **kwargs)
+            write_resourcepack_properties(primary, **_kwargs(expected_primary))
         except Exception as exc:
             raise ActionError(f"No se pudo actualizar server.properties: {exc}", 500) from exc
         updated = [primary]
         for path in self._secondary_properties_paths():
             try:
-                write_resourcepack_properties(path, **kwargs)
+                write_resourcepack_properties(path, **_kwargs(expected_secondary))
                 updated.append(path)
             except Exception as exc:
                 print(f"[bloque-central] Aviso escribiendo resource pack en {path}: {exc}", flush=True)
@@ -5770,15 +5779,20 @@ class MinecraftBridge:
         props_path = os.path.join(self._secondary_data_dir(defn["id"]), "server.properties")
         was_true = properties_flag_is_true(props_path, "accepts-transfers")
         ensure_accepts_transfers(props_path)
-        if was_true:
+        pack_changed = False
+        try:
+            pack_changed = self._apply_resourcepack_to_properties(props_path)
+        except Exception as exc:  # pragma: no cover - defensivo
+            print(f"[bloque-central] Aviso aplicando resource pack a la instancia: {exc}", flush=True)
+        if was_true and not pack_changed:
             return
         if self._secondary_is_running(defn):
             label = defn.get("worldName") or defn.get("name") or defn.get("id")
-            self._add_action_log("info", f"Aplicando accepts-transfers=true en «{label}» (reinicio necesario)…")
+            self._add_action_log("info", f"Aplicando configuración pendiente en «{label}» (reinicio necesario)…")
             self._stop_secondary_container(defn)
             self._start_secondary_container(defn)
             if not self._wait_secondary_rcon_ready(self._secondary_container_name(defn), RCON_READY_TIMEOUT):
-                raise RuntimeError(f"La instancia destino «{label}» no respondió por RCON tras aplicar accepts-transfers=true.")
+                raise RuntimeError(f"La instancia destino «{label}» no respondió por RCON tras aplicar la configuración pendiente.")
             self._refresh_instances_runtime()
 
     def _active_tunnels_snapshot(self) -> list[dict]:

@@ -140,7 +140,7 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 
 - En **Mundos → Resource pack** se sube un `.zip` (hasta 100 MB, con `pack.mcmeta` válido), se marca si es **obligatorio para jugar** (`require-resource-pack`), se escribe el mensaje del prompt y se elige la URL de descarga.
 - El add-on sirve el archivo en la ruta pública `/resourcepack/<token>/<archivo>.zip` (sin login; el token aleatorio de la URL hace de secreto) y detecta los túneles **Website (HTTPS)** de playit.gg que apuntan a `127.0.0.1:18099` para construir la URL automáticamente. También se puede indicar una URL personalizada.
-- Al guardar se escriben `resource-pack`, `resource-pack-sha1`, `require-resource-pack`, `resource-pack-prompt` y `resource-pack-id` en `server.properties` del servidor principal y de las instancias secundarias; en el principal se aplica con **Reinicio Seguro**. Al entrar, Minecraft pide aceptar el pack, lo descarga y lo aplica; si es obligatorio y el jugador lo rechaza o falla la descarga, queda desconectado.
+- Al guardar se escriben `resource-pack`, `resource-pack-sha1`, `require-resource-pack`, `resource-pack-prompt` y `resource-pack-id` en `server.properties` del servidor principal y de las instancias secundarias; en el principal se aplica con **Reinicio Seguro**. Al entrar, Minecraft pide aceptar el pack, lo descarga y lo aplica; si es obligatorio y el jugador lo rechaza o falla la descarga, queda desconectado. En las instancias secundarias el pack se ofrece automáticamente pero nunca es obligatorio, para que nadie quede bloqueado al ser transferido al mundo de espera.
 - En playit.gg basta con un túnel **Website (HTTPS)** hacia `127.0.0.1:18099` (el mismo del panel sirve).
 
 ## Modo mantenimiento en la dirección original

@@ -4082,12 +4082,12 @@
             </div>
             <label class="protect-check rp-required-check">
               <input type="checkbox" id="rp-required"${rp.required ? ' checked' : ''} />
-              <span><strong>Obligatorio para jugar</strong> (<code>require-resource-pack</code>): si el jugador rechaza el pack o falla la descarga, se le desconecta y no puede entrar.</span>
+              <span><strong>Obligatorio para jugar</strong> (<code>require-resource-pack</code>): si el jugador rechaza el pack o falla la descarga, se le desconecta y no puede entrar. Solo se aplica al servidor principal; en las instancias de espera el pack se ofrece como opcional.</span>
             </label>
             <label class="form-label" for="rp-prompt">Mensaje del prompt (opcional)</label>
             <input class="input" id="rp-prompt" type="text" maxlength="${maxPrompt}" value="${escapeHtml(String(rp.prompt || ''))}" placeholder="Acepta el resource pack para jugar" autocomplete="off" />
             <div class="char-count" id="rp-prompt-count">${String(rp.prompt || '').length} / ${maxPrompt}</div>
-            <p class="form-hint">Al guardar se escriben <code>resource-pack</code>, <code>resource-pack-sha1</code>, <code>require-resource-pack</code>, <code>resource-pack-prompt</code> y <code>resource-pack-id</code> en <code>server.properties</code> del servidor principal y de las instancias secundarias. En el principal se aplica con un <strong>Reinicio Seguro</strong>; las secundarias encendidas lo tomarán al reiniciarse.</p>
+            <p class="form-hint">Al guardar se escriben <code>resource-pack</code>, <code>resource-pack-sha1</code>, <code>require-resource-pack</code>, <code>resource-pack-prompt</code> y <code>resource-pack-id</code> en <code>server.properties</code> del servidor principal y de las instancias secundarias. En el principal se aplica con un <strong>Reinicio Seguro</strong>. En las instancias secundarias el pack se ofrece automáticamente pero <strong>no es obligatorio</strong>, para no bloquear a los jugadores al ser transferidos al mundo de espera.</p>
             <p class="form-hint">${icon('info')} En playit.gg: <strong>Tunnels → Create Tunnel → Website (HTTPS)</strong>, destino local <code>127.0.0.1:18099</code>. Si ya tienes el túnel del panel, sirve el mismo dominio.</p>
             <p class="form-error" id="rp-error" role="alert" hidden></p>
             <div class="modal-actions">
