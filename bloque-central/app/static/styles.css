@@ -3578,6 +3578,79 @@ code {
   font-size: .76rem;
 }
 .datapack-empty .icon { width: 16px; height: 16px; }
+
+/* --------------------------------------------------------------------------
+   Resource pack del servidor
+   -------------------------------------------------------------------------- */
+.rp-pack-card {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, .07);
+  background: rgba(0, 0, 0, .18);
+}
+.rp-status {
+  flex: none;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: .62rem;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  border: 1px solid rgba(255, 255, 255, .12);
+  color: var(--muted);
+  background: rgba(255, 255, 255, .04);
+}
+.rp-status.is-ok {
+  border-color: rgba(88, 214, 141, .38);
+  background: rgba(88, 214, 141, .12);
+  color: #9be8bd;
+}
+.rp-status.is-pending {
+  border-color: rgba(255, 196, 92, .4);
+  background: rgba(255, 196, 92, .12);
+  color: #ffd58a;
+}
+.rp-url-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+.rp-url-row .form-hint { margin: 0; }
+.rp-url-preview {
+  display: block;
+  margin-top: 5px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, .08);
+  background: rgba(0, 0, 0, .28);
+  color: #cfe9d3;
+  font-family: var(--font-mono);
+  font-size: .68rem;
+  line-height: 1.45;
+  word-break: break-all;
+}
+.rp-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 196, 92, .3);
+  background: rgba(255, 196, 92, .08);
+  color: #ffe0a8;
+  font-size: .72rem;
+  line-height: 1.45;
+}
+.rp-warn .icon { width: 14px; height: 14px; margin-top: 2px; flex: none; }
+.rp-required-check { margin-top: 10px; }
+.rp-delete-btn { margin-right: auto; color: #ffb1a9; }
+.rp-delete-btn:hover:not(:disabled) { background: rgba(240, 104, 92, .12); border-color: rgba(240, 104, 92, .28); color: #ffc4be; }
 .soft-health-error {
   display: flex;
   align-items: flex-start;

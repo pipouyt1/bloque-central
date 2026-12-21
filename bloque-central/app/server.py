@@ -31,6 +31,7 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import uuid
 import zipfile
 import urllib.request
 from collections import deque
@@ -39,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.15.0"
+APP_VERSION = "0.16.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -88,6 +89,13 @@ DATAPACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}\.zip$", re.I)
 GLOBAL_DATAPACKS_ID = "__global__"
 GLOBAL_DATAPACKS_SUBDIR = "global-datapacks"
 GLOBAL_DATAPACKS_MANIFEST = "global-datapacks.json"
+RESOURCEPACK_STATE_FILENAME = "resourcepack.json"
+RESOURCEPACK_SUBDIR = "resourcepack"
+RESOURCEPACK_STORED_NAME = "pack.zip"
+RESOURCEPACK_MAX_BYTES = 100 * 1024 * 1024
+RESOURCEPACK_MAX_BODY_BYTES = 136 * 1024 * 1024
+RESOURCEPACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,100}\.zip$", re.I)
+RESOURCEPACK_PROMPT_MAX = 200
 DATAPACK_ERROR_PATTERNS = (
     re.compile(r"(failed to load|couldn't load|could not load|error loading|failed to parse|couldn't parse|invalid).{0,80}data ?pack", re.I),
     re.compile(r"data ?pack.{0,80}(failed|error|invalid|couldn't|could not|exception)", re.I),
@@ -1295,6 +1303,69 @@ def ensure_quiet_rcon_properties(properties_path: str, quiet: bool = True) -> bo
     return changed
 
 
+def read_server_properties(properties_path: str) -> dict:
+    """Lee server.properties como diccionario clave → valor (líneas key=value)."""
+    props: dict[str, str] = {}
+    try:
+        with open(properties_path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or stripped.startswith("!"):
+                    continue
+                if "=" in stripped:
+                    key, value = stripped.split("=", 1)
+                elif ":" in stripped:
+                    key, value = stripped.split(":", 1)
+                else:
+                    continue
+                props[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return props
+
+
+def resourcepack_prompt_json(prompt: str) -> str:
+    """Convierte el mensaje del prompt en un componente JSON de Minecraft (solo ASCII)."""
+    text = " ".join(str(prompt or "").split()).strip()
+    if not text:
+        return ""
+    return json.dumps({"text": text}, ensure_ascii=True)
+
+
+def resourcepack_properties_escape(value: str) -> str:
+    """Escapa un valor para que java.util.Properties.load lo lea tal cual."""
+    return str(value or "").replace("\\", "\\\\")
+
+
+def resourcepack_pack_id(sha1: str) -> str:
+    """UUID estable del resource pack a partir de su SHA-1."""
+    digest = str(sha1 or "").strip().lower()
+    if not digest:
+        return ""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"https://bloque-central/resourcepack/{digest}"))
+
+
+def write_resourcepack_properties(
+    properties_path: str,
+    url: str = "",
+    sha1: str = "",
+    required: bool = False,
+    prompt: str = "",
+    pack_id: str = "",
+) -> bool:
+    """Escribe (o limpia) las claves de resource pack del servidor en server.properties."""
+    url = str(url or "").strip()
+    sha1 = str(sha1 or "").strip().lower() if url else ""
+    prompt_value = resourcepack_properties_escape(prompt) if url else ""
+    pack_id_value = pack_id if (url and sha1) else ""
+    changed = ensure_server_property(properties_path, "resource-pack", url)
+    changed = ensure_server_property(properties_path, "resource-pack-sha1", sha1) or changed
+    changed = ensure_server_property(properties_path, "require-resource-pack", "true" if (url and required) else "false") or changed
+    changed = ensure_server_property(properties_path, "resource-pack-prompt", prompt_value) or changed
+    changed = ensure_server_property(properties_path, "resource-pack-id", pack_id_value) or changed
+    return changed
+
+
 # ---------------------------------------------------------------------------
 # Multiinstancia + watchdog de RAM: utilidades puras (testeables)
 # ---------------------------------------------------------------------------
@@ -1876,6 +1947,9 @@ class MinecraftBridge:
         self._last_health_check = None
         self._global_datapacks_manifest: list[str] = []
         self._datapacks_lock = threading.RLock()
+        # Resource pack del servidor
+        self._resourcepack_lock = threading.RLock()
+        self._resourcepack_meta = self._default_resourcepack_meta()
 
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
@@ -1959,6 +2033,10 @@ class MinecraftBridge:
             self._load_global_datapacks_manifest()
         except Exception as exc:
             print(f"[bloque-central] Aviso leyendo datapacks globales: {exc}", flush=True)
+        try:
+            self._load_resourcepack_meta()
+        except Exception as exc:
+            print(f"[bloque-central] Aviso leyendo resource pack: {exc}", flush=True)
 
     # ----------------------------- estado ---------------------------------
     def _compose_state_locked(self) -> dict:
@@ -4100,6 +4178,7 @@ class MinecraftBridge:
             props_path = os.path.join(self._secondary_data_dir(defn["id"]), "server.properties")
             ensure_accepts_transfers(props_path)
             ensure_quiet_rcon_properties(props_path, True)
+            self._apply_resourcepack_to_properties(props_path)
         except Exception as exc:
             raise ActionError(f"No se pudo preparar server.properties de la instancia: {exc}", 500) from exc
         try:
@@ -4458,6 +4537,7 @@ class MinecraftBridge:
                 dest_props = os.path.join(dst, "server.properties")
                 ensure_accepts_transfers(dest_props)
                 ensure_quiet_rcon_properties(dest_props, True)
+                self._apply_resourcepack_to_properties(dest_props)
             except OSError as exc:
                 raise ActionError(f"No se pudo sincronizar la instancia: {exc}", 500) from exc
             label = defn.get("worldName") or defn.get("name") or instance_id
@@ -4811,6 +4891,437 @@ class MinecraftBridge:
             "needsRestart": is_active,
             "datapacks": self._datapack_entries(datapacks_dir),
         }
+
+    # ----------------------------- resource pack --------------------------
+    def _resourcepack_dir(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, RESOURCEPACK_SUBDIR)
+
+    def _resourcepack_file_path(self) -> str:
+        return os.path.join(self._resourcepack_dir(), RESOURCEPACK_STORED_NAME)
+
+    def _resourcepack_meta_path(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, RESOURCEPACK_STATE_FILENAME)
+
+    def _default_resourcepack_meta(self) -> dict:
+        return {
+            "version": 1,
+            "enabled": False,
+            "filename": None,
+            "sizeBytes": 0,
+            "sha1": "",
+            "uploadedAt": None,
+            "required": False,
+            "prompt": "",
+            "urlMode": "auto",
+            "baseUrl": "",
+            "customUrl": "",
+            "token": "",
+        }
+
+    def _load_resourcepack_meta(self) -> None:
+        meta = self._default_resourcepack_meta()
+        raw = None
+        try:
+            with open(self._resourcepack_meta_path(), "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            meta["enabled"] = bool(raw.get("enabled"))
+            filename = raw.get("filename")
+            if (
+                isinstance(filename, str)
+                and filename.strip()
+                and "/" not in filename
+                and "\\" not in filename
+                and ".." not in filename
+            ):
+                meta["filename"] = filename.strip()
+            try:
+                meta["sizeBytes"] = max(0, int(raw.get("sizeBytes") or 0))
+            except (TypeError, ValueError):
+                meta["sizeBytes"] = 0
+            sha1 = str(raw.get("sha1") or "").strip().lower()
+            if re.fullmatch(r"[0-9a-f]{40}", sha1):
+                meta["sha1"] = sha1
+            uploaded_at = raw.get("uploadedAt")
+            if isinstance(uploaded_at, str) and uploaded_at.strip():
+                meta["uploadedAt"] = uploaded_at.strip()
+            meta["required"] = bool(raw.get("required"))
+            prompt = raw.get("prompt")
+            if isinstance(prompt, str):
+                meta["prompt"] = " ".join(prompt.split()).strip()[:RESOURCEPACK_PROMPT_MAX]
+            meta["urlMode"] = "custom" if str(raw.get("urlMode") or "").strip().lower() == "custom" else "auto"
+            base_url = str(raw.get("baseUrl") or "").strip().rstrip("/")
+            if base_url.startswith(("http://", "https://")):
+                meta["baseUrl"] = base_url[:300]
+            custom_url = str(raw.get("customUrl") or "").strip()
+            if custom_url:
+                meta["customUrl"] = custom_url[:600]
+            token = str(raw.get("token") or "").strip()
+            if re.fullmatch(r"[A-Za-z0-9_-]{16,128}", token):
+                meta["token"] = token
+        with self._resourcepack_lock:
+            self._resourcepack_meta = meta
+
+    def _persist_resourcepack_meta_locked(self) -> None:
+        path = self._resourcepack_meta_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(self._resourcepack_meta, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise ActionError(f"No se pudo guardar la configuración del resource pack: {exc}", 500) from exc
+
+    def _resourcepack_has_file(self) -> bool:
+        return os.path.isfile(self._resourcepack_file_path())
+
+    def _resourcepack_detected_base_urls(self) -> list[dict]:
+        """Túneles HTTP/HTTPS de playit.gg que apuntan al puerto público del panel."""
+        with self._state_lock:
+            playit_state = copy.deepcopy(self._playit_state) if isinstance(self._playit_state, dict) else {}
+        tunnels = playit_state.get("tunnels") if isinstance(playit_state.get("tunnels"), list) else []
+        found: list[dict] = []
+        seen: set[str] = set()
+        for tunnel in tunnels:
+            if not isinstance(tunnel, dict):
+                continue
+            try:
+                local_port = int(tunnel.get("localPort"))
+            except (TypeError, ValueError):
+                continue
+            if local_port != PANEL_PUBLIC_PORT:
+                continue
+            tunnel_type = str(tunnel.get("tunnelType") or "").lower()
+            proto = str(tunnel.get("proto") or "").lower()
+            if not (tunnel_type in ("https", "http") or "http" in proto):
+                continue
+            domain = str(tunnel.get("domain") or "").strip().lower()
+            if not domain or domain in seen:
+                continue
+            scheme = "https" if (tunnel_type == "https" or "https" in proto) else "http"
+            seen.add(domain)
+            found.append({
+                "url": f"{scheme}://{domain}",
+                "domain": domain,
+                "name": str(tunnel.get("name") or domain),
+                "active": bool(tunnel.get("active")),
+                "tunnelId": str(tunnel.get("id") or ""),
+                "tunnelType": tunnel_type or proto,
+            })
+        found.sort(key=lambda item: (not item["active"], item["url"]))
+        return found
+
+    def _resourcepack_effective_url(self, meta: dict) -> str:
+        if meta.get("urlMode") == "custom":
+            return str(meta.get("customUrl") or "").strip()
+        if not meta.get("filename") or not meta.get("token"):
+            return ""
+        base = str(meta.get("baseUrl") or "").strip().rstrip("/")
+        if not base:
+            detected = self._resourcepack_detected_base_urls()
+            base = detected[0]["url"] if detected else ""
+        if not base:
+            return ""
+        return f"{base}/resourcepack/{meta['token']}/{quote(str(meta['filename']))}"
+
+    def _resourcepack_expected_properties(self, meta: dict) -> dict:
+        enabled = bool(meta.get("enabled")) and self._resourcepack_has_file()
+        url = self._resourcepack_effective_url(meta) if enabled else ""
+        sha1 = str(meta.get("sha1") or "").strip().lower() if url else ""
+        required = bool(meta.get("required")) if url else False
+        prompt_json = resourcepack_prompt_json(meta.get("prompt") or "") if url else ""
+        prompt_value = resourcepack_properties_escape(prompt_json) if url else ""
+        return {
+            "resource-pack": url,
+            "resource-pack-sha1": sha1,
+            "require-resource-pack": "true" if required else "false",
+            "resource-pack-prompt": prompt_value,
+            "resource-pack-id": resourcepack_pack_id(sha1) if (url and sha1) else "",
+        }
+
+    def _resourcepack_applied_info(self, meta: dict) -> dict:
+        props = read_server_properties(os.path.join(self.data_dir, "server.properties"))
+        expected = self._resourcepack_expected_properties(meta)
+        applied = {
+            "url": props.get("resource-pack", ""),
+            "sha1": props.get("resource-pack-sha1", ""),
+            "required": props.get("require-resource-pack", "false").strip().lower() == "true",
+            "hasPrompt": bool(props.get("resource-pack-prompt", "").strip()),
+        }
+        applied["matches"] = all([
+            applied["url"] == expected["resource-pack"],
+            applied["sha1"] == expected["resource-pack-sha1"],
+            applied["required"] == (expected["require-resource-pack"] == "true"),
+            props.get("resource-pack-prompt", "") == expected["resource-pack-prompt"],
+            props.get("resource-pack-id", "") == expected["resource-pack-id"],
+        ])
+        return applied
+
+    def _secondary_properties_paths(self) -> list[str]:
+        with self._state_lock:
+            instances = copy.deepcopy(self._instances_items)
+        paths: list[str] = []
+        for defn in instances:
+            instance_id = defn.get("id")
+            if not instance_id:
+                continue
+            data_dir = self._secondary_data_dir(instance_id)
+            if os.path.isdir(data_dir):
+                paths.append(os.path.join(data_dir, "server.properties"))
+        return paths
+
+    def _apply_resourcepack_to_properties(self, properties_path: str) -> bool:
+        """Escribe en server.properties el resource pack configurado actualmente."""
+        with self._resourcepack_lock:
+            meta = copy.deepcopy(self._resourcepack_meta)
+        expected = self._resourcepack_expected_properties(meta)
+        raw_prompt = resourcepack_prompt_json(meta.get("prompt") or "") if expected["resource-pack"] else ""
+        return write_resourcepack_properties(
+            properties_path,
+            url=expected["resource-pack"],
+            sha1=expected["resource-pack-sha1"],
+            required=expected["require-resource-pack"] == "true",
+            prompt=raw_prompt,
+            pack_id=expected["resource-pack-id"],
+        )
+
+    def _write_resourcepack_to_server_properties(self) -> list[str]:
+        """Aplica el resource pack al server.properties del principal y de las secundarias."""
+        with self._resourcepack_lock:
+            meta = copy.deepcopy(self._resourcepack_meta)
+        expected = self._resourcepack_expected_properties(meta)
+        raw_prompt = resourcepack_prompt_json(meta.get("prompt") or "") if expected["resource-pack"] else ""
+        kwargs = {
+            "url": expected["resource-pack"],
+            "sha1": expected["resource-pack-sha1"],
+            "required": expected["require-resource-pack"] == "true",
+            "prompt": raw_prompt,
+            "pack_id": expected["resource-pack-id"],
+        }
+        primary = os.path.join(self.data_dir, "server.properties")
+        try:
+            write_resourcepack_properties(primary, **kwargs)
+        except Exception as exc:
+            raise ActionError(f"No se pudo actualizar server.properties: {exc}", 500) from exc
+        updated = [primary]
+        for path in self._secondary_properties_paths():
+            try:
+                write_resourcepack_properties(path, **kwargs)
+                updated.append(path)
+            except Exception as exc:
+                print(f"[bloque-central] Aviso escribiendo resource pack en {path}: {exc}", flush=True)
+        return updated
+
+    def get_resourcepack_serving_info(self) -> dict:
+        """Datos para que el servidor HTTP público sirva el archivo del resource pack."""
+        with self._resourcepack_lock:
+            meta = copy.deepcopy(self._resourcepack_meta)
+            path = self._resourcepack_file_path()
+            has_file = os.path.isfile(path)
+        return {
+            "enabled": bool(meta.get("enabled")) and has_file,
+            "token": str(meta.get("token") or ""),
+            "filename": str(meta.get("filename") or ""),
+            "sha1": str(meta.get("sha1") or ""),
+            "path": path,
+            "sizeBytes": int(meta.get("sizeBytes") or 0),
+        }
+
+    def resourcepack_state(self, refresh: bool = False) -> dict:
+        if refresh:
+            try:
+                self.refresh_playit()
+            except Exception:
+                pass
+        with self._resourcepack_lock:
+            meta = copy.deepcopy(self._resourcepack_meta)
+            has_file = self._resourcepack_has_file()
+        detected = self._resourcepack_detected_base_urls()
+        effective_url = self._resourcepack_effective_url(meta) if has_file else ""
+        public_path = (
+            f"/resourcepack/{meta['token']}/{quote(str(meta['filename']))}"
+            if meta.get("token") and meta.get("filename")
+            else ""
+        )
+        applied = self._resourcepack_applied_info(meta)
+        with self._state_lock:
+            panel_url = (self._compose_panel_access_locked() or {}).get("publicUrl") or ""
+        return {
+            "enabled": bool(meta.get("enabled")) and has_file,
+            "hasPack": has_file,
+            "pack": {
+                "filename": meta.get("filename"),
+                "sizeBytes": int(meta.get("sizeBytes") or 0),
+                "sha1": meta.get("sha1") or "",
+                "uploadedAt": meta.get("uploadedAt"),
+            } if has_file else None,
+            "required": bool(meta.get("required")),
+            "prompt": meta.get("prompt") or "",
+            "urlMode": meta.get("urlMode") or "auto",
+            "baseUrl": meta.get("baseUrl") or "",
+            "customUrl": meta.get("customUrl") or "",
+            "publicPath": public_path,
+            "effectiveUrl": effective_url,
+            "detectedBaseUrls": detected,
+            "panelPublicUrl": panel_url,
+            "applied": applied,
+            "limits": {
+                "maxBytes": RESOURCEPACK_MAX_BYTES,
+                "maxPrompt": RESOURCEPACK_PROMPT_MAX,
+                "minecraftMaxBytes": 250 * 1024 * 1024,
+            },
+        }
+
+    def upload_resourcepack(self, raw_filename, raw_base64) -> dict:
+        filename = str(raw_filename or "").strip()
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or not RESOURCEPACK_NAME_RE.match(filename)
+        ):
+            raise ActionError(
+                "Nombre de resource pack inválido. Usa un archivo .zip sin rutas (letras, números, espacios, guion o guion bajo).",
+                400,
+            )
+        encoded = str(raw_base64 or "").strip()
+        if encoded.startswith("data:") and "," in encoded:
+            encoded = encoded.split(",", 1)[1]
+        if not encoded:
+            raise ActionError("No se recibió el archivo del resource pack.", 400)
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except Exception:
+            raise ActionError("El archivo del resource pack no es base64 válido.", 400)
+        if not data:
+            raise ActionError("El archivo del resource pack está vacío.", 400)
+        if len(data) > RESOURCEPACK_MAX_BYTES:
+            raise ActionError(
+                f"El resource pack supera el máximo permitido de {RESOURCEPACK_MAX_BYTES // (1024 * 1024)} MB.",
+                413,
+            )
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                names = archive.namelist()
+                if "pack.mcmeta" not in names:
+                    raise ActionError(
+                        "El archivo no parece un resource pack válido: falta pack.mcmeta en la raíz del ZIP.",
+                        400,
+                    )
+                meta_text = archive.read("pack.mcmeta").decode("utf-8", "replace")
+                try:
+                    mcmeta = json.loads(meta_text)
+                except Exception:
+                    raise ActionError("pack.mcmeta no contiene JSON válido.", 400)
+                if not isinstance(mcmeta, dict) or not isinstance(mcmeta.get("pack"), dict):
+                    raise ActionError("pack.mcmeta no tiene el formato de resource pack esperado.", 400)
+        except zipfile.BadZipFile:
+            raise ActionError("El archivo no es un ZIP válido.", 400)
+        sha1 = hashlib.sha1(data).hexdigest()
+        dest = self._resourcepack_file_path()
+        with self._resourcepack_lock:
+            try:
+                os.makedirs(self._resourcepack_dir(), exist_ok=True)
+                tmp = dest + ".tmp"
+                with open(tmp, "wb") as handle:
+                    handle.write(data)
+                os.replace(tmp, dest)
+            except OSError as exc:
+                raise ActionError(f"No se pudo guardar el resource pack: {exc}", 500) from exc
+            meta = self._resourcepack_meta
+            if not meta.get("token"):
+                meta["token"] = secrets.token_urlsafe(24)
+            meta["enabled"] = True
+            meta["filename"] = filename
+            meta["sizeBytes"] = len(data)
+            meta["sha1"] = sha1
+            meta["uploadedAt"] = utc_now_iso()
+            self._persist_resourcepack_meta_locked()
+        self._add_action_log(
+            "info",
+            f"Resource pack «{filename}» subido ({len(data) / (1024 * 1024):.1f} MB, SHA-1 {sha1[:12]}…).",
+        )
+        return {"resourcepack": self.resourcepack_state(), "needsRestart": False}
+
+    def apply_resourcepack(self, raw_required, raw_prompt=None, raw_url_mode=None, raw_base_url=None, raw_custom_url=None) -> dict:
+        with self._resourcepack_lock:
+            if not self._resourcepack_has_file():
+                raise ActionError("Sube primero un resource pack (.zip) antes de aplicarlo.", 400)
+            required = bool(raw_required)
+            prompt = " ".join(str(raw_prompt or "").split()).strip()
+            if len(prompt) > RESOURCEPACK_PROMPT_MAX:
+                raise ActionError(
+                    f"El mensaje del prompt no puede superar los {RESOURCEPACK_PROMPT_MAX} caracteres.",
+                    400,
+                )
+            url_mode = "custom" if str(raw_url_mode or "").strip().lower() == "custom" else "auto"
+            custom_url = str(raw_custom_url or "").strip()
+            base_url = str(raw_base_url or "").strip().rstrip("/")
+            if url_mode == "custom":
+                parsed = urlparse(custom_url)
+                if not custom_url or parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    raise ActionError(
+                        "Escribe una URL personalizada válida que empiece por http:// o https://.",
+                        400,
+                    )
+                if len(custom_url) > 600:
+                    raise ActionError("La URL personalizada es demasiado larga.", 400)
+            else:
+                detected = self._resourcepack_detected_base_urls()
+                detected_urls = {item["url"] for item in detected}
+                if base_url:
+                    if base_url not in detected_urls:
+                        raise ActionError(
+                            "El dominio elegido ya no está detectado en playit.gg. Vuelve a abrir la ventana y elige otro o usa una URL personalizada.",
+                            409,
+                        )
+                elif not detected:
+                    raise ActionError(
+                        "No se detectó ningún túnel Website (HTTPS) de playit.gg apuntando al panel (127.0.0.1:18099). "
+                        "Crea ese túnel en playit.gg, espera unos segundos y pulsa «Actualizar detección», o usa una URL personalizada.",
+                        409,
+                    )
+            meta = self._resourcepack_meta
+            meta["required"] = required
+            meta["prompt"] = prompt
+            meta["urlMode"] = url_mode
+            meta["baseUrl"] = base_url if url_mode == "auto" else ""
+            meta["customUrl"] = custom_url if url_mode == "custom" else ""
+            meta["enabled"] = True
+            self._persist_resourcepack_meta_locked()
+            effective = self._resourcepack_effective_url(meta)
+        updated = self._write_resourcepack_to_server_properties()
+        self._add_action_log(
+            "info",
+            f"Resource pack aplicado en server.properties ({len(updated)} servidor(es)); obligatorio: {'sí' if required else 'no'}. URL: {effective}",
+        )
+        return {"resourcepack": self.resourcepack_state(), "needsRestart": bool(self._running)}
+
+    def delete_resourcepack(self) -> dict:
+        with self._resourcepack_lock:
+            meta = self._resourcepack_meta
+            meta.update({
+                "enabled": False,
+                "filename": None,
+                "sizeBytes": 0,
+                "sha1": "",
+                "uploadedAt": None,
+                "token": "",
+            })
+            self._persist_resourcepack_meta_locked()
+            try:
+                path = self._resourcepack_file_path()
+                if os.path.lexists(path):
+                    os.remove(path)
+            except OSError as exc:
+                raise ActionError(f"No se pudo eliminar el resource pack: {exc}", 500) from exc
+        self._write_resourcepack_to_server_properties()
+        self._add_action_log("info", "Resource pack eliminado y quitado de server.properties.")
+        return {"resourcepack": self.resourcepack_state(), "needsRestart": bool(self._running)}
 
     # ----------------------------- apagado suave + barra de jefe ----------
     def _default_soft_state(self) -> dict:
@@ -6525,6 +7036,51 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _send_resourcepack_file(self, path: str) -> None:
+        """Sirve el resource pack activo en /resourcepack/<token>/<archivo> sin pedir login."""
+        parts = [part for part in path.split("/") if part != ""]
+        if len(parts) != 3 or parts[0] != "resourcepack":
+            self._send_json(404, {"ok": False, "error": "Resource pack no encontrado."})
+            return
+        token, filename = parts[1], parts[2]
+        info = self.bridge.get_resourcepack_serving_info()
+        if (
+            not info["enabled"]
+            or not info["token"]
+            or not info["filename"]
+            or not hmac.compare_digest(token, info["token"])
+            or filename != info["filename"]
+        ):
+            self._send_json(404, {"ok": False, "error": "Resource pack no encontrado."})
+            return
+        try:
+            size = os.path.getsize(info["path"])
+            handle = open(info["path"], "rb")
+        except OSError:
+            self._send_json(404, {"ok": False, "error": "Resource pack no encontrado."})
+            return
+        safe_name = info["filename"].replace('"', "").replace("\r", "").replace("\n", "")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if info["sha1"]:
+                self.send_header("ETag", f'"{info["sha1"]}"')
+            self.end_headers()
+            if self.command != "HEAD":
+                with handle:
+                    shutil.copyfileobj(handle, self.wfile, 256 * 1024)
+            else:
+                handle.close()
+        except (BrokenPipeError, ConnectionResetError):
+            try:
+                handle.close()
+            except Exception:
+                pass
+
     def _read_json_body_safe(self) -> dict:
         try:
             return self._read_json_body()
@@ -6668,6 +7224,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
     # -------------------------------------------------------------------- GET
     def do_GET(self):
         path = _normalize_request_path(self.path)
+        if path.startswith("/resourcepack/"):
+            self._send_resourcepack_file(path)
+            return
         if path == "/api/health":
             self._send_json(200, self._health_payload())
             return
@@ -6693,6 +7252,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         path = _normalize_request_path(self.path)
+        if path.startswith("/resourcepack/"):
+            self._send_resourcepack_file(path)
+            return
         if path == "/api/health":
             self._send_json(200, self._health_payload())
             return
@@ -6842,10 +7404,23 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 p.get("worldId"), p.get("filename"), p.get("dataBase64"), bool(p.get("overwrite"))
             ),
             "/api/datapacks/delete": lambda p: self.bridge.delete_datapack(p.get("worldId"), p.get("name")),
+            "/api/resourcepack/get": lambda p: self.bridge.resourcepack_state(bool(p.get("refresh"))),
+            "/api/resourcepack/upload": lambda p: self.bridge.upload_resourcepack(
+                p.get("filename"), p.get("dataBase64")
+            ),
+            "/api/resourcepack/apply": lambda p: self.bridge.apply_resourcepack(
+                p.get("required"), p.get("prompt"), p.get("urlMode"), p.get("baseUrl"), p.get("customUrl")
+            ),
+            "/api/resourcepack/delete": lambda p: self.bridge.delete_resourcepack(),
         }
         if path in instance_routes or path in soft_routes:
             try:
-                max_bytes = DATAPACK_MAX_BODY_BYTES if path == "/api/datapacks/upload" else 65536
+                if path == "/api/datapacks/upload":
+                    max_bytes = DATAPACK_MAX_BODY_BYTES
+                elif path == "/api/resourcepack/upload":
+                    max_bytes = RESOURCEPACK_MAX_BODY_BYTES
+                else:
+                    max_bytes = 65536
                 payload = self._read_json_body(max_bytes=max_bytes)
                 result = (instance_routes.get(path) or soft_routes[path])(payload)
                 self._send_json(200, {"ok": True, "state": self.bridge.get_state(), "result": result})

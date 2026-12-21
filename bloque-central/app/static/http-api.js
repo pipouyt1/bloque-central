@@ -20,6 +20,8 @@
        POST api/watchdog/dismiss
        POST api/soft/options | shutdown | return | bossbar | maintenance | restart
        POST api/datapacks/list | upload | delete
+       POST api/resourcepack/get | upload | apply | delete
+       GET  resourcepack/<token>/<archivo>.zip  (público, sin login)
    Al servirse dentro del add-on (ingress), las rutas relativas funcionan sin
    saber el token ni el prefijo del ingress.
    ========================================================================== */
@@ -740,6 +742,45 @@
       const data = await this._request('datapacks/delete', {
         method: 'POST',
         body: JSON.stringify({ worldId: String(worldId ?? ''), name: String(name ?? '') }),
+      });
+      return data ? data.result : null;
+    }
+
+    async getResourcepack(refresh = false) {
+      const data = await this._request('resourcepack/get', {
+        method: 'POST',
+        body: JSON.stringify({ refresh: Boolean(refresh) }),
+      });
+      return data ? data.result : null;
+    }
+
+    async uploadResourcepack(filename, dataBase64) {
+      const data = await this._request('resourcepack/upload', {
+        method: 'POST',
+        body: JSON.stringify({ filename: String(filename ?? ''), dataBase64: String(dataBase64 ?? '') }),
+      });
+      return data ? data.result : null;
+    }
+
+    async applyResourcepack(payload) {
+      const body = payload || {};
+      const data = await this._request('resourcepack/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          required: Boolean(body.required),
+          prompt: String(body.prompt ?? ''),
+          urlMode: String(body.urlMode ?? 'auto'),
+          baseUrl: String(body.baseUrl ?? ''),
+          customUrl: String(body.customUrl ?? ''),
+        }),
+      });
+      return data ? data.result : null;
+    }
+
+    async deleteResourcepack() {
+      const data = await this._request('resourcepack/delete', {
+        method: 'POST',
+        body: JSON.stringify({}),
       });
       return data ? data.result : null;
     }

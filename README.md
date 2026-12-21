@@ -136,6 +136,13 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
 
+## Resource pack del servidor
+
+- En **Mundos → Resource pack** se sube un `.zip` (hasta 100 MB, con `pack.mcmeta` válido), se marca si es **obligatorio para jugar** (`require-resource-pack`), se escribe el mensaje del prompt y se elige la URL de descarga.
+- El add-on sirve el archivo en la ruta pública `/resourcepack/<token>/<archivo>.zip` (sin login; el token aleatorio de la URL hace de secreto) y detecta los túneles **Website (HTTPS)** de playit.gg que apuntan a `127.0.0.1:18099` para construir la URL automáticamente. También se puede indicar una URL personalizada.
+- Al guardar se escriben `resource-pack`, `resource-pack-sha1`, `require-resource-pack`, `resource-pack-prompt` y `resource-pack-id` en `server.properties` del servidor principal y de las instancias secundarias; en el principal se aplica con **Reinicio Seguro**. Al entrar, Minecraft pide aceptar el pack, lo descarga y lo aplica; si es obligatorio y el jugador lo rechaza o falla la descarga, queda desconectado.
+- En playit.gg basta con un túnel **Website (HTTPS)** hacia `127.0.0.1:18099` (el mismo del panel sirve).
+
 ## Modo mantenimiento en la dirección original
 
 Durante el Apagado Suave, el add-on arranca un contenedor mínimo (`bc-maintenance`, reutiliza la propia imagen local del add-on basada en `python:3.12-alpine` sin descargar imágenes, red del host, límite 48 MB) que escucha en el mismo puerto del servidor principal (`25565`):

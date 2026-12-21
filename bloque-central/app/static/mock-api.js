@@ -66,6 +66,31 @@
     reset() {
       nextLogId = 1;
       this._datapacks = { principal: [], creativo: [], aventura: [], __global__: [] };
+      this._resourcepack = {
+        enabled: false,
+        hasPack: false,
+        pack: null,
+        required: false,
+        prompt: '',
+        urlMode: 'auto',
+        baseUrl: '',
+        customUrl: '',
+        publicPath: '',
+        effectiveUrl: '',
+        detectedBaseUrls: [
+          {
+            url: 'https://bloque-central-demo.playit.plus',
+            domain: 'bloque-central-demo.playit.plus',
+            name: 'Bloque Central',
+            active: true,
+            tunnelId: 'tun-demo-3',
+            tunnelType: 'https',
+          },
+        ],
+        panelPublicUrl: 'https://bloque-central-demo.playit.plus',
+        applied: { url: '', sha1: '', required: false, hasPrompt: false, matches: true },
+        limits: { maxBytes: 100 * 1024 * 1024, maxPrompt: 200, minecraftMaxBytes: 250 * 1024 * 1024 },
+      };
 
       this.state = {
         server: {
@@ -1270,6 +1295,127 @@
         needsRestart: isGlobal || wid === activeId,
         datapacks: list.slice().sort((a, b) => a.name.localeCompare(b.name)),
       });
+    }
+
+    _resourcepackRecompute() {
+      const rp = this._resourcepack;
+      rp.publicPath = (rp.hasPack && rp.pack)
+        ? `/resourcepack/demo-token/${encodeURIComponent(rp.pack.filename)}`
+        : '';
+      if (!rp.hasPack || !rp.pack) {
+        rp.effectiveUrl = '';
+      } else if (rp.urlMode === 'custom') {
+        rp.effectiveUrl = String(rp.customUrl || '').trim();
+      } else {
+        const base = String(rp.baseUrl || '').trim().replace(/\/+$/, '')
+          || (rp.detectedBaseUrls[0] && rp.detectedBaseUrls[0].url) || '';
+        rp.effectiveUrl = base ? `${base}/resourcepack/demo-token/${encodeURIComponent(rp.pack.filename)}` : '';
+      }
+      const active = Boolean(rp.hasPack && rp.pack && rp.enabled && rp.effectiveUrl);
+      const expected = active
+        ? { url: rp.effectiveUrl, sha1: rp.pack.sha1, required: Boolean(rp.required), hasPrompt: Boolean(rp.prompt) }
+        : { url: '', sha1: '', required: false, hasPrompt: false };
+      const prev = rp.applied || {};
+      rp.applied = {
+        ...expected,
+        matches: Boolean(
+          prev.url === expected.url
+          && prev.sha1 === expected.sha1
+          && Boolean(prev.required) === expected.required
+          && Boolean(prev.hasPrompt) === expected.hasPrompt
+        ),
+      };
+    }
+
+    async getResourcepack(refresh = false) {
+      await delay(100);
+      if (refresh) await delay(150);
+      return clone(this._resourcepack);
+    }
+
+    async uploadResourcepack(filename, dataBase64) {
+      await delay(220);
+      const name = String(filename || '').trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._ -]{0,100}\.zip$/i.test(name) || name.includes('..')) {
+        throw new Error('Nombre de resource pack inválido. Usa un archivo .zip sin rutas.');
+      }
+      const raw = String(dataBase64 || '').trim();
+      if (!raw) throw new Error('No se recibió el archivo del resource pack.');
+      const sizeBytes = Math.round((raw.length * 3) / 4);
+      if (sizeBytes > this._resourcepack.limits.maxBytes) {
+        const maxMb = Math.round(this._resourcepack.limits.maxBytes / (1024 * 1024));
+        throw new Error(`El resource pack supera el máximo permitido de ${maxMb} MB.`);
+      }
+      let hash = '';
+      for (let i = 0; i < 40; i += 1) {
+        const code = raw.charCodeAt((i * 97 + name.length * 13) % raw.length) || 0;
+        hash += ((code + i * 7) % 16).toString(16);
+      }
+      const rp = this._resourcepack;
+      rp.hasPack = true;
+      rp.enabled = true;
+      rp.pack = { filename: name, sizeBytes, sha1: hash, uploadedAt: new Date().toISOString() };
+      this._resourcepackRecompute();
+      this._log('info', `Resource pack «${name}» subido (${(sizeBytes / (1024 * 1024)).toFixed(1)} MB).`);
+      this._emit();
+      return clone({ resourcepack: rp, needsRestart: false });
+    }
+
+    async applyResourcepack(payload = {}) {
+      await delay(200);
+      const rp = this._resourcepack;
+      if (!rp.hasPack || !rp.pack) throw new Error('Sube primero un resource pack (.zip) antes de aplicarlo.');
+      const prompt = String(payload.prompt ?? '').replace(/\s+/g, ' ').trim();
+      if (prompt.length > rp.limits.maxPrompt) {
+        throw new Error(`El mensaje del prompt no puede superar los ${rp.limits.maxPrompt} caracteres.`);
+      }
+      const urlMode = String(payload.urlMode || 'auto') === 'custom' ? 'custom' : 'auto';
+      const customUrl = String(payload.customUrl || '').trim();
+      const baseUrl = String(payload.baseUrl || '').trim().replace(/\/+$/, '');
+      if (urlMode === 'custom') {
+        if (!/^https?:\/\/[^\s]+$/i.test(customUrl)) {
+          throw new Error('Escribe una URL personalizada válida que empiece por http:// o https://.');
+        }
+      } else {
+        const detected = rp.detectedBaseUrls.map((d) => d.url);
+        if (baseUrl && !detected.includes(baseUrl)) {
+          throw new Error('El dominio elegido ya no está detectado en playit.gg. Vuelve a abrir la ventana y elige otro o usa una URL personalizada.');
+        }
+        if (!baseUrl && !detected.length) {
+          throw new Error('No se detectó ningún túnel Website (HTTPS) de playit.gg apuntando al panel (127.0.0.1:18099). Crea ese túnel en playit.gg, espera unos segundos y pulsa «Actualizar detección», o usa una URL personalizada.');
+        }
+      }
+      rp.required = Boolean(payload.required);
+      rp.prompt = prompt;
+      rp.urlMode = urlMode;
+      rp.baseUrl = urlMode === 'auto' ? baseUrl : '';
+      rp.customUrl = urlMode === 'custom' ? customUrl : '';
+      rp.enabled = true;
+      this._resourcepackRecompute();
+      rp.applied = {
+        url: rp.effectiveUrl,
+        sha1: rp.pack.sha1,
+        required: rp.required,
+        hasPrompt: Boolean(rp.prompt),
+        matches: true,
+      };
+      this._log('info', `Resource pack aplicado en server.properties; obligatorio: ${rp.required ? 'sí' : 'no'}.`);
+      this._emit();
+      return clone({ resourcepack: rp, needsRestart: true });
+    }
+
+    async deleteResourcepack() {
+      await delay(180);
+      const rp = this._resourcepack;
+      rp.enabled = false;
+      rp.hasPack = false;
+      rp.pack = null;
+      rp.publicPath = '';
+      rp.effectiveUrl = '';
+      rp.applied = { url: '', sha1: '', required: false, hasPrompt: false, matches: true };
+      this._log('info', 'Resource pack eliminado y quitado de server.properties.');
+      this._emit();
+      return clone({ resourcepack: rp, needsRestart: true });
     }
 
     async updateMaintenance(payload = {}) {

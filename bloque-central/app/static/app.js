@@ -2040,6 +2040,7 @@
           <div class="worlds-banner-actions">
             <button type="button" class="btn btn-primary" data-action="open-create-world" ${disabled}>${icon('plus')} Crear mundo</button>
             <button type="button" class="btn btn-ghost" data-action="open-datapacks">${icon('hard-drive')} Datapacks</button>
+            <button type="button" class="btn btn-ghost" data-action="open-resourcepack">${icon('image')} Resource pack</button>
             <span class="chip">${icon('layers')} ${items.length} ${items.length === 1 ? 'mundo' : 'mundos'}</span>
             <span class="chip green">${icon('globe')} Activo: ${escapeHtml(active ? active.name : '—')}</span>
           </div>
@@ -3679,8 +3680,8 @@
         openConfirm({
           tone: 'warn',
           iconName: 'rotate',
-          title: 'Reiniciar para aplicar los datapacks',
-          message: 'No hay ninguna instancia de espera creada, así que el reinicio normal desconectará a los jugadores unos segundos. Para que esperen en otro mundo, crea una instancia secundaria en <strong>Instancias</strong>.',
+          title: preset.confirmTitle || 'Reiniciar para aplicar los datapacks',
+          message: preset.confirmMessage || 'No hay ninguna instancia de espera creada, así que el reinicio normal desconectará a los jugadores unos segundos. Para que esperen en otro mundo, crea una instancia secundaria en <strong>Instancias</strong>.',
           confirmText: 'Reiniciar ahora',
           cancelText: 'Más tarde',
           onConfirm: runRestartFlow,
@@ -3986,6 +3987,260 @@
         }
       },
     });
+  }
+
+  /* ------------------------------------------------------------------------
+     Resource pack del servidor
+     ------------------------------------------------------------------------ */
+  function formatResourcepackDate(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return '';
+    try {
+      return date.toLocaleString('es', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    } catch (_) {
+      return date.toLocaleString();
+    }
+  }
+
+  async function openResourcepackModal(refresh = false) {
+    if (!ui.state) return;
+    let rp = null;
+    try {
+      rp = await api.getResourcepack(Boolean(refresh));
+    } catch (err) {
+      showToast(err && err.message ? err.message : 'No se pudo cargar el resource pack.', 'error');
+      return;
+    }
+    if (!rp) return;
+    const limits = rp.limits || {};
+    const maxBytes = Number(limits.maxBytes) || 100 * 1024 * 1024;
+    const maxPrompt = Number(limits.maxPrompt) || 200;
+    const maxMb = Math.round(maxBytes / (1024 * 1024));
+    const pack = rp.pack || null;
+    const detected = Array.isArray(rp.detectedBaseUrls) ? rp.detectedBaseUrls : [];
+    const urlMode = rp.urlMode === 'custom' ? 'custom' : 'auto';
+    const hasPack = Boolean(rp.hasPack && pack);
+    const appliedOk = Boolean(rp.applied && rp.applied.matches && rp.applied.url);
+    const pending = hasPack && !appliedOk;
+    const selectedBase = rp.baseUrl || '';
+    const uploadedLabel = pack ? formatResourcepackDate(pack.uploadedAt) : '';
+    const detectedOptions = detected.map((item) => (
+      `<option value="${escapeHtml(String(item.url))}"${item.url === selectedBase ? ' selected' : ''}>${escapeHtml(String(item.url))}${item.active ? '' : ' · inactivo'}</option>`
+    )).join('');
+    const detectedHtml = detected.length
+      ? `<label class="form-label" for="rp-base-url">Dominio detectado en playit.gg</label>
+         <select class="input" id="rp-base-url">
+           <option value=""${selectedBase ? '' : ' selected'}>Automático (usar el primero detectado)</option>
+           ${detectedOptions}
+         </select>`
+      : `<p class="rp-warn">${icon('alert')} <span>No se detectó ningún túnel <strong>Website (HTTPS)</strong> de playit.gg apuntando a <code>127.0.0.1:18099</code>. Créalo en playit.gg (o revisa que el agente esté en línea), espera unos segundos y pulsa <strong>Actualizar detección</strong>. También puedes usar una URL personalizada.</span></p>`;
+    const packCard = hasPack
+      ? `<div class="datapack-icon">${icon('image')}</div>
+         <div class="datapack-info">
+           <strong>${escapeHtml(String(pack.filename || 'pack.zip'))}</strong>
+           <small>${escapeHtml(formatBytes(Number(pack.sizeBytes) || 0))}${uploadedLabel ? ` · subido ${escapeHtml(uploadedLabel)}` : ''} · SHA-1 <code>${escapeHtml(String(pack.sha1 || '').slice(0, 12))}…</code></small>
+         </div>
+         <span class="rp-status ${appliedOk ? 'is-ok' : 'is-pending'}">${appliedOk ? 'Aplicado' : 'Sin aplicar'}</span>`
+      : `<div class="datapack-icon">${icon('image')}</div>
+         <div class="datapack-info">
+           <strong>Sin resource pack subido</strong>
+           <small>Sube un .zip con <code>pack.mcmeta</code> en la raíz y la carpeta <code>assets</code>.</small>
+         </div>
+         <span class="rp-status is-empty">Inactivo</span>`;
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="resourcepack-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon('image')}</div>
+          <h3 id="resourcepack-title">Resource pack del servidor</h3>
+          <p>Minecraft descargará este resource pack automáticamente al unirse. El add-on sirve el archivo en una URL pública a través de tu túnel <strong>Website (HTTPS)</strong> de playit.gg; el resto del panel sigue protegido con login.</p>
+          <div class="modal-form">
+            <div class="rp-pack-card">${packCard}</div>
+            <div class="datapacks-upload-row">
+              <input type="file" id="rp-file-input" accept=".zip,application/zip" hidden />
+              <button type="button" class="btn btn-primary btn-sm" id="rp-upload-btn">${icon('upload')} ${hasPack ? 'Reemplazar resource pack (.zip)' : 'Subir resource pack (.zip)'}</button>
+              <span class="form-hint" id="rp-upload-status">Máx. ${maxMb} MB · debe incluir <code>pack.mcmeta</code></span>
+            </div>
+            <label class="form-label" for="rp-url-mode">URL de descarga</label>
+            <select class="input" id="rp-url-mode">
+              <option value="auto"${urlMode === 'auto' ? ' selected' : ''}>Automática · túnel Website (HTTPS) de playit.gg</option>
+              <option value="custom"${urlMode === 'custom' ? ' selected' : ''}>Personalizada · escribir URL manualmente</option>
+            </select>
+            <div id="rp-auto-block"${urlMode === 'auto' ? '' : ' hidden'}>
+              ${detectedHtml}
+              <div class="rp-url-row">
+                <span class="form-hint">URL pública del pack:</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="rp-refresh-btn">${icon('rotate')} Actualizar detección</button>
+              </div>
+              <code class="rp-url-preview" id="rp-url-preview">—</code>
+            </div>
+            <div id="rp-custom-block"${urlMode === 'custom' ? '' : ' hidden'}>
+              <label class="form-label" for="rp-custom-url">URL personalizada del .zip</label>
+              <input class="input" id="rp-custom-url" type="url" maxlength="600" value="${escapeHtml(String(rp.customUrl || ''))}" placeholder="https://tu-dominio.playit.gg/resourcepack/.../pack.zip" spellcheck="false" autocomplete="off" />
+              <p class="form-hint">Debe apuntar directamente al archivo .zip (usa el mismo archivo subido aquí para que el SHA-1 coincida).</p>
+            </div>
+            <label class="protect-check rp-required-check">
+              <input type="checkbox" id="rp-required"${rp.required ? ' checked' : ''} />
+              <span><strong>Obligatorio para jugar</strong> (<code>require-resource-pack</code>): si el jugador rechaza el pack o falla la descarga, se le desconecta y no puede entrar.</span>
+            </label>
+            <label class="form-label" for="rp-prompt">Mensaje del prompt (opcional)</label>
+            <input class="input" id="rp-prompt" type="text" maxlength="${maxPrompt}" value="${escapeHtml(String(rp.prompt || ''))}" placeholder="Acepta el resource pack para jugar" autocomplete="off" />
+            <div class="char-count" id="rp-prompt-count">${String(rp.prompt || '').length} / ${maxPrompt}</div>
+            <p class="form-hint">Al guardar se escriben <code>resource-pack</code>, <code>resource-pack-sha1</code>, <code>require-resource-pack</code>, <code>resource-pack-prompt</code> y <code>resource-pack-id</code> en <code>server.properties</code> del servidor principal y de las instancias secundarias. En el principal se aplica con un <strong>Reinicio Seguro</strong>; las secundarias encendidas lo tomarán al reiniciarse.</p>
+            <p class="form-hint">${icon('info')} En playit.gg: <strong>Tunnels → Create Tunnel → Website (HTTPS)</strong>, destino local <code>127.0.0.1:18099</code>. Si ya tienes el túnel del panel, sirve el mismo dominio.</p>
+            <p class="form-error" id="rp-error" role="alert" hidden></p>
+            <div class="modal-actions">
+              ${hasPack ? `<button type="button" class="btn btn-ghost rp-delete-btn" id="rp-delete-btn">${icon('trash')} Quitar pack</button>` : ''}
+              <button type="button" class="btn btn-ghost" data-close>Cerrar</button>
+              <button type="button" class="btn btn-primary" id="rp-save-btn"${hasPack ? '' : ' disabled'}>${icon('save')} Guardar y aplicar</button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+
+    const root = openModal(html, { dismissible: true });
+    const error = $('#rp-error', root);
+    const showErr = (message) => {
+      error.textContent = message;
+      error.hidden = false;
+    };
+    const modeSelect = $('#rp-url-mode', root);
+    const autoBlock = $('#rp-auto-block', root);
+    const customBlock = $('#rp-custom-block', root);
+    const baseSelect = $('#rp-base-url', root);
+    const customInput = $('#rp-custom-url', root);
+    const preview = $('#rp-url-preview', root);
+    const requiredCheck = $('#rp-required', root);
+    const promptInput = $('#rp-prompt', root);
+    const promptCount = $('#rp-prompt-count', root);
+    const fileInput = $('#rp-file-input', root);
+    const uploadBtn = $('#rp-upload-btn', root);
+    const status = $('#rp-upload-status', root);
+    const defaultStatus = `Máx. ${maxMb} MB · debe incluir pack.mcmeta`;
+
+    const updatePreview = () => {
+      const mode = modeSelect.value === 'custom' ? 'custom' : 'auto';
+      autoBlock.hidden = mode !== 'auto';
+      customBlock.hidden = mode !== 'custom';
+      if (mode === 'custom') {
+        preview.textContent = customInput.value.trim() || '—';
+        return;
+      }
+      const base = ((baseSelect && baseSelect.value) || (detected[0] && detected[0].url) || '').replace(/\/+$/, '');
+      preview.textContent = (base && rp.publicPath) ? `${base}${rp.publicPath}` : '—';
+    };
+    modeSelect.addEventListener('change', updatePreview);
+    if (baseSelect) baseSelect.addEventListener('change', updatePreview);
+    customInput.addEventListener('input', updatePreview);
+    promptInput.addEventListener('input', () => {
+      promptCount.textContent = `${promptInput.value.length} / ${maxPrompt}`;
+    });
+    updatePreview();
+
+    const refreshBtn = $('#rp-refresh-btn', root);
+    if (refreshBtn) refreshBtn.addEventListener('click', () => openResourcepackModal(true));
+    uploadBtn.addEventListener('click', () => {
+      if (!uploadBtn.disabled) fileInput.click();
+    });
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      fileInput.value = '';
+      if (!file) return;
+      error.hidden = true;
+      if (!/\.zip$/i.test(file.name)) {
+        showErr('El resource pack debe ser un archivo .zip.');
+        return;
+      }
+      if (file.size > maxBytes) {
+        showErr(`El resource pack supera el máximo de ${maxMb} MB.`);
+        return;
+      }
+      uploadBtn.disabled = true;
+      status.textContent = 'Leyendo archivo…';
+      try {
+        const base64 = await readFileAsBase64(file);
+        status.textContent = 'Subiendo resource pack…';
+        await api.uploadResourcepack(file.name, base64);
+        showToast(`Resource pack «${file.name}» subido. Pulsa «Guardar y aplicar» para activarlo.`, 'success');
+        openResourcepackModal();
+      } catch (err) {
+        showErr(err && err.message ? err.message : 'No se pudo subir el resource pack.');
+        status.textContent = defaultStatus;
+        uploadBtn.disabled = false;
+      }
+    });
+
+    const saveBtn = $('#rp-save-btn', root);
+    saveBtn.addEventListener('click', async () => {
+      error.hidden = true;
+      if (!hasPack) {
+        showErr('Sube primero un resource pack (.zip).');
+        return;
+      }
+      const payload = {
+        required: Boolean(requiredCheck.checked),
+        prompt: promptInput.value,
+        urlMode: modeSelect.value === 'custom' ? 'custom' : 'auto',
+        baseUrl: baseSelect ? baseSelect.value : '',
+        customUrl: customInput.value,
+      };
+      saveBtn.disabled = true;
+      try {
+        const res = await api.applyResourcepack(payload);
+        showToast('Resource pack guardado en server.properties', 'success');
+        closeModal();
+        if (res && res.needsRestart) {
+          openSafeRestartModal({
+            fromDatapack: true,
+            fromResourcepack: true,
+            reason: 'Aplicar el resource pack del servidor',
+            bossbarText: 'Reinicio para aplicar el resource pack…',
+            confirmTitle: 'Reiniciar para aplicar el resource pack',
+            confirmMessage: 'No hay ninguna instancia de espera creada, así que el reinicio normal desconectará a los jugadores unos segundos. Para que esperen en otro mundo, crea una instancia secundaria en <strong>Instancias</strong>.',
+          });
+        } else {
+          openResourcepackModal();
+        }
+      } catch (err) {
+        showErr(err && err.message ? err.message : 'No se pudo guardar el resource pack.');
+        saveBtn.disabled = false;
+      }
+    });
+
+    const deleteBtn = $('#rp-delete-btn', root);
+    if (deleteBtn) {
+      deleteBtn.addEventListener('click', () => {
+        openConfirm({
+          tone: 'danger',
+          iconName: 'trash',
+          title: '¿Quitar el resource pack?',
+          message: 'Se eliminará el archivo subido y se quitará de <code>server.properties</code> del servidor principal y de las instancias secundarias. Los jugadores dejarán de recibirlo al entrar.',
+          confirmText: 'Quitar resource pack',
+          cancelText: 'Cancelar',
+          onConfirm: async () => {
+            try {
+              const res = await api.deleteResourcepack();
+              showToast('Resource pack eliminado', 'success');
+              if (res && res.needsRestart) {
+                openSafeRestartModal({
+                  fromDatapack: true,
+                  fromResourcepack: true,
+                  reason: 'Quitar el resource pack del servidor',
+                  bossbarText: 'Reinicio para quitar el resource pack…',
+                  confirmTitle: 'Reiniciar para quitar el resource pack',
+                  confirmMessage: 'No hay ninguna instancia de espera creada, así que el reinicio normal desconectará a los jugadores unos segundos. Para que esperen en otro mundo, crea una instancia secundaria en <strong>Instancias</strong>.',
+                });
+              } else {
+                openResourcepackModal();
+              }
+            } catch (err) {
+              showToast(err && err.message ? err.message : 'No se pudo eliminar el resource pack.', 'error');
+            }
+          },
+        });
+      });
+    }
   }
 
   /* ------------------------------------------------------------------------
@@ -4583,6 +4838,9 @@
         break;
       case 'open-datapacks':
         openDatapacksModal();
+        break;
+      case 'open-resourcepack':
+        openResourcepackModal();
         break;
       case 'datapack-delete':
         confirmDatapackDelete(target.dataset.worldId, target.dataset.name);
