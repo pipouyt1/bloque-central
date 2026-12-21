@@ -40,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.18.4"
+APP_VERSION = "0.18.5"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -763,6 +763,38 @@ def slugify_world_name(name: str) -> str:
 def _world_folders(level_name: str) -> list[str]:
     level = level_name if LEVEL_NAME_RE.match(level_name or "") else "world"
     return [level, f"{level}_nether", f"{level}_the_end"]
+
+
+def _chown_path(path: str, uid: int, gid: int, recursive: bool = False) -> tuple[int, int]:
+    """Ajusta el propietario de path (y su contenido si recursive) a uid:gid.
+
+    Devuelve (cambiados, fallidos). En sistemas sin os.lchown (Windows) no hace nada.
+    """
+    lchown = getattr(os, "lchown", None)
+    if lchown is None:
+        return 0, 0
+    changed = 0
+    failed = 0
+
+    def _apply(target: str) -> None:
+        nonlocal changed, failed
+        try:
+            st = os.lstat(target)
+            if int(st.st_uid) == uid and int(st.st_gid) == gid:
+                return
+            lchown(target, uid, gid)
+            changed += 1
+        except OSError:
+            failed += 1
+
+    _apply(path)
+    if recursive and os.path.isdir(path) and not os.path.islink(path):
+        for base, dirs, files in os.walk(path, followlinks=False):
+            for name in dirs:
+                _apply(os.path.join(base, name))
+            for name in files:
+                _apply(os.path.join(base, name))
+    return changed, failed
 
 
 def compute_stats(stats: dict) -> tuple[float, float]:
@@ -2149,6 +2181,7 @@ class MinecraftBridge:
         self._primary_env: dict = {}
         self._primary_image = "itzg/minecraft-server"
         self._primary_host_data_dir = None
+        self._data_owner_ids = None
         self._primary_port = MINECRAFT_PORT
         self._mods_count = 0
         self._plugins_count = 0
@@ -2610,6 +2643,151 @@ class MinecraftBridge:
             self._worlds_items = meta["items"]
         return meta
 
+    def _data_owner(self):
+        """UID/GID con el que corre el servidor de Minecraft dentro de su contenedor.
+
+        El add-on corre como root, así que todo lo que crea o reescribe en /data
+        (la misma carpeta que ve mc-server) queda propiedad de root y el servidor
+        (uid 1000 en la imagen itzg) no puede escribir ahí: aparecen errores como
+        «AccessDeniedException: ./world/session.lock» o
+        «Can not write to file server.properties». Usamos como referencia el
+        dueño de la carpeta de datos (o UID/GID del contenedor) para corregirlo.
+        """
+        if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return None
+        cached = self._data_owner_ids
+        if cached:
+            return cached
+        uid = gid = None
+        try:
+            st = os.stat(self.data_dir)
+            if int(st.st_uid) != 0:
+                uid, gid = int(st.st_uid), int(st.st_gid)
+        except OSError:
+            pass
+        if uid is None:
+            with self._state_lock:
+                env = dict(self._primary_env)
+            try:
+                uid = int(str(env.get("UID") or "1000"))
+            except (TypeError, ValueError):
+                uid = 1000
+            try:
+                gid = int(str(env.get("GID") or str(uid)))
+            except (TypeError, ValueError):
+                gid = uid
+        if uid == 0:
+            uid = gid = 1000
+        self._data_owner_ids = (uid, gid)
+        return self._data_owner_ids
+
+    def _fix_data_ownership(self, path: str, recursive: bool = False) -> int:
+        """Corrige el propietario de un archivo/carpeta de /data para que mc-server pueda escribir."""
+        if not path or not os.path.lexists(path):
+            return 0
+        owner = self._data_owner()
+        if not owner:
+            return 0
+        try:
+            changed, _failed = _chown_path(path, owner[0], owner[1], recursive=recursive)
+        except Exception:
+            return 0
+        return changed
+
+    def _ensure_accepts_transfers(self, properties_path: str) -> bool:
+        """Activa accepts-transfers y deja server.properties propiedad del usuario de Minecraft."""
+        changed = ensure_accepts_transfers(properties_path)
+        self._fix_data_ownership(properties_path)
+        return changed
+
+    def repair_data_ownership(self) -> int:
+        """Repara archivos/carpetas de /data que hayan quedado propiedad de root.
+
+        Se ejecuta al iniciar el add-on para recuperar servidores que quedaron en
+        bootloop por «AccessDeniedException: ./world/session.lock» o
+        «Can not write to file server.properties».
+        """
+        owner = self._data_owner()
+        if not owner:
+            return 0
+        uid, gid = owner
+        total_changed = 0
+        total_failed = 0
+
+        def _fix(path: str, recursive: bool) -> None:
+            nonlocal total_changed, total_failed
+            if not path or not os.path.lexists(path):
+                return
+            try:
+                changed, failed = _chown_path(path, uid, gid, recursive=recursive)
+            except Exception:
+                return
+            total_changed += changed
+            total_failed += failed
+
+        def _repair_entry(path: str) -> None:
+            try:
+                st = os.lstat(path)
+            except OSError:
+                return
+            if int(st.st_uid) == uid and int(st.st_gid) == gid:
+                return
+            _fix(path, recursive=os.path.isdir(path) and not os.path.islink(path))
+
+        def _repair_data_root(data_root: str) -> None:
+            if not os.path.isdir(data_root):
+                return
+            try:
+                st = os.lstat(data_root)
+            except OSError:
+                return
+            if int(st.st_uid) != uid or int(st.st_gid) != gid:
+                _fix(data_root, recursive=False)
+            try:
+                children = os.listdir(data_root)
+            except OSError:
+                children = []
+            for child in children:
+                if child == WORLDS_STATE_SUBDIR:
+                    continue
+                _repair_entry(os.path.join(data_root, child))
+
+        # 1) Carpeta de datos principal: server.properties, bukkit.yml, spigot.yml,
+        #    world, world_nether, world_the_end, mods, plugins…
+        _repair_data_root(self.data_dir)
+
+        # 2) Mundos guardados en bloque-central/worlds (por si quedaron de root).
+        storage_root = self._worlds_storage_root()
+        if os.path.isdir(storage_root):
+            try:
+                world_ids = os.listdir(storage_root)
+            except OSError:
+                world_ids = []
+            for world_id in world_ids:
+                world_dir = os.path.join(storage_root, world_id)
+                if os.path.isdir(world_dir):
+                    _repair_data_root(world_dir)
+
+        # 3) Instancias secundarias (copias hechas por el add-on como root).
+        instances_root = self._instances_base_dir()
+        if os.path.isdir(instances_root):
+            try:
+                instance_ids = os.listdir(instances_root)
+            except OSError:
+                instance_ids = []
+            for instance_id in instance_ids:
+                data_root = os.path.join(instances_root, instance_id, "data")
+                if os.path.isdir(data_root):
+                    _repair_data_root(data_root)
+
+        if total_failed:
+            print(
+                f"[bloque-central] Aviso: no se pudo cambiar el propietario de {total_failed} archivo(s) "
+                f"en {self.data_dir} (revisa los permisos de la carpeta compartida).",
+                flush=True,
+            )
+        return total_changed
+
     def _remove_path(self, path: str) -> None:
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path)
@@ -2648,6 +2826,7 @@ class MinecraftBridge:
                 if os.path.isdir(src):
                     self._remove_path(dst)
                     os.rename(src, dst)
+                    self._fix_data_ownership(dst, recursive=True)
             shutil.rmtree(storage, ignore_errors=True)
         except OSError as exc:
             raise RuntimeError(f"No se pudo activar el mundo seleccionado: {exc}") from exc
@@ -3819,6 +3998,7 @@ class MinecraftBridge:
         with open(tmp_path, "wb") as handle:
             handle.write(data)
         os.replace(tmp_path, path)
+        self._fix_data_ownership(path)
 
     def start_profile_update(self, raw_motd, icon_base64=None, remove_icon=False, quiet_rcon_chat=None) -> None:
         with self._action_lock:
@@ -4881,6 +5061,7 @@ class MinecraftBridge:
             return set()
 
         shutil.copytree(src, dst_data_dir, ignore=ignore_func, dirs_exist_ok=True)
+        self._fix_data_ownership(dst_data_dir, recursive=True)
 
     def _move_world_folders(self, level_name: str, src_dir: str, dst_dir: str) -> None:
         for folder in _world_folders(level_name):
@@ -4891,6 +5072,7 @@ class MinecraftBridge:
                     self._remove_path(dst)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 os.rename(src, dst)
+                self._fix_data_ownership(dst, recursive=True)
 
     def _build_secondary_env(self, memory_gb: float) -> list[str]:
         with self._state_lock:
@@ -4935,8 +5117,9 @@ class MinecraftBridge:
         }
         try:
             props_path = os.path.join(self._secondary_data_dir(defn["id"]), "server.properties")
-            ensure_accepts_transfers(props_path)
+            self._ensure_accepts_transfers(props_path)
             ensure_quiet_rcon_properties(props_path, True)
+            self._fix_data_ownership(props_path)
             self._apply_resourcepack_to_properties(props_path)
             self._apply_no_connection_throttle_to_dir(self._secondary_data_dir(defn["id"]))
         except Exception as exc:
@@ -5288,15 +5471,19 @@ class MinecraftBridge:
                     if os.path.lexists(dst_dir):
                         self._remove_path(dst_dir)
                     shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+                    self._fix_data_ownership(dst_dir, recursive=True)
                     copied.append(folder + "/")
                 for filename in ("server.properties", "ops.json", "whitelist.json", "banned-ips.json", "banned-players.json"):
                     src_file = os.path.join(src, filename)
                     if os.path.isfile(src_file):
-                        shutil.copy2(src_file, os.path.join(dst, filename))
+                        dst_file = os.path.join(dst, filename)
+                        shutil.copy2(src_file, dst_file)
+                        self._fix_data_ownership(dst_file)
                         copied.append(filename)
                 dest_props = os.path.join(dst, "server.properties")
-                ensure_accepts_transfers(dest_props)
+                self._ensure_accepts_transfers(dest_props)
                 ensure_quiet_rcon_properties(dest_props, True)
+                self._fix_data_ownership(dest_props)
                 self._apply_resourcepack_to_properties(dest_props)
                 self._apply_no_connection_throttle_to_dir(dst)
             except OSError as exc:
@@ -5452,7 +5639,16 @@ class MinecraftBridge:
             if global_names or remove_names:
                 for label, datapacks_dir in targets:
                     try:
+                        if not global_names and not os.path.isdir(datapacks_dir):
+                            continue
+                        world_root = os.path.dirname(datapacks_dir)
                         os.makedirs(datapacks_dir, exist_ok=True)
+                        # El add-on corre como root: si creó world/ o world/datapacks
+                        # (mundo nuevo), hay que devolvérselos al usuario de mc-server
+                        # o Paper fallará con AccessDeniedException en session.lock.
+                        if world_root:
+                            self._fix_data_ownership(world_root, recursive=False)
+                        self._fix_data_ownership(datapacks_dir, recursive=True)
                         for name in remove_names:
                             target = os.path.join(datapacks_dir, name)
                             if os.path.lexists(target):
@@ -5622,6 +5818,10 @@ class MinecraftBridge:
             os.replace(tmp, dest)
         except OSError as exc:
             raise ActionError(f"No se pudo guardar el datapack: {exc}", 500) from exc
+        if not is_global:
+            # Si el mundo activo aún no tenía carpeta, os.makedirs la creó como root.
+            self._fix_data_ownership(os.path.dirname(datapacks_dir), recursive=False)
+            self._fix_data_ownership(datapacks_dir, recursive=True)
         if is_global:
             summary = self._sync_global_datapacks()
             self._add_action_log(
@@ -5864,6 +6064,7 @@ class MinecraftBridge:
             path = os.path.join(data_dir, name)
             try:
                 if ensure_spigot_connection_throttle_disabled(path):
+                    self._fix_data_ownership(path)
                     changed.append(path)
             except Exception as exc:  # pragma: no cover - defensivo
                 print(f"[bloque-central] Aviso actualizando {path}: {exc}", flush=True)
@@ -5889,7 +6090,7 @@ class MinecraftBridge:
             meta = copy.deepcopy(self._resourcepack_meta)
         expected = self._resourcepack_expected_properties(meta, required_allowed=False)
         raw_prompt = resourcepack_prompt_json(meta.get("prompt") or "") if expected["resource-pack"] else ""
-        return write_resourcepack_properties(
+        changed = write_resourcepack_properties(
             properties_path,
             url=expected["resource-pack"],
             sha1=expected["resource-pack-sha1"],
@@ -5897,6 +6098,8 @@ class MinecraftBridge:
             prompt=raw_prompt,
             pack_id=expected["resource-pack-id"],
         )
+        self._fix_data_ownership(properties_path)
+        return changed
 
     def _write_resourcepack_to_server_properties(self) -> list[str]:
         """Aplica el resource pack al server.properties del principal y de las secundarias."""
@@ -5920,10 +6123,12 @@ class MinecraftBridge:
             write_resourcepack_properties(primary, **_kwargs(expected_primary))
         except Exception as exc:
             raise ActionError(f"No se pudo actualizar server.properties: {exc}", 500) from exc
+        self._fix_data_ownership(primary)
         updated = [primary]
         for path in self._secondary_properties_paths():
             try:
                 write_resourcepack_properties(path, **_kwargs(expected_secondary))
+                self._fix_data_ownership(path)
                 updated.append(path)
             except Exception as exc:
                 print(f"[bloque-central] Aviso escribiendo resource pack en {path}: {exc}", flush=True)
@@ -6779,7 +6984,7 @@ class MinecraftBridge:
     def _ensure_secondary_accepts_transfers(self, defn: dict) -> None:
         props_path = os.path.join(self._secondary_data_dir(defn["id"]), "server.properties")
         was_true = properties_flag_is_true(props_path, "accepts-transfers")
-        ensure_accepts_transfers(props_path)
+        self._ensure_accepts_transfers(props_path)
         pack_changed = False
         try:
             pack_changed = self._apply_resourcepack_to_properties(props_path)
@@ -7295,7 +7500,7 @@ class MinecraftBridge:
             # Paso 1: arrancar el servidor principal (la pasarela sigue viva con las conexiones existentes).
             step = 1
             self._set_soft_step(step, "Iniciando el servidor principal…")
-            ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
+            self._ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
             self._apply_no_connection_throttle_primary()
             self._update_restart_policy(old_policy)
             try:
@@ -7663,7 +7868,7 @@ class MinecraftBridge:
             else:
                 self._add_action_log("warn", "La pasarela de mantenimiento no confirmó el drenaje; se detendrá para liberar el puerto.")
                 self._stop_maintenance_gateway(remove=True)
-            ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
+            self._ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
             self._apply_no_connection_throttle_primary()
             self._update_restart_policy("no")
             restart_started = utc_now_iso()
@@ -8723,6 +8928,21 @@ def main() -> None:
 
     bridge = MinecraftBridge(DockerClient(socket_path), options)
 
+    # Reparar propietario de archivos/carpetas de /data que hayan quedado como root
+    # (el add-on corre como root y mc-server como uid 1000). Sin esto, Paper falla con
+    # «AccessDeniedException: ./world/session.lock» y «Can not write to file server.properties».
+    ownership_fixed = 0
+    try:
+        ownership_fixed = bridge.repair_data_ownership()
+        if ownership_fixed:
+            print(
+                f"[bloque-central] Propietario corregido en {ownership_fixed} archivo(s)/carpeta(s) de {options['data_dir']} "
+                "para que el servidor de Minecraft pueda escribir.",
+                flush=True,
+            )
+    except Exception as exc:
+        print(f"[bloque-central] Aviso reparando propietario de archivos: {exc}", flush=True)
+
     # Primera carga síncrona (sin consultar versión aún) para servir estado real cuanto antes.
     try:
         bridge.refresh_state(force_files=True)
@@ -8730,6 +8950,12 @@ def main() -> None:
         bridge._sync_global_datapacks()
         bridge.ensure_swap_on_start()
         bridge._apply_no_connection_throttle_primary()
+        if ownership_fixed:
+            bridge._add_action_log(
+                "info",
+                f"Se corrigió el propietario de {ownership_fixed} archivo(s)/carpeta(s) del servidor que habían quedado como root "
+                "(causa de «AccessDeniedException: ./world/session.lock» y «Can not write to file server.properties»).",
+            )
     except Exception as exc:
         print(f"[bloque-central] Carga inicial con errores: {exc}", flush=True)
     bridge.start_background()
