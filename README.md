@@ -138,8 +138,8 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 
 ## Transferencias sin «Connection throttled»
 
-- Paper/Spigot limita por defecto las conexiones por IP (`spigot.yml` → `settings.connection-throttle: 4000`). Con playit.gg y la pasarela de mantenimiento todos los jugadores llegan desde la misma IP, así que al transferirlos en masa el servidor destino los expulsaba con **«Connection throttled! Please wait before reconnecting.»** (y el cliente mostraba «Connection failed while transferring to the server»).
-- El add-on pone automáticamente `connection-throttle: -1` en el `spigot.yml` del principal y de todas las secundarias (al arrancar, al crear/iniciar/sincronizar instancias y antes de Apagado Suave/Reinicio Seguro). El principal lo aplica al reiniciarse.
+- Paper limita por defecto las conexiones por IP: en Paper moderno la opción está en **`bukkit.yml`** (`settings.connection-throttle: 4000`; en Spigot antiguo estaba en `spigot.yml`). Con playit.gg y la pasarela de mantenimiento todos los jugadores llegan desde la misma IP, así que al transferirlos en masa el servidor destino los expulsaba con **«Connection throttled! Please wait before reconnecting.»** (y el cliente mostraba «Connection failed while transferring to the server»).
+- El add-on pone automáticamente `connection-throttle: -1` en **`bukkit.yml` y `spigot.yml`** del principal y de todas las secundarias (al arrancar, al crear/iniciar/sincronizar instancias y antes de Apagado Suave/Reinicio Seguro). Si la instancia de espera está encendida con el valor antiguo, se reinicia antes de transferir; el principal lo aplica al reiniciarse.
 
 ## Mantenimiento fiable en la dirección de playit.gg
 
