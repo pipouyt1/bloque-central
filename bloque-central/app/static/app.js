@@ -2505,6 +2505,10 @@
     const healthNote = healthFailed
       ? `<span class="soft-health-error">${icon('alert')} <span>El último reinicio seguro no devolvió a los jugadores: ${escapeHtml((health.errors || []).slice(0, 3).join(' · ') || 'revisa el Registro del add-on')}</span></span>`
       : '';
+    const gatewayAlert = soft.gatewayAlert && soft.gatewayAlert.active ? soft.gatewayAlert : null;
+    const gatewayNote = gatewayAlert
+      ? `<span class="soft-health-error">${icon('alert')} <span><strong>${escapeHtml(gatewayAlert.title || 'Pasarela de mantenimiento caída')}:</strong> ${escapeHtml(gatewayAlert.message || 'La dirección original de playit.gg no responde.')}</span></span>`
+      : '';
     return `
       <div class="soft-banner" role="status">
         <span class="soft-banner-ico">${icon('power')}</span>
@@ -2512,8 +2516,10 @@
           <strong>Servidor principal apagado suavemente</strong>
           <span>La dirección original muestra el <strong>mensaje de mantenimiento</strong> y redirige al mundo de espera. Los jugadores están en <strong>«${destName}»</strong> (<code>${host}:${port}</code>). Pulsa <strong>Devolver a todos</strong> para reactivar el mundo original y traerlos de vuelta.</span>
           ${healthNote}
+          ${gatewayNote}
         </div>
         <div class="ram-banner-actions">
+          ${gatewayAlert ? `<button type="button" class="btn btn-warn btn-sm" data-action="repair-gateway">${icon('rotate')} Reactivar pasarela</button>` : ''}
           <button type="button" class="btn btn-ghost btn-sm" data-action="open-bossbar-announce">${icon('bar-chart')} Barra de jefe</button>
           <button type="button" class="btn btn-ghost btn-sm" data-action="edit-maintenance">${icon('monitor')} Mantenimiento</button>
           <button type="button" class="btn btn-primary btn-sm" data-action="soft-return">${icon('rotate')} Devolver a todos</button>
@@ -5143,6 +5149,9 @@
         break;
       case 'soft-return':
         openSoftReturnModal();
+        break;
+      case 'repair-gateway':
+        performAction(() => api.repairGateway(), 'Pasarela de mantenimiento reactivada');
         break;
       case 'edit-maintenance':
         openMaintenanceModal();

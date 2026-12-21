@@ -1537,6 +1537,13 @@
       return clone({ maintenance: next, live });
     }
 
+    async repairGateway() {
+      await delay(200);
+      this._log('ok', 'Pasarela de mantenimiento reactivada manualmente.');
+      this._emit();
+      return {};
+    }
+
     async startSoftShutdown(payload = {}, onStep) {
       this._assertOnline();
       const destinationId = String(payload.destinationId || '');

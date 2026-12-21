@@ -136,6 +136,11 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
 
+## Mantenimiento fiable en la dirección de playit.gg
+
+- La pasarela `bc-maintenance` se comprueba de verdad al arrancar (que esté escuchando en el puerto del servidor) y se vigila cada pocos segundos mientras el Apagado Suave está activo. Si se cae, el panel la reinicia automáticamente; si no puede, muestra el aviso con un botón **«Reactivar pasarela»**.
+- Si el túnel principal de playit.gg apunta directamente a la IP o al nombre del contenedor `mc-server`, el Apagado Suave y el Reinicio Seguro se bloquean: al detenerse el contenedor la pasarela (que escucha en el host) no sería alcanzable. Edita el túnel en playit.gg y pon como destino local `127.0.0.1:25565` (o la IP del host).
+
 ## Memoria swap con aviso de rendimiento
 
 - En **Instancias → Memoria swap** se puede crear una swap de 0,5–16 GB (`bloque-central/swap/swapfile`), activarla, desactivarla o eliminarla. El panel la activa en el host con un contenedor auxiliar privilegiado temporal (`bc-swap-helper`, se elimina al terminar) y la reactiva al iniciar el add-on si estaba activada.

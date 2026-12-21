@@ -352,6 +352,8 @@
           primaryTarget: soft.primaryTarget ? `${soft.primaryTarget.host}:${soft.primaryTarget.port}` : '',
           lastReturnAt: soft.lastReturnAt || null,
           lastDestinationName: soft.lastDestinationName || null,
+          gatewayRunning: Boolean(soft.gatewayRunning),
+          gatewayAlert: soft.gatewayAlert ? `${soft.gatewayAlert.at || ''}|${soft.gatewayAlert.message || ''}` : null,
         },
         healthCheck: healthCheck ? {
           ok: Boolean(healthCheck.ok),
@@ -708,6 +710,10 @@
       const data = await this._request('soft/options', { method: 'POST', body: JSON.stringify({}) });
       if (data && data.state) this._applyState(data.state, true);
       return data ? data.result : null;
+    }
+
+    async repairGateway() {
+      return this._post('soft/repair-gateway', {});
     }
 
     async _runSoftOp(endpoint, payload, steps, onStep) {

@@ -40,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.18.0"
+APP_VERSION = "0.18.1"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -2101,6 +2101,12 @@ class MinecraftBridge:
         self._soft_op = None
         self._maintenance_prefs = self._default_maintenance_prefs()
         self._addon_image_ref = None
+        self._gateway_runtime = {"running": False, "listening": None, "checkedAt": None}
+        self._gateway_alert = None
+        self._gateway_last_restart_ts = 0.0
+        self._gateway_last_check_ts = 0.0
+        self._primary_container_ips: set[str] = set()
+        self._primary_container_names: set[str] = set()
         self._last_health_check = None
         self._last_error = None
         self._swap_lock = threading.RLock()
@@ -2220,6 +2226,10 @@ class MinecraftBridge:
             "lastError": copy.deepcopy(self._last_error),
             "updatedAt": utc_now_iso(),
         }
+        soft_state = copy.deepcopy(self._soft_state)
+        soft_state["gatewayRunning"] = bool(self._gateway_runtime.get("running"))
+        soft_state["gatewayListening"] = self._gateway_runtime.get("listening")
+        soft_state["gatewayAlert"] = copy.deepcopy(self._gateway_alert)
         return {
             "server": copy.deepcopy(self._server_cache),
             "world": copy.deepcopy(self._world_cache),
@@ -2237,7 +2247,7 @@ class MinecraftBridge:
             "playit": copy.deepcopy(self._playit_state),
             "panel": self._compose_panel_access_locked(),
             "instances": self._compose_instances_locked(),
-            "soft": copy.deepcopy(self._soft_state),
+            "soft": soft_state,
             "healthCheck": copy.deepcopy(self._last_health_check),
             "ram": copy.deepcopy(self._ram_state),
             "swap": self.swap_state(),
@@ -2639,10 +2649,28 @@ class MinecraftBridge:
                 if isinstance(mount, dict) and mount.get("Destination") == "/data" and mount.get("Source"):
                     host_data_dir = str(mount.get("Source"))
                     break
+            container_ips: set[str] = set()
+            try:
+                networks = ((inspect.get("NetworkSettings") or {}).get("Networks") or {})
+                for network in networks.values():
+                    ip = str((network or {}).get("IPAddress") or "").strip()
+                    if ip:
+                        container_ips.add(ip.lower())
+            except Exception:
+                container_ips = set()
+            container_names: set[str] = set()
+            for value in (inspect.get("Id"), (inspect.get("Config") or {}).get("Hostname"), self.container):
+                text = str(value or "").strip().lower()
+                if text:
+                    container_names.add(text)
+                    if len(text) >= 12:
+                        container_names.add(text[:12])
             with self._state_lock:
                 self._primary_env = dict(env)
                 self._primary_image = str(((inspect.get("Config") or {}).get("Image")) or self._primary_image)
                 self._detected_primary_memory_gb = memory_gb
+                self._primary_container_ips = container_ips
+                self._primary_container_names = container_names
                 if host_data_dir:
                     self._primary_host_data_dir = host_data_dir
 
@@ -6292,6 +6320,7 @@ class MinecraftBridge:
             self.docker.remove(MAINTENANCE_CONTAINER_NAME, force=True)
         except DockerError:
             pass
+        listen_port = int(self._primary_port or MINECRAFT_PORT)
         last_error = None
         for _attempt in range(6):
             try:
@@ -6306,15 +6335,157 @@ class MinecraftBridge:
                 time.sleep(0.5)
                 continue
             time.sleep(0.35)
-            if self._maintenance_is_running():
+            running = self._maintenance_is_running()
+            listening = self._gateway_listening_check(listen_port) if running else False
+            # Si el contenedor sigue arrancando (Python tarda un poco), esperar un momento a que escuche.
+            deadline = time.time() + 3.0
+            while running and listening is False and time.time() < deadline:
+                time.sleep(0.25)
+                running = self._maintenance_is_running()
+                listening = self._gateway_listening_check(listen_port) if running else False
+            if running and listening is not False:
+                with self._state_lock:
+                    self._gateway_runtime = {"running": True, "listening": listening, "checkedAt": utc_now_iso()}
+                    self._gateway_alert = None
                 return
-            last_error = f"el contenedor se detuvo al arrancar (¿puerto {int(self._primary_port or MINECRAFT_PORT)} ocupado?)"
+            logs = ""
+            try:
+                logs = (self.docker.logs(MAINTENANCE_CONTAINER_NAME, tail=20) or "").strip()
+            except DockerError:
+                logs = ""
+            if running:
+                last_error = f"la pasarela arrancó pero no está escuchando en el puerto {listen_port}"
+            else:
+                last_error = f"el contenedor se detuvo al arrancar (¿puerto {listen_port} ocupado?)"
+            if logs:
+                last_error += f": {logs[-300:]}"
             try:
                 self.docker.remove(MAINTENANCE_CONTAINER_NAME, force=True)
             except DockerError:
                 pass
             time.sleep(0.6)
         raise RuntimeError(f"No se pudo iniciar la pasarela de mantenimiento: {last_error or 'error desconocido'}")
+
+    def _gateway_listening_check(self, port: int):
+        """Comprueba desde dentro de la pasarela que acepta conexiones TCP en su puerto.
+
+        Devuelve True/False, o None si no se pudo comprobar (p. ej. Docker exec no disponible).
+        """
+        if not self._maintenance_is_running():
+            return False
+        code = (
+            "import socket,sys;"
+            "s=socket.create_connection(('127.0.0.1', int(sys.argv[1])), 2.0);"
+            "s.close();print('OK')"
+        )
+        try:
+            output = self.docker.exec_run(
+                MAINTENANCE_CONTAINER_NAME,
+                ["python3", "-S", "-c", code, str(int(port))],
+                timeout=6.0,
+            )
+            return "OK" in (output or "")
+        except DockerError:
+            return None
+
+    def _main_tunnel_container_conflict(self, primary_port: int):
+        """Detecta si el túnel principal de playit apunta al contenedor mc-server en vez de al host."""
+        with self._state_lock:
+            tunnels = copy.deepcopy(self._playit_state.get("tunnels") or []) if isinstance(self._playit_state, dict) else []
+            ips = set(self._primary_container_ips or set())
+            names = set(self._primary_container_names or set())
+        for tunnel in tunnels:
+            if not isinstance(tunnel, dict) or not tunnel.get("active"):
+                continue
+            if tunnel.get("localPort") != primary_port:
+                continue
+            tunnel_type = str(tunnel.get("tunnelType") or "").lower()
+            if tunnel_type in ("https", "http"):
+                continue
+            local_ip = str(tunnel.get("localIp") or "").strip()
+            key = local_ip.lower()
+            if key and (key in ips or key in names):
+                return {"tunnel": tunnel, "localIp": local_ip}
+        return None
+
+    def repair_maintenance_gateway(self) -> dict:
+        with self._state_lock:
+            if not self._soft_state.get("active"):
+                raise ActionError("No hay ningún apagado suave activo.", 409)
+            dest_port = int(self._soft_state.get("destinationPort") or 0)
+            prefs = copy.deepcopy(self._maintenance_prefs)
+        try:
+            self._stop_maintenance_gateway(remove=True)
+            self._start_maintenance_gateway(dest_port, prefs)
+        except Exception as exc:
+            raise ActionError(f"No se pudo reactivar la pasarela de mantenimiento: {exc}", 502) from exc
+        with self._state_lock:
+            self._gateway_runtime = {"running": True, "listening": None, "checkedAt": utc_now_iso()}
+            self._gateway_alert = None
+        self._add_action_log("ok", "Pasarela de mantenimiento reactivada manualmente.")
+        return {"gateway": copy.deepcopy(self._gateway_runtime)}
+
+    def _maintenance_health_tick(self) -> None:
+        """Vigila que la pasarela de mantenimiento siga viva mientras el Apagado Suave está activo."""
+        now = time.time()
+        with self._state_lock:
+            soft_active = bool(self._soft_state.get("active"))
+            soft_op_active = bool(self._soft_op and self._soft_op.get("active"))
+            dest_port = int(self._soft_state.get("destinationPort") or 0)
+            last_check = float(self._gateway_last_check_ts or 0.0)
+        if not soft_active:
+            if self._gateway_runtime.get("running") or self._gateway_alert:
+                with self._state_lock:
+                    self._gateway_runtime = {"running": False, "listening": None, "checkedAt": utc_now_iso()}
+                    self._gateway_alert = None
+            return
+        if soft_op_active:
+            return
+        if now - last_check < 5.0:
+            return
+        with self._state_lock:
+            self._gateway_last_check_ts = now
+        port = int(self._primary_port or MINECRAFT_PORT)
+        running = self._maintenance_is_running()
+        listening = self._gateway_listening_check(port) if running else False
+        healthy = bool(running and listening is not False)
+        with self._state_lock:
+            self._gateway_runtime = {"running": running, "listening": listening, "checkedAt": utc_now_iso()}
+        if healthy:
+            if self._gateway_alert:
+                with self._state_lock:
+                    self._gateway_alert = None
+                self._add_action_log("ok", "La pasarela de mantenimiento vuelve a estar activa.")
+            return
+        with self._state_lock:
+            last_try = float(self._gateway_last_restart_ts or 0.0)
+        if now - last_try < 8.0:
+            return
+        with self._state_lock:
+            self._gateway_last_restart_ts = now
+        try:
+            with self._state_lock:
+                prefs = copy.deepcopy(self._maintenance_prefs)
+            self._stop_maintenance_gateway(remove=True)
+            self._start_maintenance_gateway(dest_port, prefs)
+            self._add_action_log("warn", "La pasarela de mantenimiento no estaba activa; se reinició automáticamente.")
+            with self._state_lock:
+                self._gateway_runtime = {"running": True, "listening": None, "checkedAt": utc_now_iso()}
+                self._gateway_alert = None
+        except Exception as exc:
+            message = (
+                f"La pasarela de mantenimiento no está activa y no se pudo reiniciar: {exc}. "
+                "La dirección original de playit.gg no responderá hasta arreglarlo; pulsa «Devolver a todos» para recuperar el servidor principal."
+            )
+            with self._state_lock:
+                self._gateway_alert = {
+                    "active": True,
+                    "title": "Pasarela de mantenimiento caída",
+                    "message": message,
+                    "at": utc_now_iso(),
+                }
+            self._add_action_log("error", message)
+            self._set_last_error("soft", message, "Mantenimiento")
 
     def update_maintenance_config(self, payload: dict) -> dict:
         payload = payload if isinstance(payload, dict) else {}
@@ -6633,6 +6804,14 @@ class MinecraftBridge:
                     "o escribe el dominio público y el puerto 25565 en «Host de destino».",
                     409,
                 )
+            conflict = self._main_tunnel_container_conflict(primary_port)
+            if conflict:
+                raise ActionError(
+                    f"El túnel principal de playit.gg apunta directamente al contenedor «{self.container}» ({conflict['localIp']}:{primary_port}). "
+                    "Durante el Apagado Suave ese contenedor se detiene y la pasarela de mantenimiento no sería alcanzable por la dirección de playit.gg. "
+                    f"En playit.gg edita el túnel principal y pon como destino local 127.0.0.1:{primary_port} (o la IP del host); después vuelve a intentarlo.",
+                    409,
+                )
             old_policy = self._get_restart_policy() or "unless-stopped"
             update_payload = {}
             if maintenance_message1 is not None:
@@ -6747,6 +6926,9 @@ class MinecraftBridge:
             step = 4
             self._set_soft_step(step, "Activando el modo mantenimiento en la dirección original…")
             self._start_maintenance_gateway(int(defn.get("port") or 0), maintenance_prefs)
+            with self._state_lock:
+                self._gateway_runtime = {"running": True, "listening": None, "checkedAt": utc_now_iso()}
+                self._gateway_alert = None
             self._add_action_log(
                 "ok",
                 f"Modo mantenimiento activo en el puerto {int(self._primary_port or MINECRAFT_PORT)}: mensaje editable y redirección al mundo de espera.",
@@ -7186,6 +7368,14 @@ class MinecraftBridge:
                     "o escribe el dominio público y el puerto 25565 en «Host de destino».",
                     409,
                 )
+            conflict = self._main_tunnel_container_conflict(primary_port)
+            if conflict:
+                raise ActionError(
+                    f"El túnel principal de playit.gg apunta directamente al contenedor «{self.container}» ({conflict['localIp']}:{primary_port}). "
+                    "Durante el Reinicio Seguro ese contenedor se detiene y la pasarela de mantenimiento no sería alcanzable por la dirección de playit.gg. "
+                    f"En playit.gg edita el túnel principal y pon como destino local 127.0.0.1:{primary_port} (o la IP del host); después vuelve a intentarlo.",
+                    409,
+                )
             old_policy = self._get_restart_policy() or "unless-stopped"
             with self._state_lock:
                 maintenance_prefs = copy.deepcopy(self._maintenance_prefs)
@@ -7282,6 +7472,9 @@ class MinecraftBridge:
             step = 3
             self._set_soft_step(step, "Activando el modo mantenimiento en la dirección original…")
             self._start_maintenance_gateway(int(defn.get("port") or 0), maintenance_prefs)
+            with self._state_lock:
+                self._gateway_runtime = {"running": True, "listening": None, "checkedAt": utc_now_iso()}
+                self._gateway_alert = None
             now = utc_now_iso()
             with self._state_lock:
                 self._soft_state = {
@@ -7689,6 +7882,10 @@ class MinecraftBridge:
                             )
                         if not already:
                             self._set_watchdog_alert("critical", "Aviso de RAM", msg)
+            try:
+                self._maintenance_health_tick()
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Aviso vigilando la pasarela de mantenimiento: {exc}", flush=True)
             return self.get_state()
 
     def _watchdog_loop(self) -> None:
@@ -8251,6 +8448,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 p.get("destinationPort"),
                 p.get("delaySeconds"),
             ),
+            "/api/soft/repair-gateway": lambda p: self.bridge.repair_maintenance_gateway(),
             "/api/datapacks/list": lambda p: self.bridge.list_datapacks(p.get("worldId")),
             "/api/datapacks/upload": lambda p: self.bridge.upload_datapack(
                 p.get("worldId"), p.get("filename"), p.get("dataBase64"), bool(p.get("overwrite"))
