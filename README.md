@@ -136,6 +136,11 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
 
+## Transferencias sin «Connection throttled»
+
+- Paper/Spigot limita por defecto las conexiones por IP (`spigot.yml` → `settings.connection-throttle: 4000`). Con playit.gg y la pasarela de mantenimiento todos los jugadores llegan desde la misma IP, así que al transferirlos en masa el servidor destino los expulsaba con **«Connection throttled! Please wait before reconnecting.»** (y el cliente mostraba «Connection failed while transferring to the server»).
+- El add-on pone automáticamente `connection-throttle: -1` en el `spigot.yml` del principal y de todas las secundarias (al arrancar, al crear/iniciar/sincronizar instancias y antes de Apagado Suave/Reinicio Seguro). El principal lo aplica al reiniciarse.
+
 ## Mantenimiento fiable en la dirección de playit.gg
 
 - La pasarela `bc-maintenance` se comprueba de verdad al arrancar (que esté escuchando en el puerto del servidor) y se vigila cada pocos segundos mientras el Apagado Suave está activo. Si se cae, el panel la reinicia automáticamente; si no puede, muestra el aviso con un botón **«Reactivar pasarela»**.

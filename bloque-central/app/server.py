@@ -40,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.18.1"
+APP_VERSION = "0.18.2"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -1319,6 +1319,66 @@ def ensure_quiet_rcon_properties(properties_path: str, quiet: bool = True) -> bo
     changed = ensure_server_property(properties_path, "broadcast-rcon-to-ops", value)
     changed = ensure_server_property(properties_path, "broadcast-console-to-ops", value) or changed
     return changed
+
+
+def ensure_spigot_connection_throttle_disabled(spigot_path: str) -> bool:
+    """Pone settings.connection-throttle: -1 en spigot.yml (Paper/Spigot). Devuelve True si cambió.
+
+    Con playit.gg (y con la pasarela de mantenimiento) muchos jugadores llegan al servidor
+    desde la misma IP; el throttle de Spigot (4 s por defecto) los expulsa con
+    «Connection throttled! Please wait before reconnecting.» al transferirlos en masa.
+    """
+    try:
+        with open(spigot_path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+        existed = True
+    except FileNotFoundError:
+        lines = ["settings:", "  connection-throttle: -1"]
+        existed = False
+    except OSError as exc:
+        raise RuntimeError(f"No se pudo leer {spigot_path}: {exc}") from exc
+    pattern = re.compile(r"^(\s*)connection-throttle\s*:\s*.*$")
+    settings_re = re.compile(r"^settings\s*:\s*(#.*)?$")
+    changed = False
+    found = False
+    new_lines = []
+    for line in lines:
+        match = pattern.match(line)
+        if match:
+            found = True
+            wanted = f"{match.group(1)}connection-throttle: -1"
+            if line.rstrip() != wanted:
+                new_lines.append(wanted)
+                changed = True
+            else:
+                new_lines.append(line)
+        else:
+            new_lines.append(line)
+    if not found:
+        inserted = False
+        out = []
+        for line in new_lines:
+            out.append(line)
+            if not inserted and settings_re.match(line):
+                out.append("  connection-throttle: -1")
+                inserted = True
+        if not inserted:
+            if out and out[-1].strip():
+                out.append("")
+            out.extend(["settings:", "  connection-throttle: -1"])
+        new_lines = out
+        changed = True
+    if changed or not existed:
+        try:
+            os.makedirs(os.path.dirname(spigot_path) or ".", exist_ok=True)
+            tmp = spigot_path + ".bc.tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n".join(new_lines) + "\n")
+            os.replace(tmp, spigot_path)
+        except OSError as exc:
+            raise RuntimeError(f"No se pudo actualizar {spigot_path}: {exc}") from exc
+        return True
+    return False
 
 
 def read_server_properties(properties_path: str) -> dict:
@@ -4819,6 +4879,9 @@ class MinecraftBridge:
             ensure_accepts_transfers(props_path)
             ensure_quiet_rcon_properties(props_path, True)
             self._apply_resourcepack_to_properties(props_path)
+            ensure_spigot_connection_throttle_disabled(
+                os.path.join(self._secondary_data_dir(defn["id"]), "spigot.yml")
+            )
         except Exception as exc:
             raise ActionError(f"No se pudo preparar server.properties de la instancia: {exc}", 500) from exc
         try:
@@ -5178,6 +5241,7 @@ class MinecraftBridge:
                 ensure_accepts_transfers(dest_props)
                 ensure_quiet_rcon_properties(dest_props, True)
                 self._apply_resourcepack_to_properties(dest_props)
+                ensure_spigot_connection_throttle_disabled(os.path.join(dst, "spigot.yml"))
             except OSError as exc:
                 raise ActionError(f"No se pudo sincronizar la instancia: {exc}", 500) from exc
             label = defn.get("worldName") or defn.get("name") or instance_id
@@ -5735,6 +5799,32 @@ class MinecraftBridge:
             if os.path.isdir(data_dir):
                 paths.append(os.path.join(data_dir, "server.properties"))
         return paths
+
+    def _apply_no_connection_throttle_all(self) -> list[str]:
+        """Desactiva el throttle de conexiones de Spigot/Paper en el principal y las secundarias."""
+        paths = [os.path.join(self.data_dir, "spigot.yml")]
+        with self._state_lock:
+            instances = copy.deepcopy(self._instances_items)
+        for defn in instances:
+            instance_id = defn.get("id")
+            if not instance_id:
+                continue
+            data_dir = self._secondary_data_dir(instance_id)
+            if os.path.isdir(data_dir):
+                paths.append(os.path.join(data_dir, "spigot.yml"))
+        changed: list[str] = []
+        for path in paths:
+            try:
+                if ensure_spigot_connection_throttle_disabled(path):
+                    changed.append(path)
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Aviso actualizando {path}: {exc}", flush=True)
+        if changed:
+            self._add_action_log(
+                "info",
+                "Throttle de conexiones desactivado en spigot.yml (connection-throttle: -1) para permitir transferencias y conexiones vía playit.gg.",
+            )
+        return changed
 
     def _apply_resourcepack_to_properties(self, properties_path: str) -> bool:
         """Escribe en server.properties de una secundaria el resource pack configurado.
@@ -6643,7 +6733,14 @@ class MinecraftBridge:
             pack_changed = self._apply_resourcepack_to_properties(props_path)
         except Exception as exc:  # pragma: no cover - defensivo
             print(f"[bloque-central] Aviso aplicando resource pack a la instancia: {exc}", flush=True)
-        if was_true and not pack_changed:
+        throttle_changed = False
+        try:
+            throttle_changed = ensure_spigot_connection_throttle_disabled(
+                os.path.join(self._secondary_data_dir(defn["id"]), "spigot.yml")
+            )
+        except Exception as exc:  # pragma: no cover - defensivo
+            print(f"[bloque-central] Aviso actualizando spigot.yml de la instancia: {exc}", flush=True)
+        if was_true and not pack_changed and not throttle_changed:
             return
         if self._secondary_is_running(defn):
             label = defn.get("worldName") or defn.get("name") or defn.get("id")
@@ -6855,6 +6952,10 @@ class MinecraftBridge:
         label = defn.get("worldName") or defn.get("name") or defn["id"]
         cname = self._secondary_container_name(defn)
         try:
+            try:
+                self._apply_no_connection_throttle_all()
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Aviso desactivando connection-throttle: {exc}", flush=True)
             # Paso 0: instancia destino lista (y con accepts-transfers=true).
             step = 0
             if self._secondary_is_running(defn):
@@ -7145,6 +7246,7 @@ class MinecraftBridge:
             step = 1
             self._set_soft_step(step, "Iniciando el servidor principal…")
             ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
+            ensure_spigot_connection_throttle_disabled(os.path.join(self.data_dir, "spigot.yml"))
             self._update_restart_policy(old_policy)
             try:
                 inspect = self.docker.inspect(self.container)
@@ -7405,6 +7507,10 @@ class MinecraftBridge:
         label = defn.get("worldName") or defn.get("name") or defn["id"]
         cname = self._secondary_container_name(defn)
         try:
+            try:
+                self._apply_no_connection_throttle_all()
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Aviso desactivando connection-throttle: {exc}", flush=True)
             # Paso 0: mundo de espera listo.
             step = 0
             if self._secondary_is_running(defn):
@@ -7508,6 +7614,7 @@ class MinecraftBridge:
                 self._add_action_log("warn", "La pasarela de mantenimiento no confirmó el drenaje; se detendrá para liberar el puerto.")
                 self._stop_maintenance_gateway(remove=True)
             ensure_accepts_transfers(os.path.join(self.data_dir, "server.properties"))
+            ensure_spigot_connection_throttle_disabled(os.path.join(self.data_dir, "spigot.yml"))
             self._update_restart_policy("no")
             restart_started = utc_now_iso()
             try:
@@ -8572,6 +8679,7 @@ def main() -> None:
         bridge._refresh_instances_runtime()
         bridge._sync_global_datapacks()
         bridge.ensure_swap_on_start()
+        bridge._apply_no_connection_throttle_all()
     except Exception as exc:
         print(f"[bloque-central] Carga inicial con errores: {exc}", flush=True)
     bridge.start_background()
