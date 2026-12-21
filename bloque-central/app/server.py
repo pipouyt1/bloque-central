@@ -40,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.16.1"
+APP_VERSION = "0.17.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -83,6 +83,7 @@ MAINTENANCE_DEFAULT_MESSAGE1 = "§c§lMANTENIMIENTO"
 MAINTENANCE_DEFAULT_MESSAGE2 = "§7Entra y te llevamos al mundo de espera"
 MAINTENANCE_DEFAULT_OFFLINE = "§cEl mundo de espera no está disponible ahora mismo.\n§7Inténtalo de nuevo en unos segundos."
 SOFT_MAX_DELAY_SECONDS = 300.0
+SOFT_TRANSFER_VERIFY_TIMEOUT = 12.0
 DATAPACK_MAX_BYTES = 30 * 1024 * 1024
 DATAPACK_MAX_BODY_BYTES = 42 * 1024 * 1024
 DATAPACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}\.zip$", re.I)
@@ -328,6 +329,10 @@ class DockerClient:
         container = quote(name, safe="")
         return self._json("GET", f"/containers/{container}/stats?stream=false", timeout=timeout)
 
+    def info(self) -> dict:
+        """Información del daemon de Docker (incluye MemTotal del host y NCPU)."""
+        return self._json("GET", "/info", timeout=6.0)
+
     def pull_image(self, image: str, timeout: float = 180.0) -> None:
         """Descarga una imagen del registro (solo si no está ya en local)."""
         name, tag = str(image), "latest"
@@ -536,7 +541,8 @@ def parse_env(inspect: dict) -> dict:
     return env
 
 
-def parse_memory_gb(inspect: dict) -> float:
+def parse_memory_gb(inspect: dict):
+    """RAM asignada al contenedor (env MEMORY/MAX_MEMORY o límite Docker). None si no se puede detectar."""
     env = parse_env(inspect)
     raw = env.get("MEMORY") or env.get("MAX_MEMORY") or ""
     match = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([KMG])?i?B?\s*$", str(raw), re.I)
@@ -555,7 +561,7 @@ def parse_memory_gb(inspect: dict) -> float:
         limit = 0.0
     if limit > 0:
         return max(0.5, round(limit / (1024 ** 3), 2))
-    return 6.0
+    return None
 
 
 def parse_player_list(text: str):
@@ -1410,6 +1416,138 @@ def read_host_memory(path: str | None = None) -> dict:
     }
 
 
+def _read_cgroup_memory_limit() -> dict:
+    """Límite de memoria del contenedor del add-on (informativo, no es la RAM del host)."""
+    candidates = (
+        ("cgroup-v2", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("cgroup-v1", "/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    )
+    for source, limit_path, usage_path in candidates:
+        try:
+            with open(limit_path, "r", encoding="utf-8") as handle:
+                raw = handle.read().strip()
+        except OSError:
+            continue
+        if not raw or raw == "max":
+            return {"source": source, "limitGb": None, "usageGb": None}
+        if not raw.isdigit():
+            continue
+        limit = int(raw)
+        if limit >= (1 << 60):
+            return {"source": source, "limitGb": None, "usageGb": None}
+        usage_gb = None
+        try:
+            with open(usage_path, "r", encoding="utf-8") as handle:
+                usage = int(handle.read().strip())
+            usage_gb = round(usage / (1024.0 ** 3), 2)
+        except (OSError, ValueError):
+            usage_gb = None
+        return {"source": source, "limitGb": round(limit / (1024.0 ** 3), 2), "usageGb": usage_gb}
+    return {"source": None, "limitGb": None, "usageGb": None}
+
+
+def detect_host_memory(path: str | None = None, docker_info: dict | None = None) -> dict:
+    """Detecta la RAM real del host combinando /proc/meminfo y Docker /info.
+
+    - /proc/meminfo aporta total, disponible y swap en tiempo real.
+    - Docker /info aporta MemTotal del host (autoritativo) y NCPU.
+    - Nunca se asume un total: si no hay ninguna fuente fiable, totalKnown=False.
+    """
+    proc = read_host_memory(path)
+    docker_total_bytes = None
+    ncpu = None
+    if isinstance(docker_info, dict):
+        try:
+            docker_total_bytes = int(docker_info.get("MemTotal") or 0) or None
+        except (TypeError, ValueError):
+            docker_total_bytes = None
+        try:
+            ncpu = int(docker_info.get("NCPU") or 0) or None
+        except (TypeError, ValueError):
+            ncpu = None
+    docker_total_gb = round(docker_total_bytes / (1024.0 ** 3), 2) if docker_total_bytes else None
+    cgroup = _read_cgroup_memory_limit()
+    base = {
+        "totalKnown": False,
+        "availableKnown": False,
+        "totalGb": None,
+        "availableGb": None,
+        "usedGb": None,
+        "swapTotalGb": None,
+        "swapFreeGb": None,
+        "swapUsedPct": None,
+        "level": "unknown",
+        "source": None,
+        "totalSource": None,
+        "dynamicSource": None,
+        "dockerTotalGb": docker_total_gb,
+        "procTotalGb": None,
+        "ncpu": ncpu,
+        "cgroupLimitGb": cgroup.get("limitGb"),
+        "mismatch": False,
+        "error": None,
+    }
+    if proc.get("ok"):
+        proc_total = float(proc.get("totalGb") or 0.0)
+        mismatch = bool(
+            docker_total_gb and proc_total > 0
+            and abs(proc_total - docker_total_gb) / docker_total_gb > 0.05
+        )
+        if mismatch and docker_total_gb and proc_total < docker_total_gb:
+            # /proc/meminfo virtualizado (p. ej. límite del contenedor): el total real es el del host.
+            base.update({
+                "ok": False,
+                "totalKnown": True,
+                "totalGb": docker_total_gb,
+                "source": "docker",
+                "totalSource": "docker",
+                "procTotalGb": proc_total,
+                "mismatch": True,
+                "error": (
+                    f"La lectura de /proc/meminfo ({proc_total:.2f} GB) no coincide con la RAM real del host "
+                    f"detectada por Docker ({docker_total_gb:.2f} GB). Se muestra el total real, pero no la memoria "
+                    "disponible en tiempo real; el watchdog no pausará instancias hasta que coincidan."
+                ),
+            })
+            return base
+        base.update({
+            "ok": True,
+            "totalKnown": True,
+            "availableKnown": True,
+            "totalGb": proc["totalGb"],
+            "availableGb": proc["availableGb"],
+            "usedGb": proc["usedGb"],
+            "swapTotalGb": proc["swapTotalGb"],
+            "swapFreeGb": proc["swapFreeGb"],
+            "swapUsedPct": proc["swapUsedPct"],
+            "source": "procfs+docker" if docker_total_gb else "procfs",
+            "totalSource": "procfs",
+            "dynamicSource": "procfs",
+            "procTotalGb": proc_total,
+        })
+        return base
+    if docker_total_gb:
+        base.update({
+            "ok": False,
+            "totalKnown": True,
+            "totalGb": docker_total_gb,
+            "source": "docker",
+            "totalSource": "docker",
+            "error": (
+                f"No se pudo leer /proc/meminfo ({proc.get('error') or 'error desconocido'}). "
+                f"Docker detectó {docker_total_gb:.2f} GB de RAM total del host, pero no la memoria disponible "
+                "en tiempo real; el watchdog queda en espera."
+            ),
+        })
+        return base
+    base["ok"] = False
+    base["error"] = (
+        f"No se pudo detectar la RAM del host: /proc/meminfo ({proc.get('error') or 'sin datos'}) "
+        "y Docker /info no respondieron. No se asumirá ningún valor."
+    )
+    return base
+
+
 def engine_display_name(engine_type: str) -> str:
     raw = str(engine_type or "").strip()
     upper = raw.upper()
@@ -1508,10 +1646,17 @@ def estimate_secondary_ram(engine_type: str, mods_count: int, plugins_count: int
 def evaluate_ram_risk(estimate: dict, ram: dict, reserve_gb: float) -> dict:
     """Compara el estimado con la RAM disponible (descontando la reserva de HA)."""
     if not ram or not ram.get("ok"):
+        if ram and ram.get("totalKnown"):
+            message = (
+                f"Se detectó la RAM total del host ({ram.get('totalGb')} GB), pero no la memoria disponible "
+                "en tiempo real; revisa la RAM manualmente antes de iniciar servidores secundarios."
+            )
+        else:
+            message = "No se pudo detectar la RAM del host; revisa la RAM manualmente antes de iniciar servidores secundarios."
         return {
             "level": "caution",
             "title": "No se pudo leer la RAM del host",
-            "message": "No se pudo leer /proc/meminfo; revisa la RAM manualmente antes de iniciar servidores secundarios.",
+            "message": message,
             "usableGb": None,
             "marginGb": None,
         }
@@ -1932,7 +2077,7 @@ class MinecraftBridge:
         self._primary_port = MINECRAFT_PORT
         self._mods_count = 0
         self._plugins_count = 0
-        self._detected_primary_memory_gb = 6.0
+        self._detected_primary_memory_gb = None
         self._ram_state = {"ok": False, "level": "unknown", "sampledAt": None, "error": "Sin muestrear"}
         self._watchdog_critical_streak = 0
         self._watchdog_last_pause_ts = 0.0
@@ -1945,6 +2090,7 @@ class MinecraftBridge:
         self._maintenance_prefs = self._default_maintenance_prefs()
         self._addon_image_ref = None
         self._last_health_check = None
+        self._last_error = None
         self._global_datapacks_manifest: list[str] = []
         self._datapacks_lock = threading.RLock()
         # Resource pack del servidor
@@ -1967,7 +2113,7 @@ class MinecraftBridge:
             "edition": "Java Edition",
             "version": "",
             "runtime": "",
-            "memory": 6.0,
+            "memory": None,
             "maxPlayers": 20,
             "iconUrl": None,
             "broadcastRconToOps": True,
@@ -2052,6 +2198,7 @@ class MinecraftBridge:
             "worldOp": copy.deepcopy(self._world_op) if self._world_op else None,
             "profileOp": copy.deepcopy(self._profile_op) if self._profile_op else None,
             "softOp": copy.deepcopy(self._soft_op) if self._soft_op else None,
+            "lastError": copy.deepcopy(self._last_error),
             "updatedAt": utc_now_iso(),
         }
         return {
@@ -3091,6 +3238,7 @@ class MinecraftBridge:
 
             with self._state_lock:
                 self._restart = {"active": False, "step": 4, "done": True, "error": None}
+            self._clear_last_error()
             self.refresh_state()
         except Exception as exc:
             message = str(exc) or "Error inesperado durante el reinicio."
@@ -3102,6 +3250,7 @@ class MinecraftBridge:
                     "error": message,
                 }
             self._add_action_log("error", f"No se pudo reiniciar: {message}")
+            self._set_last_error("restart", message, "Reinicio del servidor")
             try:
                 self.refresh_state()
             except Exception:
@@ -3298,6 +3447,7 @@ class MinecraftBridge:
                 new_items = [copy.deepcopy(w) for w in self._worlds_items if w.get("id") != world_id]
             self._persist_worlds_meta(active_id, new_items)
             self._add_action_log("ok", f"Mundo «{target_name}» borrado del almacén.")
+            self._clear_last_error()
             with self._state_lock:
                 self._world_op = {
                     "active": False,
@@ -3322,6 +3472,7 @@ class MinecraftBridge:
                     "targetName": target_name,
                 }
             self._add_action_log("error", f"No se pudo borrar el mundo «{target_name}»: {message}")
+            self._set_last_error("world", message, f"Borrar mundo «{target_name}»")
             try:
                 self.refresh_state()
             except Exception:
@@ -3466,6 +3617,7 @@ class MinecraftBridge:
                     "targetName": target_name,
                 }
             self._add_action_log("ok", f"El mundo «{target_name}» ya está en línea.")
+            self._clear_last_error()
             self.refresh_state()
         except Exception as exc:
             message = str(exc) or "Error inesperado durante la operación de mundos."
@@ -3497,6 +3649,7 @@ class MinecraftBridge:
                     "targetName": target_name,
                 }
             self._add_action_log("error", f"No se pudo completar la operación de mundos: {message}")
+            self._set_last_error("world", message, f"Operación de mundos ({op_type})")
             try:
                 self.refresh_state()
             except Exception:
@@ -3625,6 +3778,7 @@ class MinecraftBridge:
             with self._state_lock:
                 self._profile_op = {"active": False, "step": 4, "done": True, "error": None}
             self._add_action_log("ok", "Perfil del servidor actualizado y aplicado.")
+            self._clear_last_error()
             self.refresh_state(force_files=True)
         except Exception as exc:
             message = str(exc) or "Error inesperado al actualizar el perfil del servidor."
@@ -3648,6 +3802,7 @@ class MinecraftBridge:
             with self._state_lock:
                 self._profile_op = {"active": False, "step": step, "done": True, "error": message}
             self._add_action_log("error", f"No se pudo actualizar el perfil del servidor: {message}")
+            self._set_last_error("profile", message, "Actualizar perfil del servidor")
             try:
                 self.refresh_state(force_files=True)
             except Exception:
@@ -3755,7 +3910,7 @@ class MinecraftBridge:
                 self._instances_settings = meta["settings"]
                 self._instance_meta_loaded = True
 
-    def _primary_memory_budget_gb(self) -> float:
+    def _primary_memory_budget_gb(self):
         with self._state_lock:
             setting = self._instances_settings.get("primaryMemoryGb")
             if setting is not None:
@@ -3763,7 +3918,13 @@ class MinecraftBridge:
                     return round(max(0.5, min(64.0, float(setting))), 2)
                 except (TypeError, ValueError):
                     pass
-            return round(float(self._detected_primary_memory_gb or 6.0), 2)
+            detected = self._detected_primary_memory_gb
+        if detected is None:
+            return None
+        try:
+            return round(float(detected), 2)
+        except (TypeError, ValueError):
+            return None
 
     def _primary_engine_label(self) -> str:
         with self._state_lock:
@@ -3784,6 +3945,7 @@ class MinecraftBridge:
             "worldId": self._worlds_active_id,
             "worldName": primary_world_name,
             "memoryGb": self._primary_memory_budget_gb(),
+            "memoryDetectedGb": self._detected_primary_memory_gb,
             "protected": True,
             "engine": self._primary_engine_label(),
             "engineType": self._primary_env.get("TYPE") or "PAPER",
@@ -3823,6 +3985,7 @@ class MinecraftBridge:
             "items": items,
             "settings": {
                 "primaryMemoryGb": self._primary_memory_budget_gb(),
+                "primaryMemoryDetectedGb": self._detected_primary_memory_gb,
                 "primaryMemoryEditable": True,
                 "primaryBudgetOnly": True,
             },
@@ -3875,52 +4038,61 @@ class MinecraftBridge:
             "note": PRIMARY_PROTECTED_NOTE,
         }
 
+    def _docker_host_info(self) -> dict:
+        info_fn = getattr(self.docker, "info", None)
+        if not callable(info_fn):
+            return {}
+        try:
+            info = info_fn()
+            return info if isinstance(info, dict) else {}
+        except Exception:
+            return {}
+
     def refresh_ram_state(self) -> dict:
         with self._state_lock:
             reserve = float(self.ha_reserve_gb)
             critical_cfg = float(self.watchdog_critical_gb)
-        raw = read_host_memory()
-        if not raw.get("ok"):
-            state = {
-                "ok": False,
-                "level": "unknown",
-                "error": raw.get("error") or "No se pudo leer la RAM del host.",
-                "reserveHaGb": round(reserve, 2),
-                "usableForMcGb": None,
-                "criticalThresholdGb": None,
-                "warningThresholdGb": None,
-                "sampledAt": utc_now_iso(),
-                "source": MEMINFO_PATH,
-            }
-            with self._state_lock:
-                self._ram_state = state
-            return state
-        total = float(raw["totalGb"])
-        available = float(raw["availableGb"])
-        critical = round(max(critical_cfg, total * 0.06), 2)
-        warning = round(max(critical + 0.75, total * 0.18), 2)
-        usable = round(max(0.0, available - reserve), 2)
-        if available < critical:
-            level = "critical"
-        elif available < warning:
-            level = "warning"
-        else:
-            level = "ok"
+        raw = detect_host_memory(MEMINFO_PATH, self._docker_host_info())
+        total = raw.get("totalGb")
+        available = raw.get("availableGb")
+        critical = warning = usable = None
+        level = "unknown"
+        if total is not None:
+            critical = round(max(critical_cfg, float(total) * 0.06), 2)
+            warning = round(max(critical + 0.75, float(total) * 0.18), 2)
+        if raw.get("ok") and available is not None and total is not None:
+            available = float(available)
+            usable = round(max(0.0, available - reserve), 2)
+            if available < critical:
+                level = "critical"
+            elif available < warning:
+                level = "warning"
+            else:
+                level = "ok"
         state = {
-            "ok": True,
+            "ok": bool(raw.get("ok")),
+            "totalKnown": bool(raw.get("totalKnown")),
+            "availableKnown": bool(raw.get("availableKnown")),
             "totalGb": total,
             "availableGb": available,
-            "usedGb": raw["usedGb"],
-            "swapTotalGb": raw["swapTotalGb"],
-            "swapFreeGb": raw["swapFreeGb"],
-            "swapUsedPct": raw["swapUsedPct"],
+            "usedGb": raw.get("usedGb"),
+            "swapTotalGb": raw.get("swapTotalGb"),
+            "swapFreeGb": raw.get("swapFreeGb"),
+            "swapUsedPct": raw.get("swapUsedPct"),
             "reserveHaGb": round(reserve, 2),
             "usableForMcGb": usable,
             "criticalThresholdGb": critical,
             "warningThresholdGb": warning,
             "level": level,
+            "source": raw.get("source"),
+            "totalSource": raw.get("totalSource"),
+            "dynamicSource": raw.get("dynamicSource"),
+            "dockerTotalGb": raw.get("dockerTotalGb"),
+            "ncpu": raw.get("ncpu"),
+            "cgroupLimitGb": raw.get("cgroupLimitGb"),
+            "mismatch": bool(raw.get("mismatch")),
+            "error": raw.get("error"),
             "sampledAt": utc_now_iso(),
-            "source": MEMINFO_PATH,
         }
         with self._state_lock:
             self._ram_state = state
@@ -4549,6 +4721,29 @@ class MinecraftBridge:
         with self._state_lock:
             self._watchdog_alert = None
         return {}
+
+    def _set_last_error(self, source: str, message: str, operation: str | None = None, extra: dict | None = None) -> dict:
+        entry = {
+            "id": secrets.token_hex(6),
+            "source": str(source or "panel"),
+            "operation": str(operation or source or "Operación"),
+            "message": str(message or "Error inesperado."),
+            "at": utc_now_iso(),
+        }
+        if isinstance(extra, dict):
+            entry.update(extra)
+        with self._state_lock:
+            self._last_error = entry
+        return entry
+
+    def dismiss_last_error(self) -> dict:
+        with self._state_lock:
+            self._last_error = None
+        return {}
+
+    def _clear_last_error(self) -> None:
+        with self._state_lock:
+            self._last_error = None
 
     # ----------------------------- datapacks ------------------------------
     def _datapacks_world_options(self) -> list[dict]:
@@ -5766,6 +5961,35 @@ class MinecraftBridge:
         except DockerError:
             return False
 
+    def _list_players_in(self, container_name: str):
+        """Jugadores conectados según RCON `list` en un contenedor, o None si no responde."""
+        text = self._rcon_in(container_name, "list", timeout=5.0, required=False)
+        if text is None:
+            return None
+        parsed = parse_player_list(text)
+        if parsed is None:
+            return None
+        return list(parsed[2])
+
+    def _verify_transfer_arrival(self, target_container: str, expected_names, timeout: float | None = None) -> dict:
+        """Comprueba por RCON que los jugadores transferidos llegaron de verdad al destino."""
+        wait_seconds = SOFT_TRANSFER_VERIFY_TIMEOUT if timeout is None else float(timeout)
+        expected = [str(name) for name in (expected_names or []) if str(name).strip()]
+        if not expected:
+            return {"expected": 0, "arrived": 0, "names": [], "ok": True}
+        deadline = time.time() + wait_seconds
+        arrived: list[str] = []
+        while time.time() < deadline and not self._stop_event.is_set():
+            current = self._list_players_in(target_container)
+            if current is not None:
+                lowered = {name.lower() for name in current}
+                arrived = [name for name in expected if name.lower() in lowered]
+                if len(arrived) >= len(expected):
+                    break
+            if self._stop_event.wait(0.5):
+                break
+        return {"expected": len(expected), "arrived": len(arrived), "names": arrived, "ok": len(arrived) > 0}
+
     def _wait_secondary_rcon_ready(self, container_name: str, timeout: float) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline and not self._stop_event.is_set():
@@ -6001,14 +6225,29 @@ class MinecraftBridge:
             if delay > 0:
                 self._soft_countdown(self.container, delay)
 
-            # Paso 2: transferir a todos los jugadores al mundo destino.
+            # Paso 2: transferir a todos los jugadores al mundo destino y comprobar que llegan.
             step = 2
             self._set_soft_step(step, f"Transfiriendo jugadores a «{label}»…")
+            players_before = self._list_players_in(self.container) or []
             transfer_cmd = f"transfer {target['host']} {int(target['port'])} @a"
             self._rcon_in(self.container, transfer_cmd, required=True)
             self._add_action_log("rcon", transfer_cmd)
             self._add_action_log("ok", f"Jugadores transferidos a «{label}» ({target['host']}:{target['port']}).")
             self._hide_bossbar(self.container)
+            arrival = self._verify_transfer_arrival(cname, players_before)
+            if arrival["expected"] and arrival["arrived"] == 0:
+                raise RuntimeError(
+                    f"Ninguno de los {arrival['expected']} jugadores conectados llegó al mundo de espera «{label}» "
+                    f"({target['host']}:{target['port']}). Se detuvo el apagado suave antes de tocar el servidor principal; "
+                    "revisa el túnel o la dirección de destino."
+                )
+            if arrival["arrived"] < arrival["expected"]:
+                self._add_action_log(
+                    "warn",
+                    f"Solo llegaron {arrival['arrived']} de {arrival['expected']} jugadores al mundo de espera «{label}»; el resto se desconectó.",
+                )
+            elif arrival["expected"]:
+                self._add_action_log("ok", f"Verificado: {arrival['arrived']} jugador(es) en el mundo de espera «{label}».")
             if not self._stop_event.wait(2.0):
                 pass
             try:
@@ -6075,31 +6314,83 @@ class MinecraftBridge:
                     "destinationName": label,
                 }
             self._add_action_log("ok", f"Apagado suave completado: servidor principal apagado, modo mantenimiento activo y jugadores en «{label}».")
+            self._clear_last_error()
         except Exception as exc:
             message = str(exc) or "Error inesperado durante el apagado suave."
+            notes: list[str] = []
             try:
                 self._hide_bossbar(self.container)
             except Exception:
                 pass
-            # Si el principal quedó detenido por un fallo antes de guardar el estado, intentar recuperarlo.
-            with self._state_lock:
-                soft_active = bool(self._soft_state.get("active"))
-            if not soft_active:
+            try:
                 self._stop_maintenance_gateway(remove=True)
+            except Exception:
+                pass
+            # Si el principal quedó detenido por un fallo, intentar recuperarlo; si no se puede,
+            # dejar el estado de espera utilizable para que «Devolver a todos» pueda rescatar la situación.
+            primary_running = False
+            try:
+                inspect = self.docker.inspect(self.container)
+                primary_running = bool(((inspect.get("State") or {}).get("Running")))
+            except Exception:
+                primary_running = False
+            if not primary_running:
                 try:
-                    inspect = self.docker.inspect(self.container)
-                    primary_running = bool(((inspect.get("State") or {}).get("Running")))
-                except DockerError:
-                    primary_running = False
-                if not primary_running:
+                    self._update_restart_policy(old_policy)
+                except Exception as rec_exc:
+                    notes.append(f"no se pudo restaurar la política de reinicio ({rec_exc})")
+                try:
+                    self.docker.start(self.container)
+                    if self._wait_container_running(True, timeout=35.0):
+                        primary_running = True
+                    else:
+                        notes.append("el contenedor principal no volvió a iniciarse")
+                except Exception as rec_exc:
+                    notes.append(f"no se pudo iniciar el contenedor principal ({rec_exc})")
+            if primary_running:
+                with self._state_lock:
+                    soft_active = bool(self._soft_state.get("active"))
+                if soft_active:
+                    with self._state_lock:
+                        self._soft_state = self._default_soft_state()
                     try:
-                        self._update_restart_policy(old_policy)
+                        self._persist_soft_state()
                     except Exception:
                         pass
-                    try:
-                        self.docker.start(self.container)
-                    except Exception:
-                        pass
+                message = f"{message} El servidor principal sigue en línea."
+            else:
+                try:
+                    self._start_maintenance_gateway(int(defn.get("port") or 0), maintenance_prefs)
+                except Exception as gw_exc:
+                    notes.append(f"la pasarela de mantenimiento no se pudo activar ({gw_exc})")
+                with self._state_lock:
+                    previous_started = (self._soft_state or {}).get("startedAt")
+                    self._soft_state = {
+                        **self._default_soft_state(),
+                        "active": True,
+                        "destinationId": defn["id"],
+                        "destinationName": label,
+                        "destinationPort": int(defn.get("port") or 0),
+                        "destinationHost": target["host"],
+                        "destinationTransferPort": int(target["port"]),
+                        "destinationSource": target.get("source"),
+                        "primaryName": self.container,
+                        "primaryTarget": copy.deepcopy(primary_target),
+                        "primaryOldPolicy": old_policy,
+                        "bossbarText": text,
+                        "bossbarColor": color,
+                        "startedAt": previous_started or utc_now_iso(),
+                    }
+                try:
+                    self._persist_soft_state()
+                except Exception:
+                    pass
+                message = (
+                    f"{message} El servidor principal quedó detenido; los jugadores pueden seguir en el mundo de espera «{label}». "
+                    "Revisa el problema y pulsa «Devolver a todos» para recuperar el servidor principal."
+                )
+            if notes:
+                message += " Avisos: " + "; ".join(notes) + "."
             with self._state_lock:
                 self._soft_op = {
                     "active": False,
@@ -6111,6 +6402,7 @@ class MinecraftBridge:
                     "destinationId": defn["id"],
                     "destinationName": label,
                 }
+            self._set_last_error("soft", message, "Apagado suave", {"instanceId": defn["id"]})
             self._add_action_log("error", f"No se pudo completar el apagado suave: {message}")
             try:
                 self.refresh_state()
@@ -6224,11 +6516,23 @@ class MinecraftBridge:
                 self._show_bossbar(cname, text, color)
                 if delay > 0:
                     self._soft_countdown(cname, delay)
+                players_before = self._list_players_in(cname) or []
                 transfer_cmd = f"transfer {primary_target['host']} {int(primary_target['port'])} @a"
                 self._rcon_in(cname, transfer_cmd, required=True)
                 self._add_action_log("rcon", transfer_cmd)
                 self._add_action_log("ok", f"Jugadores devueltos al mundo original ({primary_target['host']}:{primary_target['port']}).")
                 self._hide_bossbar(cname)
+                arrival = self._verify_transfer_arrival(self.container, players_before)
+                if arrival["expected"] and arrival["arrived"] == 0:
+                    raise RuntimeError(
+                        f"Ninguno de los {arrival['expected']} jugadores llegó de vuelta al servidor principal "
+                        f"({primary_target['host']}:{primary_target['port']})."
+                    )
+                if arrival["arrived"] < arrival["expected"]:
+                    self._add_action_log(
+                        "warn",
+                        f"Solo volvieron {arrival['arrived']} de {arrival['expected']} jugadores al servidor principal.",
+                    )
                 if self._stop_event.wait(2.0):
                     pass
             else:
@@ -6262,8 +6566,23 @@ class MinecraftBridge:
                     "message": "Jugadores devueltos al mundo original.",
                 }
             self._add_action_log("ok", "Todos los jugadores han vuelto al mundo original. El servidor principal está en línea.")
+            self._clear_last_error()
         except Exception as exc:
             message = str(exc) or "Error inesperado durante la devolución al mundo original."
+            notes: list[str] = []
+            with self._state_lock:
+                soft_active = bool(self._soft_state.get("active"))
+            if soft_active:
+                try:
+                    if not self._maintenance_is_running():
+                        with self._state_lock:
+                            prefs = copy.deepcopy(self._maintenance_prefs)
+                        self._start_maintenance_gateway(int(soft_snapshot.get("destinationPort") or 0), prefs)
+                        notes.append("se reactivó la pasarela de mantenimiento para que los jugadores sigan pudiendo entrar al mundo de espera")
+                except Exception as gw_exc:
+                    notes.append(f"no se pudo reactivar la pasarela de mantenimiento ({gw_exc})")
+            if notes:
+                message += " Avisos: " + "; ".join(notes) + "."
             with self._state_lock:
                 self._soft_op = {
                     "active": False,
@@ -6273,6 +6592,7 @@ class MinecraftBridge:
                     "error": message,
                     "message": message,
                 }
+            self._set_last_error("soft", message, "Devolver a todos")
             self._add_action_log("error", f"No se pudo devolver a todos al mundo original: {message}")
             try:
                 self.refresh_state()
@@ -6434,11 +6754,26 @@ class MinecraftBridge:
             self._add_action_log("rcon", f"bossbar add {BOSSBAR_ID} {json.dumps({'text': text}, ensure_ascii=False)}")
             if delay > 0:
                 self._soft_countdown(self.container, delay)
+            players_before = self._list_players_in(self.container) or []
             transfer_cmd = f"transfer {target['host']} {int(target['port'])} @a"
             self._rcon_in(self.container, transfer_cmd, required=True)
             self._add_action_log("rcon", transfer_cmd)
             self._add_action_log("ok", f"Jugadores transferidos a «{label}» ({target['host']}:{target['port']}).")
             self._hide_bossbar(self.container)
+            arrival = self._verify_transfer_arrival(cname, players_before)
+            if arrival["expected"] and arrival["arrived"] == 0:
+                raise RuntimeError(
+                    f"Ninguno de los {arrival['expected']} jugadores conectados llegó al mundo de espera «{label}» "
+                    f"({target['host']}:{target['port']}). Se detuvo el reinicio seguro antes de tocar el servidor principal; "
+                    "revisa el túnel o la dirección de destino."
+                )
+            if arrival["arrived"] < arrival["expected"]:
+                self._add_action_log(
+                    "warn",
+                    f"Solo llegaron {arrival['arrived']} de {arrival['expected']} jugadores al mundo de espera «{label}»; el resto se desconectó.",
+                )
+            elif arrival["expected"]:
+                self._add_action_log("ok", f"Verificado: {arrival['arrived']} jugador(es) en el mundo de espera «{label}».")
             if self._stop_event.wait(2.0):
                 pass
             try:
@@ -6550,6 +6885,7 @@ class MinecraftBridge:
                         "destinationName": label,
                     }
                 self._add_action_log("error", f"Reinicio seguro detenido: {message}")
+                self._set_last_error("soft", message, "Reinicio Seguro", {"instanceId": defn["id"]})
                 self.refresh_state()
                 self._refresh_instances_runtime()
                 return
@@ -6563,11 +6899,23 @@ class MinecraftBridge:
                 self._show_bossbar(cname, return_text, "green")
                 if self._stop_event.wait(2.0):
                     pass
+                players_before = self._list_players_in(cname) or []
                 transfer_back = f"transfer {primary_target['host']} {int(primary_target['port'])} @a"
                 self._rcon_in(cname, transfer_back, required=True)
                 self._add_action_log("rcon", transfer_back)
                 self._add_action_log("ok", f"Jugadores devueltos al mundo original ({primary_target['host']}:{primary_target['port']}).")
                 self._hide_bossbar(cname)
+                arrival = self._verify_transfer_arrival(self.container, players_before)
+                if arrival["expected"] and arrival["arrived"] == 0:
+                    raise RuntimeError(
+                        f"Ninguno de los {arrival['expected']} jugadores llegó de vuelta al servidor principal "
+                        f"({primary_target['host']}:{primary_target['port']})."
+                    )
+                if arrival["arrived"] < arrival["expected"]:
+                    self._add_action_log(
+                        "warn",
+                        f"Solo volvieron {arrival['arrived']} de {arrival['expected']} jugadores al servidor principal.",
+                    )
                 if self._stop_event.wait(2.0):
                     pass
             else:
@@ -6597,6 +6945,7 @@ class MinecraftBridge:
                     "destinationName": label,
                 }
             self._add_action_log("ok", "Reinicio seguro completado: mods y datapacks comprobados sin errores y jugadores devueltos al mundo original.")
+            self._clear_last_error()
         except Exception as exc:
             message = str(exc) or "Error inesperado durante el reinicio seguro."
             with self._state_lock:
@@ -6630,6 +6979,7 @@ class MinecraftBridge:
                         "destinationName": label,
                     }
                 self._add_action_log("error", f"Reinicio seguro detenido: {message}")
+                self._set_last_error("soft", message, "Reinicio Seguro", {"instanceId": defn["id"]})
                 try:
                     self.refresh_state()
                     self._refresh_instances_runtime()
@@ -6664,6 +7014,7 @@ class MinecraftBridge:
                     "destinationName": label,
                 }
             self._add_action_log("error", f"No se pudo completar el reinicio seguro: {message}")
+            self._set_last_error("soft", message, "Reinicio Seguro", {"instanceId": defn["id"]})
             try:
                 self.refresh_state()
                 self._refresh_instances_runtime()
@@ -7380,6 +7731,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/instances/sync": lambda p: self.bridge.sync_secondary(p.get("id")),
             "/api/instances/primary-memory": lambda p: self.bridge.set_primary_memory(p.get("memoryGb")),
             "/api/watchdog/dismiss": lambda p: self.bridge.dismiss_watchdog_alert(),
+            "/api/error/dismiss": lambda p: self.bridge.dismiss_last_error(),
         }
         soft_routes = {
             "/api/soft/options": lambda p: self.bridge.soft_options(),

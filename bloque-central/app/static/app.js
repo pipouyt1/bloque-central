@@ -205,6 +205,7 @@
     modal: null,
     authEnabled: false,
     authUser: '',
+    lastErrorId: null,
   };
 
   let modalSeq = 0;
@@ -219,6 +220,47 @@
      ------------------------------------------------------------------------ */
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  /* ------------------------------------------------------------------------
+     Tema claro / oscuro
+     ------------------------------------------------------------------------ */
+  function currentTheme() {
+    return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  }
+
+  function applyTheme(theme, persist = true) {
+    const next = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    if (persist) {
+      try { localStorage.setItem('bc_theme', next); } catch (_) { /* sin almacenamiento */ }
+    }
+    const btn = $('#theme-toggle');
+    if (btn) {
+      const isLight = next === 'light';
+      btn.title = isLight ? 'Cambiar a modo oscuro' : 'Cambiar a modo claro';
+      btn.setAttribute('aria-label', btn.title);
+      const use = btn.querySelector('use');
+      if (use) use.setAttribute('href', isLight ? '#i-moon' : '#i-sun');
+    }
+  }
+
+  function toggleTheme() {
+    applyTheme(currentTheme() === 'light' ? 'dark' : 'light', true);
+  }
+
+  function initTheme() {
+    applyTheme(currentTheme(), false);
+    if (window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: light)');
+      const onChange = (event) => {
+        let saved = null;
+        try { saved = localStorage.getItem('bc_theme'); } catch (_) { saved = null; }
+        if (!saved) applyTheme(event.matches ? 'light' : 'dark', false);
+      };
+      if (mq.addEventListener) mq.addEventListener('change', onChange);
+      else if (mq.addListener) mq.addListener(onChange);
+    }
+  }
 
   function escapeHtml(value) {
     return String(value ?? '')
@@ -938,6 +980,13 @@
         orb.innerHTML = icon('alert');
         track.classList.add('is-error');
         bar.style.width = '100%';
+        const currentStep = stepsList.querySelector('.restart-step.is-current');
+        if (currentStep) {
+          currentStep.classList.remove('is-current');
+          currentStep.classList.add('is-error');
+          const indicator = currentStep.querySelector('.step-indicator');
+          if (indicator) indicator.innerHTML = icon('x');
+        }
         noteText.textContent = 'La operación no se completó.';
         doneBtn.hidden = false;
         doneBtn.textContent = 'Cerrar';
@@ -1552,7 +1601,9 @@
     const maxPlayers = getMaxPlayers(s);
     const count = s.players.length;
     const capPct = clampNumber(Math.round((count / maxPlayers) * 100), 0, 100);
-    const ramPct = online && s.server.memory > 0 ? clampNumber(Math.round((s.server.ramUsed / s.server.memory) * 100), 0, 100) : 0;
+    const serverMemory = Number(s.server.memory);
+    const hasServerMemory = s.server.memory !== null && s.server.memory !== undefined && Number.isFinite(serverMemory) && serverMemory > 0;
+    const ramPct = online && hasServerMemory ? clampNumber(Math.round((s.server.ramUsed / serverMemory) * 100), 0, 100) : 0;
     const time = TIME_META[s.world.time] || TIME_META.day;
     const diff = DIFF_META[s.world.difficulty] || DIFF_META.normal;
 
@@ -1681,7 +1732,7 @@
             <span class="stat-label">Recursos</span>
             <span class="stat-icon">${icon('hard-drive')}</span>
           </div>
-          <div class="stat-value"><span data-live="ram">${ramText}</span><small>GB / ${s.server.memory} GB</small></div>
+          <div class="stat-value"><span data-live="ram">${ramText}</span><small>GB / ${hasServerMemory ? `${escapeHtml(String(serverMemory))} GB` : 'límite desconocido'}</small></div>
           <div class="stat-foot">
             <div class="stat-meta">
               <span>CPU <strong data-live="cpu">${cpuText}</strong></span>
@@ -2312,13 +2363,15 @@
       port: 25565,
       worldId: 'principal',
       worldName: '—',
-      memoryGb: 6,
+      memoryGb: null,
+      memoryDetectedGb: null,
       protected: true,
       engine: 'Paper',
       engineType: 'PAPER',
     };
     const settings = inst.settings || {
-      primaryMemoryGb: primary.memoryGb,
+      primaryMemoryGb: primary.memoryGb ?? null,
+      primaryMemoryDetectedGb: primary.memoryDetectedGb ?? null,
       primaryMemoryEditable: true,
       primaryBudgetOnly: true,
     };
@@ -2326,6 +2379,7 @@
   }
 
   function formatGb(value, digits = 1) {
+    if (value === null || value === undefined || value === '') return '—';
     const n = Number(value);
     return Number.isFinite(n) ? `${n.toFixed(digits)} GB` : '—';
   }
@@ -2457,22 +2511,31 @@
     const softActive = Boolean(soft.active);
     const inactiveWorlds = getInactiveWorlds(s);
     const ramOk = Boolean(ram.ok);
-    const total = Number(ram.totalGb) || 0;
-    const available = Number(ram.availableGb) || 0;
-    const used = Number(ram.usedGb) || 0;
-    const usable = Math.max(0, Number(ram.usableForMcGb) || 0);
-    const usedPct = total > 0 ? clampNumber(Math.round((used / total) * 100), 0, 100) : 0;
-    const usablePct = total > 0 ? clampNumber(Math.round((usable / total) * 100), 0, 100) : 0;
+    const totalKnown = ram.totalKnown !== undefined ? Boolean(ram.totalKnown) : (ram.totalGb !== null && ram.totalGb !== undefined);
+    const availableKnown = ram.availableKnown !== undefined ? Boolean(ram.availableKnown) : ramOk;
+    const total = totalKnown && ram.totalGb !== null && ram.totalGb !== undefined ? Number(ram.totalGb) : null;
+    const available = availableKnown && ram.availableGb !== null && ram.availableGb !== undefined ? Number(ram.availableGb) : null;
+    const used = availableKnown && ram.usedGb !== null && ram.usedGb !== undefined ? Number(ram.usedGb) : null;
+    const usable = availableKnown && ram.usableForMcGb !== null && ram.usableForMcGb !== undefined ? Math.max(0, Number(ram.usableForMcGb)) : null;
+    const usedPct = total && used !== null ? clampNumber(Math.round((used / total) * 100), 0, 100) : 0;
+    const usablePct = total && usable !== null ? clampNumber(Math.round((usable / total) * 100), 0, 100) : 0;
     const swapText = Number(ram.swapTotalGb) > 0
       ? `${formatGb(Math.max(0, Number(ram.swapTotalGb) - Number(ram.swapFreeGb || 0)))} / ${formatGb(ram.swapTotalGb)} (${Number(ram.swapUsedPct || 0).toFixed(1)}%)`
-      : 'Sin swap';
+      : (availableKnown ? 'Sin swap' : '—');
     const levelMeta = !ramOk
-      ? { label: 'Sin datos de RAM', tone: 'neutral', icon: 'info' }
+      ? { label: totalKnown ? 'Solo total detectado' : 'Sin datos de RAM', tone: totalKnown ? 'amber' : 'neutral', icon: 'info' }
       : ram.level === 'critical'
         ? { label: 'RAM crítica', tone: 'red', icon: 'alert' }
         : ram.level === 'warning'
           ? { label: 'RAM baja', tone: 'amber', icon: 'alert' }
           : { label: 'RAM estable', tone: 'green', icon: 'shield' };
+    const ramSourceLabel = ram.source === 'procfs+docker'
+      ? '/proc/meminfo + Docker /info'
+      : ram.source === 'procfs'
+        ? '/proc/meminfo'
+        : ram.source === 'docker'
+          ? 'Docker /info (solo total)'
+          : 'sin fuente disponible';
 
     const runningCount = items.filter((i) => i.running).length;
     const pausedCount = items.filter((i) => i.pausedByWatchdog || i.state === 'paused_ram').length;
@@ -2584,14 +2647,14 @@
         <div class="card-head">
           <div>
             <h3 class="section-title">${icon('activity')} Watchdog de RAM</h3>
-            <p class="section-sub">Memoria real del host leída de <code>/proc/meminfo</code>. El servidor principal siempre está protegido: el watchdog solo pausa instancias secundarias.</p>
+            <p class="section-sub">RAM real del host detectada con <code>${escapeHtml(ramSourceLabel)}</code>${ram.ncpu ? ` · ${escapeHtml(String(ram.ncpu))} núcleos` : ''}. Nunca se asume un valor. El servidor principal siempre está protegido: el watchdog solo pausa instancias secundarias.</p>
           </div>
           <span class="mini-pill tone-${levelMeta.tone}">${icon(levelMeta.icon)} ${levelMeta.label}</span>
         </div>
         ${!ramOk ? `
-          <div class="playit-warning ram-read-warning">${icon('alert')}<span>${escapeHtml(ram.error || 'No se pudo leer la RAM del host.')} Los estimados y el watchdog necesitan lectura de memoria para funcionar.</span></div>` : ''}
+          <div class="playit-warning ram-read-warning">${icon('alert')}<span>${escapeHtml(ram.error || 'No se pudo detectar la RAM del host.')}</span></div>` : ''}
         <div class="ram-metrics">
-          <div class="ram-metric"><span>RAM total</span><strong data-live="ram-total">${formatGb(total)}</strong></div>
+          <div class="ram-metric"><span>RAM total del host</span><strong data-live="ram-total">${formatGb(total)}</strong></div>
           <div class="ram-metric"><span>Disponible</span><strong data-live="ram-available">${formatGb(available)}</strong></div>
           <div class="ram-metric"><span>En uso</span><strong data-live="ram-used">${formatGb(used)}</strong></div>
           <div class="ram-metric"><span>Swap</span><strong data-live="ram-swap">${escapeHtml(swapText)}</strong></div>
@@ -2599,15 +2662,16 @@
           <div class="ram-metric"><span>Umbral crítico</span><strong>${formatGb(ram.criticalThresholdGb)}</strong><small>pausa tras ${wd.criticalNeeded || 3} muestras seguidas</small></div>
         </div>
         <div class="ram-bars">
-          <div class="ram-bar-row"><span>Memoria en uso del host</span><span data-live="ram-used-pct">${usedPct}%</span></div>
+          <div class="ram-bar-row"><span>Memoria en uso del host</span><span data-live="ram-used-pct">${total && used !== null ? `${usedPct}%` : '—'}</span></div>
           <div class="bar ram-bar"><span data-live="ram-used-bar" style="width:${usedPct}%"></span></div>
-          <div class="ram-bar-row"><span>Disponible para Minecraft tras reserva de HA</span><span data-live="ram-usable-pct">${usablePct}%</span></div>
+          <div class="ram-bar-row"><span>Disponible para Minecraft tras reserva de HA</span><span data-live="ram-usable-pct">${total && usable !== null ? `${usablePct}%` : '—'}</span></div>
           <div class="bar ram-bar is-usable"><span data-live="ram-usable-bar" style="width:${usablePct}%"></span></div>
         </div>
         <div class="ram-watchdog-line">
           <span class="mini-pill tone-${wd.enabled === false ? 'neutral' : 'green'}">${icon(wd.enabled === false ? 'clock' : 'shield')} Watchdog ${wd.enabled === false ? 'desactivado' : 'activo'}</span>
           <span class="chip">${icon('hard-drive')} Reserva HA: <strong>${formatGb(wd.reserveHaGb ?? ram.reserveHaGb)}</strong></span>
           <span class="chip">${icon('alert')} Aviso por debajo de <strong>${formatGb(wd.warningThresholdGb ?? ram.warningThresholdGb)}</strong></span>
+          ${ram.dockerTotalGb !== undefined && ram.dockerTotalGb !== null ? `<span class="chip">${icon('server')} Docker: ${formatGb(ram.dockerTotalGb)}</span>` : ''}
           <span class="chip">${icon('clock')} Pausa la secundaria más reciente no protegida</span>
         </div>
         <p class="worlds-footnote ram-footnote">${icon('info')}<span>${lastActionText} Los umbrales se pueden ajustar en la configuración del add-on (<code>watchdog_enabled</code>, <code>ha_reserve_gb</code>, <code>watchdog_critical_gb</code>).</span></p>
@@ -2639,10 +2703,12 @@
           <form class="primary-memory-form" data-form="primary-memory-form" autocomplete="off">
             <label class="form-label" for="primary-memory-input">RAM del servidor principal (GB)</label>
             <div class="input-group">
-              <input class="input" id="primary-memory-input" data-draft type="number" min="0.5" max="64" step="0.5" value="${escapeHtml(String(primary.memoryGb ?? 6))}" />
+              <input class="input" id="primary-memory-input" data-draft type="number" min="0.5" max="64" step="0.5" value="${primary.memoryGb === null || primary.memoryGb === undefined ? '' : escapeHtml(String(primary.memoryGb))}" placeholder="${primary.memoryDetectedGb !== null && primary.memoryDetectedGb !== undefined ? escapeHtml(String(primary.memoryDetectedGb)) : 'Detectar automáticamente'}" />
               <button type="submit" class="btn btn-ghost btn-sm">${icon('save')} Guardar</button>
             </div>
-            <p class="form-hint">Presupuesto declarado que se muestra en el panel; los estimados de nuevas instancias usan la RAM disponible real del host (disponible − reserva HA). La RAM real del contenedor principal se ajusta con <code>MEMORY</code> en su configuración de Docker; el panel no lo recrea para no interrumpir el servidor.</p>
+            <p class="form-hint">${primary.memoryDetectedGb !== null && primary.memoryDetectedGb !== undefined
+              ? `Detectado automáticamente en <code>mc-server</code>: <strong>${formatGb(primary.memoryDetectedGb)}</strong>. `
+              : 'No se pudo detectar la RAM de <code>mc-server</code>; el panel no asume ningún valor. Puedes declararla aquí o revisar el contenedor. '}Presupuesto mostrado en el panel; los estimados de nuevas instancias usan la RAM disponible real del host (disponible − reserva HA). La RAM real del contenedor principal se ajusta con <code>MEMORY</code> en su configuración de Docker; el panel no lo recrea para no interrumpir el servidor.</p>
           </form>
           <div class="primary-soft-actions">
             ${softActive ? `
@@ -2769,6 +2835,25 @@
     document.title = `${meta.title} · Bloque Central`;
   }
 
+  function renderErrorBanner(s) {
+    const err = s && s.meta && s.meta.lastError;
+    if (!err) return '';
+    const when = formatLogTime(err.at);
+    return `
+      <div class="error-banner" role="alert">
+        <span class="error-banner-icon">${icon('alert')}</span>
+        <div class="error-banner-text">
+          <strong>${escapeHtml(err.operation || 'Operación fallida')}</strong>
+          <span>${escapeHtml(err.message || 'Ocurrió un error inesperado.')}</span>
+          <small>${when ? `${escapeHtml(when)} · ` : ''}la operación se detuvo</small>
+        </div>
+        <div class="error-banner-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-action="nav" data-view="console">${icon('terminal')} Ver consola</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="dismiss-last-error">${icon('x')} Descartar</button>
+        </div>
+      </div>`;
+  }
+
   function updateChrome(s) {
     const softActive = Boolean(s.soft && s.soft.active);
     const st = (softActive && s.server.state !== 'online')
@@ -2795,6 +2880,16 @@
 
     const badge = $('#nav-players-badge');
     if (badge) badge.textContent = String(s.players.length);
+
+    const errorRoot = $('#error-banner-root');
+    if (errorRoot) {
+      errorRoot.innerHTML = renderErrorBanner(s);
+      const err = s.meta && s.meta.lastError;
+      if (err && err.id && err.id !== ui.lastErrorId) {
+        ui.lastErrorId = err.id;
+        showToast(`Error: ${err.message || err.operation || 'la operación se detuvo'}`, 'error');
+      }
+    }
 
     const bannerRoot = $('#ram-banner-root');
     if (bannerRoot) bannerRoot.innerHTML = renderSoftBanner(s) + renderRamBanner(s);
@@ -2930,7 +3025,7 @@
     const ramText = online ? ramUsed.toFixed(1) : '0.0';
     setAll('[data-live="ram"]', ramText);
     const ramPct = online && ramTotal > 0 ? clampNumber(Math.round((ramUsed / ramTotal) * 100), 0, 100) : 0;
-    setAll('[data-live="ram-pct"]', `${ramPct}% RAM`);
+    setAll('[data-live="ram-pct"]', ramTotal > 0 ? `${ramPct}% RAM` : 'RAM');
     $$('[data-live="ram-bar"]').forEach((el) => { el.style.width = `${ramPct}%`; });
     setAll('[data-live="cpu"]', online ? `${Math.round(Number(s.server.cpu) || 0)}%` : '0%');
 
@@ -2944,10 +3039,12 @@
 
     if (s.ram) {
       const ram = s.ram;
-      const totalRam = Number(ram.totalGb) || 0;
-      const availableRam = Number(ram.availableGb) || 0;
-      const usedRam = Number(ram.usedGb) || 0;
-      const usableRam = Math.max(0, Number(ram.usableForMcGb) || 0);
+      const totalKnown = ram.totalKnown !== undefined ? Boolean(ram.totalKnown) : ram.totalGb !== null && ram.totalGb !== undefined;
+      const availableKnown = ram.availableKnown !== undefined ? Boolean(ram.availableKnown) : ram.ok === true;
+      const totalRam = totalKnown && ram.totalGb !== null && ram.totalGb !== undefined ? Number(ram.totalGb) : null;
+      const availableRam = availableKnown && ram.availableGb !== null && ram.availableGb !== undefined ? Number(ram.availableGb) : null;
+      const usedRam = availableKnown && ram.usedGb !== null && ram.usedGb !== undefined ? Number(ram.usedGb) : null;
+      const usableRam = availableKnown && ram.usableForMcGb !== null && ram.usableForMcGb !== undefined ? Math.max(0, Number(ram.usableForMcGb)) : null;
       const swapText = Number(ram.swapTotalGb) > 0
         ? `${formatGb(Math.max(0, Number(ram.swapTotalGb) - Number(ram.swapFreeGb || 0)))} / ${formatGb(ram.swapTotalGb)} (${Number(ram.swapUsedPct || 0).toFixed(1)}%)`
         : 'Sin swap';
@@ -2956,10 +3053,10 @@
       setAll('[data-live="ram-used"]', formatGb(usedRam));
       setAll('[data-live="ram-usable"]', formatGb(usableRam));
       setAll('[data-live="ram-swap"]', swapText);
-      const usedPct = totalRam > 0 ? clampNumber(Math.round((usedRam / totalRam) * 100), 0, 100) : 0;
-      const usablePct = totalRam > 0 ? clampNumber(Math.round((usableRam / totalRam) * 100), 0, 100) : 0;
-      setAll('[data-live="ram-used-pct"]', `${usedPct}%`);
-      setAll('[data-live="ram-usable-pct"]', `${usablePct}%`);
+      const usedPct = totalRam && usedRam !== null ? clampNumber(Math.round((usedRam / totalRam) * 100), 0, 100) : 0;
+      const usablePct = totalRam && usableRam !== null ? clampNumber(Math.round((usableRam / totalRam) * 100), 0, 100) : 0;
+      setAll('[data-live="ram-used-pct"]', totalRam && usedRam !== null ? `${usedPct}%` : '—');
+      setAll('[data-live="ram-usable-pct"]', totalRam && usableRam !== null ? `${usablePct}%` : '—');
       $$('[data-live="ram-used-bar"]').forEach((el) => { el.style.width = `${usedPct}%`; });
       $$('[data-live="ram-usable-bar"]').forEach((el) => { el.style.width = `${usablePct}%`; });
     }
@@ -4842,6 +4939,12 @@
       case 'open-resourcepack':
         openResourcepackModal();
         break;
+      case 'toggle-theme':
+        toggleTheme();
+        break;
+      case 'dismiss-last-error':
+        performAction(() => api.dismissLastError(), null);
+        break;
       case 'datapack-delete':
         confirmDatapackDelete(target.dataset.worldId, target.dataset.name);
         break;
@@ -5045,6 +5148,7 @@
   async function init() {
     modalRoot = $('#modal-root');
     toastRoot = $('#toast-root');
+    initTheme();
 
     document.addEventListener('click', handleClick);
     document.addEventListener('submit', handleSubmit);

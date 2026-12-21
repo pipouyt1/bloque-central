@@ -3,10 +3,23 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="dark" />
-  <meta name="description" content="Concepto local de panel de control para un servidor de Minecraft: estado, jugadores, OP, hora del mundo, dificultad y consola." />
+  <meta name="color-scheme" content="dark light" />
+  <meta name="description" content="Panel de control minimalista para tu servidor de Minecraft: estado, jugadores, mundos, instancias, RAM y consola." />
   <title>Bloque Central · Panel de Minecraft</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23131b17'/%3E%3Crect x='5' y='9' width='22' height='16' fill='%238b5a2b'/%3E%3Crect x='5' y='9' width='22' height='7' fill='%236fd34f'/%3E%3Crect x='5' y='16' width='5' height='3' fill='%236fd34f'/%3E%3Crect x='17' y='16' width='4' height='3' fill='%236fd34f'/%3E%3Crect x='11' y='19' width='4' height='3' fill='%23734526'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('bc_theme');
+        var theme = (saved === 'light' || saved === 'dark')
+          ? saved
+          : ((window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark');
+        document.documentElement.dataset.theme = theme;
+      } catch (_) {
+        document.documentElement.dataset.theme = 'dark';
+      }
+    })();
+  </script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23161a20'/%3E%3Crect x='8' y='8' width='16' height='16' rx='3' fill='%235ec26a'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -169,6 +182,9 @@
             <span class="dot"></span>
             <span id="status-text">En línea</span>
           </span>
+          <button type="button" class="icon-btn theme-toggle" id="theme-toggle" data-action="toggle-theme" aria-label="Cambiar tema" title="Cambiar tema">
+            <svg class="icon"><use id="theme-toggle-icon" href="#i-sun"></use></svg>
+          </button>
           <button type="button" class="btn btn-ghost btn-sm topbar-logout" id="logout-btn" data-action="logout" title="Cerrar sesión" hidden>
             <svg class="icon"><use href="#i-log-out"></use></svg>
             <span>Cerrar sesión</span>
@@ -181,6 +197,7 @@
       </header>
 
       <main class="main" id="main">
+        <div id="error-banner-root"></div>
         <div id="ram-banner-root"></div>
         <section class="view active" id="view-overview" data-view-panel="overview"></section>
         <section class="view" id="view-players" data-view-panel="players" hidden></section>

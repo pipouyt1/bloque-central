@@ -276,6 +276,12 @@
         error: meta.softOp.error || null,
         message: meta.softOp.message || '',
       } : null;
+      const lastError = meta.lastError ? {
+        id: meta.lastError.id || '',
+        source: meta.lastError.source || '',
+        operation: meta.lastError.operation || '',
+        message: meta.lastError.message || '',
+      } : null;
       const profileOp = meta.profileOp ? {
         active: Boolean(meta.profileOp.active),
         step: meta.profileOp.step,
@@ -368,12 +374,17 @@
         ram: {
           ok: Boolean(ram.ok),
           level: ram.level || 'unknown',
+          totalKnown: Boolean(ram.totalKnown),
+          availableKnown: Boolean(ram.availableKnown),
           totalGb: ram.totalGb === undefined ? null : ram.totalGb,
           reserveHaGb: ram.reserveHaGb === undefined ? null : ram.reserveHaGb,
           criticalThresholdGb: ram.criticalThresholdGb === undefined ? null : ram.criticalThresholdGb,
           warningThresholdGb: ram.warningThresholdGb === undefined ? null : ram.warningThresholdGb,
           swapTotalGb: ram.swapTotalGb === undefined ? null : ram.swapTotalGb,
           source: ram.source || '',
+          ncpu: ram.ncpu === undefined ? null : ram.ncpu,
+          mismatch: Boolean(ram.mismatch),
+          error: ram.error || null,
         },
         watchdog: {
           enabled: Boolean(watchdog.enabled),
@@ -393,6 +404,7 @@
           worldOp,
           profileOp,
           softOp,
+          lastError,
         },
       });
     }
@@ -663,6 +675,10 @@
 
     async dismissWatchdog() {
       return this._post('watchdog/dismiss', {});
+    }
+
+    async dismissLastError() {
+      return this._post('error/dismiss', {});
     }
 
     /* --------------------- apagado suave + barra de jefe ----------------- */

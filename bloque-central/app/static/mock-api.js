@@ -270,7 +270,7 @@
           { id: nextLogId++, ts: isoAgo(2920), level: 'join', text: 'AlexCraft se ha unido al juego.' },
           { id: nextLogId++, ts: isoAgo(1340), level: 'join', text: 'LunaMine se ha unido al juego.' },
         ],
-        meta: { demo: true, softOp: null },
+        meta: { demo: true, softOp: null, lastError: null },
       };
     }
 
@@ -1076,6 +1076,13 @@
     async dismissWatchdog() {
       await delay(100);
       this.state.watchdog.alert = null;
+      this._emit();
+      return {};
+    }
+
+    async dismissLastError() {
+      await delay(60);
+      if (this.state.meta) this.state.meta.lastError = null;
       this._emit();
       return {};
     }
