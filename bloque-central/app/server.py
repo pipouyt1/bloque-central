@@ -40,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.18.3"
+APP_VERSION = "0.18.4"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -181,6 +181,7 @@ LOG_PREFIX_RES = PAPER_PREFIX_RES + FORGE_PREFIX_RES
 RCON_READY_TIMEOUT = 300.0
 # Crear un mundo nuevo con mods puede tardar aún más (generación inicial).
 WORLD_CREATE_RCON_TIMEOUT = 420.0
+WORLD_CREATE_MIN_FREE_GB = 1.5
 
 # Gestión de varios mundos. El add-on monta /share (mapa "share" en config.yaml)
 # y accede directamente a la carpeta de datos de mc-server (/share/servidor).
@@ -2867,7 +2868,7 @@ class MinecraftBridge:
             print(f"[bloque-central] Error refrescando tras acción: {exc}", flush=True)
 
     # ----------------------------- validaciones ---------------------------
-    def _assert_ready(self) -> None:
+    def _assert_no_active_ops(self) -> None:
         with self._state_lock:
             restart = self._restart
             if restart and restart.get("active"):
@@ -2881,6 +2882,10 @@ class MinecraftBridge:
             soft_op = self._soft_op
             if soft_op and soft_op.get("active"):
                 raise ActionError("Hay un apagado suave o una devolución en curso. Espera a que termine.", 409)
+
+    def _assert_ready(self) -> None:
+        self._assert_no_active_ops()
+        with self._state_lock:
             if self._server_cache.get("state") != "online":
                 raise ActionError("El servidor no está en línea en este momento.", 409)
 
@@ -3425,7 +3430,7 @@ class MinecraftBridge:
     def start_world_switch(self, raw_id) -> None:
         world_id = str(raw_id if raw_id is not None else "").strip()
         with self._action_lock:
-            self._assert_ready()
+            self._assert_no_active_ops()
             with self._state_lock:
                 if not self._worlds_items:
                     raise ActionError(
@@ -3463,6 +3468,17 @@ class MinecraftBridge:
         with self._action_lock:
             self._assert_ready()
             name = clean_world_name(raw_name)
+            try:
+                free_gb = shutil.disk_usage(self.data_dir).free / (1024 ** 3)
+            except OSError:
+                free_gb = None
+            if free_gb is not None and free_gb < WORLD_CREATE_MIN_FREE_GB:
+                raise ActionError(
+                    f"No hay espacio suficiente en disco para crear un mundo nuevo (libre: {free_gb:.2f} GB; "
+                    f"se necesita al menos {WORLD_CREATE_MIN_FREE_GB:g} GB). Libera espacio (por ejemplo, elimina o reduce "
+                    "la swap en Instancias → Memoria swap o borra mundos guardados que no uses) e inténtalo de nuevo.",
+                    409,
+                )
             with self._state_lock:
                 if len(self._worlds_items) >= MAX_WORLDS:
                     raise ActionError(f"Se alcanzó el máximo de {MAX_WORLDS} mundos.", 400)
@@ -3501,7 +3517,7 @@ class MinecraftBridge:
         world_id = str(raw_id if raw_id is not None else "").strip()
         confirm = str(raw_confirm if raw_confirm is not None else "").strip()
         with self._action_lock:
-            self._assert_ready()
+            self._assert_no_active_ops()
             with self._state_lock:
                 if not self._worlds_items:
                     raise ActionError(
@@ -3625,7 +3641,12 @@ class MinecraftBridge:
             except Exception:
                 pass
             if not self._wait_container_running(False, timeout=30.0):
-                raise RuntimeError("El servidor no se detuvo a tiempo.")
+                try:
+                    self.docker.stop(self.container, timeout=15)
+                except DockerError:
+                    pass
+                if not self._wait_container_running(False, timeout=10.0):
+                    raise RuntimeError("El servidor no se detuvo a tiempo.")
             self._add_action_log("info", "Servidor detenido.")
             self.refresh_state()
 
@@ -3666,7 +3687,6 @@ class MinecraftBridge:
                         pass
                     raise
                 meta_updated = True
-                old_active_needs_restore = False
                 self._add_action_log("ok", f"Mundo «{target_name}» activado.")
             else:
                 self._add_action_log("info", f"Preparando mundo nuevo «{target_name}»…")
@@ -3688,7 +3708,6 @@ class MinecraftBridge:
                         pass
                     raise
                 meta_updated = True
-                old_active_needs_restore = False
                 self._add_action_log("ok", f"Mundo «{target_name}» creado.")
 
             # Paso 3: aplicar los datapacks globales y arrancar el contenedor.
@@ -3714,6 +3733,7 @@ class MinecraftBridge:
                 ready = self._wait_rcon_ready(RCON_READY_TIMEOUT)
             if not ready:
                 raise RuntimeError("El servidor no respondió por RCON después de iniciar.")
+            old_active_needs_restore = False
             self.refresh_state()
 
             with self._state_lock:
@@ -3731,23 +3751,50 @@ class MinecraftBridge:
             self.refresh_state()
         except Exception as exc:
             message = str(exc) or "Error inesperado durante la operación de mundos."
+            restored = False
             if old_active_needs_restore and old_active_id:
                 try:
+                    if op_type == "switch" and meta_updated:
+                        # Devolver el mundo destino al almacén antes de restaurar el anterior.
+                        try:
+                            self._park_active_world(target_id, level)
+                        except Exception:
+                            pass
+                    elif op_type == "create":
+                        # Borrar la carpeta parcial del mundo nuevo si se llegó a crear.
+                        for folder in _world_folders(level):
+                            partial = os.path.join(self.data_dir, folder)
+                            if os.path.isdir(partial):
+                                try:
+                                    self._remove_path(partial)
+                                except OSError:
+                                    pass
                     self._activate_stored_world(old_active_id, level)
                     if meta_updated:
                         self._write_worlds_meta_required(
                             {"version": 1, "activeId": old_active_id, "items": old_items}
                         )
+                    restored = True
                 except Exception:
-                    pass
+                    restored = False
                 with self._state_lock:
                     self._worlds_active_id = old_active_id
                     self._worlds_items = copy.deepcopy(old_items)
+                if restored:
+                    message = f"{message} Se restauró el mundo anterior."
             if policy_changed:
                 try:
                     self._restore_policy_and_start(old_policy)
-                except Exception:
-                    pass
+                except Exception as rec_exc:
+                    message += f" (No se pudo volver a iniciar el servidor principal: {rec_exc})"
+            try:
+                logs_tail = strip_ansi(self.docker.logs(self.container, tail=40) or "").strip()
+            except Exception:
+                logs_tail = ""
+            if logs_tail:
+                snippet = " | ".join(line.strip() for line in logs_tail.splitlines()[-4:] if line.strip())[:320]
+                if snippet:
+                    message = f"{message} Últimas líneas del servidor: {snippet}"
             with self._state_lock:
                 self._world_op = {
                     "active": False,
@@ -4309,8 +4356,18 @@ class MinecraftBridge:
         size_gb = info["sizeGb"]
         if info["exists"] and not size_gb and meta.get("sizeGb"):
             size_gb = round(float(meta.get("sizeGb") or 0.0), 2)
+        try:
+            disk = shutil.disk_usage(self.data_dir)
+            disk_free_gb = round(disk.free / (1024 ** 3), 2)
+            disk_total_gb = round(disk.total / (1024 ** 3), 2)
+        except OSError:
+            disk_free_gb = None
+            disk_total_gb = None
         return {
             "totalGb": round(total, 2),
+            "diskFreeGb": disk_free_gb,
+            "diskTotalGb": disk_total_gb,
+            "diskLow": bool(disk_free_gb is not None and disk_free_gb < WORLD_CREATE_MIN_FREE_GB),
             "usedGb": used,
             "freeGb": round(free, 2),
             "usedPct": used_pct,

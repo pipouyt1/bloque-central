@@ -2030,6 +2030,15 @@
   function renderWorlds(s) {
     const online = s.server.state === 'online';
     const disabled = online ? '' : 'disabled';
+    const meta = (s && s.meta) || {};
+    const opBusy = Boolean(
+      (meta.restart && meta.restart.active)
+      || (meta.worldOp && meta.worldOp.active)
+      || (meta.profileOp && meta.profileOp.active)
+      || (meta.softOp && meta.softOp.active)
+      || (s.soft && s.soft.active)
+    );
+    const worldActionDisabled = opBusy ? 'disabled' : '';
     const worlds = (s && s.worlds) || { activeId: null, items: [] };
     const items = Array.isArray(worlds.items) ? worlds.items : [];
     const active = items.find((w) => w.id === worlds.activeId) || null;
@@ -2066,8 +2075,8 @@
             <div class="world-card-actions">
               ${isActive
                 ? `<button type="button" class="btn btn-ghost world-active-btn" disabled>${icon('check')} Mundo activo</button>`
-                : `<button type="button" class="btn btn-gold" data-action="switch-world" data-world-id="${escapeHtml(world.id)}" ${disabled}>${icon('rotate')} Activar mundo</button>
-                   <button type="button" class="btn btn-ghost world-delete-btn" data-action="delete-world" data-world-id="${escapeHtml(world.id)}" ${disabled} title="Borrar mundo" aria-label="Borrar mundo ${escapeHtml(world.name)}">${icon('trash')}</button>`}
+                : `<button type="button" class="btn btn-gold" data-action="switch-world" data-world-id="${escapeHtml(world.id)}" ${worldActionDisabled}>${icon('rotate')} Activar mundo</button>
+                   <button type="button" class="btn btn-ghost world-delete-btn" data-action="delete-world" data-world-id="${escapeHtml(world.id)}" ${worldActionDisabled} title="Borrar mundo" aria-label="Borrar mundo ${escapeHtml(world.name)}">${icon('trash')}</button>`}
             </div>
           </div>
         </article>`;
@@ -2738,6 +2747,7 @@
           <div class="ram-metric"><span>Porcentaje usado</span><strong data-live="swap-pct">${swapTotal > 0 ? `${swapUsedPct.toFixed(1)} %` : '—'}</strong></div>
           <div class="ram-metric"><span>Archivo del panel</span><strong>${swapFile.exists ? formatGb(swapFile.sizeGb) : 'Sin crear'}</strong><small>${escapeHtml(swap.path || 'bloque-central/swap/swapfile')}</small></div>
           <div class="ram-metric"><span>Estado del archivo</span><strong>${swapFile.active ? 'Activa' : (swapFile.exists ? 'Inactiva' : 'Sin archivo')}</strong><small>${swapFile.exists ? 'Se reactiva al iniciar el add-on si está activada' : 'Se guarda en el disco de datos'}</small></div>
+          <div class="ram-metric${swap.diskLow ? ' is-danger' : ''}"><span>Disco libre</span><strong>${formatGb(swap.diskFreeGb)}</strong><small>${swap.diskTotalGb ? `de ${formatGb(swap.diskTotalGb)} en total` : 'espacio en el disco de datos'}${swap.diskLow ? ' · poco espacio' : ''}</small></div>
         </div>
         <p class="form-hint">Crear la swap usa un contenedor auxiliar privilegiado temporal para ejecutar <code>swapon</code> en el host. El archivo ocupa disco (mejor SSD que HDD) y puede desgastarlo; si se empieza a usar, el panel muestra un aviso rojo y envía una notificación persistente a Home Assistant.</p>
         ${!swapFile.exists ? `

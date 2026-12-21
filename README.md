@@ -136,6 +136,12 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
 
+## Creación de mundos segura y recuperación
+
+- Si al crear o activar un mundo el servidor no llega a responder por RCON (bootloop, crash, falta de espacio…), el panel restaura automáticamente el mundo anterior, su `worlds.json` y la política de reinicio; borra la carpeta parcial del mundo nuevo (o devuelve el destino al almacén si era un cambio) y muestra el error con las últimas líneas de la consola del servidor.
+- **Activar mundo** y borrar mundos guardados funcionan aunque el servidor esté apagado o en bootloop, para recuperarlo desde el panel.
+- Antes de crear un mundo se exige al menos **1,5 GB libre** en el disco de datos; la tarjeta **Memoria swap** muestra el disco libre y avisa si queda poco.
+
 ## Transferencias sin «Connection throttled»
 
 - Paper limita por defecto las conexiones por IP: en Paper moderno la opción está en **`bukkit.yml`** (`settings.connection-throttle: 4000`; en Spigot antiguo estaba en `spigot.yml`). Con playit.gg y la pasarela de mantenimiento todos los jugadores llegan desde la misma IP, así que al transferirlos en masa el servidor destino los expulsaba con **«Connection throttled! Please wait before reconnecting.»** (y el cliente mostraba «Connection failed while transferring to the server»).
