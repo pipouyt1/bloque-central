@@ -39,7 +39,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.14.0"
+APP_VERSION = "0.15.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -85,6 +85,9 @@ SOFT_MAX_DELAY_SECONDS = 300.0
 DATAPACK_MAX_BYTES = 30 * 1024 * 1024
 DATAPACK_MAX_BODY_BYTES = 42 * 1024 * 1024
 DATAPACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}\.zip$", re.I)
+GLOBAL_DATAPACKS_ID = "__global__"
+GLOBAL_DATAPACKS_SUBDIR = "global-datapacks"
+GLOBAL_DATAPACKS_MANIFEST = "global-datapacks.json"
 DATAPACK_ERROR_PATTERNS = (
     re.compile(r"(failed to load|couldn't load|could not load|error loading|failed to parse|couldn't parse|invalid).{0,80}data ?pack", re.I),
     re.compile(r"data ?pack.{0,80}(failed|error|invalid|couldn't|could not|exception)", re.I),
@@ -1871,6 +1874,8 @@ class MinecraftBridge:
         self._maintenance_prefs = self._default_maintenance_prefs()
         self._addon_image_ref = None
         self._last_health_check = None
+        self._global_datapacks_manifest: list[str] = []
+        self._datapacks_lock = threading.RLock()
 
         self._state_lock = threading.RLock()
         self._refresh_lock = threading.Lock()
@@ -1950,6 +1955,10 @@ class MinecraftBridge:
             self._refresh_maintenance_meta()
         except Exception as exc:
             print(f"[bloque-central] Aviso leyendo mensaje de mantenimiento: {exc}", flush=True)
+        try:
+            self._load_global_datapacks_manifest()
+        except Exception as exc:
+            print(f"[bloque-central] Aviso leyendo datapacks globales: {exc}", flush=True)
 
     # ----------------------------- estado ---------------------------------
     def _compose_state_locked(self) -> dict:
@@ -3343,9 +3352,13 @@ class MinecraftBridge:
                 old_active_needs_restore = False
                 self._add_action_log("ok", f"Mundo «{target_name}» creado.")
 
-            # Paso 3: restaurar la política de reinicio y arrancar el contenedor.
+            # Paso 3: aplicar los datapacks globales y arrancar el contenedor.
             step = 3
             self._set_world_step(3)
+            try:
+                self._sync_global_datapacks()
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Aviso aplicando datapacks globales: {exc}", flush=True)
             self._restore_policy_and_start(old_policy)
             policy_changed = False
             self._add_action_log("info", "Contenedor mc-server iniciado. Cargando el servidor…")
@@ -4199,6 +4212,10 @@ class MinecraftBridge:
                     with self._state_lock:
                         self._instances_items.append(copy.deepcopy(defn))
                     self._persist_instances_meta()
+                    try:
+                        self._sync_global_datapacks()
+                    except Exception as exc:  # pragma: no cover - defensivo
+                        print(f"[bloque-central] Aviso aplicando datapacks globales a la instancia: {exc}", flush=True)
                     container_attempted = True
                     self._start_secondary_container(defn)
                     with self._state_lock:
@@ -4265,6 +4282,10 @@ class MinecraftBridge:
                 estimate, _ram, risk = self._estimate_for_existing_locked(defn)
                 if risk["level"] == "risk" and not force:
                     raise ActionError(risk["message"], 409)
+                try:
+                    self._sync_global_datapacks()
+                except Exception as exc:  # pragma: no cover - defensivo
+                    print(f"[bloque-central] Aviso aplicando datapacks globales antes de iniciar: {exc}", flush=True)
                 try:
                     self._start_secondary_container(defn)
                 except DockerError as exc:
@@ -4456,11 +4477,146 @@ class MinecraftBridge:
             items = copy.deepcopy(self._worlds_items)
         active = next((w for w in items if w.get("id") == active_id), None)
         active_name = (active.get("name") if active else None) or "Mundo principal"
-        options = [{"id": active_id, "name": active_name, "active": True}]
+        options = [
+            {
+                "id": GLOBAL_DATAPACKS_ID,
+                "name": "Datapacks globales (todos los mundos)",
+                "active": False,
+                "global": True,
+            },
+            {"id": active_id, "name": active_name, "active": True, "global": False},
+        ]
         for item in items:
             if item.get("id") != active_id:
-                options.append({"id": item.get("id"), "name": item.get("name") or item.get("id"), "active": False})
+                options.append({
+                    "id": item.get("id"),
+                    "name": item.get("name") or item.get("id"),
+                    "active": False,
+                    "global": False,
+                })
         return options
+
+    def _global_datapacks_dir(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, GLOBAL_DATAPACKS_SUBDIR)
+
+    def _global_datapacks_manifest_path(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, GLOBAL_DATAPACKS_MANIFEST)
+
+    def _global_datapack_names(self) -> list[str]:
+        return [entry["name"] for entry in self._datapack_entries(self._global_datapacks_dir())]
+
+    def _load_global_datapacks_manifest(self) -> None:
+        names = None
+        try:
+            with open(self._global_datapacks_manifest_path(), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict) and isinstance(data.get("datapacks"), list):
+                names = [str(n) for n in data["datapacks"] if isinstance(n, str) and n.strip()]
+            elif isinstance(data, list):
+                names = [str(n) for n in data if isinstance(n, str) and n.strip()]
+        except OSError:
+            names = None
+        except Exception:
+            names = None
+        with self._state_lock:
+            if names is None:
+                # Sin manifiesto todavía: lo que haya en la carpeta global se
+                # considera ya sincronizado en los mundos.
+                self._global_datapacks_manifest = self._global_datapack_names()
+            else:
+                self._global_datapacks_manifest = names
+
+    def _save_global_datapacks_manifest(self, names: list[str]) -> None:
+        path = self._global_datapacks_manifest_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {"version": 1, "datapacks": sorted(names, key=lambda value: value.lower())},
+                    handle,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            os.replace(tmp, path)
+        except OSError as exc:
+            print(f"[bloque-central] Aviso guardando manifiesto de datapacks globales: {exc}", flush=True)
+
+    def _world_datapack_targets(self) -> list[tuple[str, str]]:
+        """Devuelve (etiqueta, carpeta datapacks) de todos los mundos conocidos."""
+        with self._state_lock:
+            level = self._level_name or "world"
+            active_id = self._worlds_active_id
+            items = copy.deepcopy(self._worlds_items)
+            instances = copy.deepcopy(self._instances_items)
+        if not LEVEL_NAME_RE.match(level):
+            level = "world"
+        targets = [
+            ("mundo activo", os.path.join(self.data_dir, level, "datapacks")),
+        ]
+        storage_root = self._worlds_storage_root()
+        for item in items:
+            world_id = item.get("id")
+            if not world_id or world_id == active_id:
+                continue
+            world_root = os.path.join(storage_root, world_id, level)
+            if os.path.isdir(world_root):
+                label = item.get("name") or world_id
+                targets.append((f"mundo guardado «{label}»", os.path.join(world_root, "datapacks")))
+        for defn in instances:
+            instance_id = defn.get("id")
+            if not instance_id:
+                continue
+            world_root = os.path.join(self._secondary_data_dir(instance_id), level)
+            if os.path.isdir(world_root):
+                label = defn.get("worldName") or defn.get("name") or instance_id
+                targets.append((f"instancia «{label}»", os.path.join(world_root, "datapacks")))
+        return targets
+
+    def _sync_global_datapacks(self, removed_names=None) -> dict:
+        """Copia los datapacks globales a todos los mundos y quita los eliminados."""
+        with self._datapacks_lock:
+            global_dir = self._global_datapacks_dir()
+            global_names = self._global_datapack_names()
+            with self._state_lock:
+                previous = set(self._global_datapacks_manifest or [])
+            current = set(global_names)
+            remove_names = sorted((previous - current) | (set(removed_names or []) - current))
+            copied = 0
+            failed = 0
+            targets = self._world_datapack_targets()
+            if global_names or remove_names:
+                for label, datapacks_dir in targets:
+                    try:
+                        os.makedirs(datapacks_dir, exist_ok=True)
+                        for name in remove_names:
+                            target = os.path.join(datapacks_dir, name)
+                            if os.path.lexists(target):
+                                self._remove_path(target)
+                        for name in global_names:
+                            src = os.path.join(global_dir, name)
+                            if not os.path.isfile(src):
+                                continue
+                            dst = os.path.join(datapacks_dir, name)
+                            tmp = dst + ".bc.tmp"
+                            shutil.copy2(src, tmp)
+                            os.replace(tmp, dst)
+                            copied += 1
+                    except OSError as exc:
+                        failed += 1
+                        print(
+                            f"[bloque-central] Aviso aplicando datapacks globales en {label}: {exc}",
+                            flush=True,
+                        )
+            with self._state_lock:
+                self._global_datapacks_manifest = list(global_names)
+            self._save_global_datapacks_manifest(global_names)
+            return {
+                "worlds": len(targets),
+                "copied": copied,
+                "removed": len(remove_names),
+                "failed": failed,
+            }
 
     def _resolve_world_datapack_dir(self, raw_world_id=None):
         with self._state_lock:
@@ -4470,6 +4626,8 @@ class MinecraftBridge:
         active_name = (active.get("name") if active else None) or "Mundo principal"
         level = self._safe_level_name()
         world_id = str(raw_world_id if raw_world_id is not None else "").strip() or active_id
+        if world_id == GLOBAL_DATAPACKS_ID:
+            return GLOBAL_DATAPACKS_ID, "Datapacks globales", self._global_datapacks_dir(), True
         if world_id == active_id:
             world_root = os.path.join(self.data_dir, level)
             world_name = active_name
@@ -4513,18 +4671,32 @@ class MinecraftBridge:
         return entries
 
     def list_datapacks(self, raw_world_id=None) -> dict:
-        with self._state_lock:
-            active_world = bool(not raw_world_id or str(raw_world_id).strip() == self._worlds_active_id)
-        world_id, _world_name, datapacks_dir, is_active = self._resolve_world_datapack_dir(raw_world_id)
+        world_id, world_name, datapacks_dir, is_active = self._resolve_world_datapack_dir(raw_world_id)
+        is_global = world_id == GLOBAL_DATAPACKS_ID
+        entries = self._datapack_entries(datapacks_dir)
+        if is_global:
+            for entry in entries:
+                entry["global"] = True
+        else:
+            global_names = set(self._global_datapack_names())
+            for entry in entries:
+                entry["global"] = entry["name"] in global_names
         return {
             "worldId": world_id,
+            "worldName": world_name,
+            "global": is_global,
             "activeWorld": is_active,
             "worlds": self._datapacks_world_options(),
-            "datapacks": self._datapack_entries(datapacks_dir),
+            "datapacks": entries,
         }
 
     def upload_datapack(self, raw_world_id, raw_filename, raw_base64, overwrite: bool = False) -> dict:
+        with self._datapacks_lock:
+            return self._upload_datapack_locked(raw_world_id, raw_filename, raw_base64, overwrite)
+
+    def _upload_datapack_locked(self, raw_world_id, raw_filename, raw_base64, overwrite: bool = False) -> dict:
         world_id, world_name, datapacks_dir, is_active = self._resolve_world_datapack_dir(raw_world_id)
+        is_global = world_id == GLOBAL_DATAPACKS_ID
         filename = str(raw_filename or "").strip()
         if (
             not filename
@@ -4570,6 +4742,11 @@ class MinecraftBridge:
                     raise ActionError("pack.mcmeta no tiene el formato de datapack esperado.", 400)
         except zipfile.BadZipFile:
             raise ActionError("El archivo no es un ZIP válido.", 400)
+        if not is_global and filename in set(self._global_datapack_names()):
+            raise ActionError(
+                f"«{filename}» ya existe como datapack global. Gestiónalo desde «Datapacks globales» o usa otro nombre.",
+                409,
+            )
         dest = os.path.join(datapacks_dir, filename)
         if os.path.exists(dest) and not overwrite:
             raise ActionError(f"Ya existe un datapack llamado «{filename}». Bórralo primero o usa otro nombre.", 409)
@@ -4581,19 +4758,37 @@ class MinecraftBridge:
             os.replace(tmp, dest)
         except OSError as exc:
             raise ActionError(f"No se pudo guardar el datapack: {exc}", 500) from exc
-        self._add_action_log("info", f"Datapack «{filename}» subido al mundo «{world_name}».")
+        if is_global:
+            summary = self._sync_global_datapacks()
+            self._add_action_log(
+                "info",
+                f"Datapack global «{filename}» subido y aplicado a {summary['worlds']} mundo(s).",
+            )
+        else:
+            self._add_action_log("info", f"Datapack «{filename}» subido al mundo «{world_name}».")
         return {
             "worldId": world_id,
+            "global": is_global,
             "name": filename,
             "needsRestart": is_active,
             "datapacks": self._datapack_entries(datapacks_dir),
         }
 
     def delete_datapack(self, raw_world_id, raw_name) -> dict:
+        with self._datapacks_lock:
+            return self._delete_datapack_locked(raw_world_id, raw_name)
+
+    def _delete_datapack_locked(self, raw_world_id, raw_name) -> dict:
         world_id, world_name, datapacks_dir, is_active = self._resolve_world_datapack_dir(raw_world_id)
+        is_global = world_id == GLOBAL_DATAPACKS_ID
         name = str(raw_name or "").strip()
         if not name or "/" in name or "\\" in name or name in (".", "..") or name.startswith("."):
             raise ActionError("Nombre de datapack inválido.", 400)
+        if not is_global and name in set(self._global_datapack_names()):
+            raise ActionError(
+                f"«{name}» es un datapack global y se aplica a todos los mundos. Elimínalo desde «Datapacks globales».",
+                409,
+            )
         target = os.path.join(datapacks_dir, name)
         if not os.path.exists(target):
             raise ActionError("El datapack no existe.", 404)
@@ -4601,9 +4796,17 @@ class MinecraftBridge:
             self._remove_path(target)
         except OSError as exc:
             raise ActionError(f"No se pudo eliminar el datapack: {exc}", 500) from exc
-        self._add_action_log("info", f"Datapack «{name}» eliminado del mundo «{world_name}».")
+        if is_global:
+            summary = self._sync_global_datapacks(removed_names=[name])
+            self._add_action_log(
+                "info",
+                f"Datapack global «{name}» eliminado de {summary['worlds']} mundo(s).",
+            )
+        else:
+            self._add_action_log("info", f"Datapack «{name}» eliminado del mundo «{world_name}».")
         return {
             "worldId": world_id,
+            "global": is_global,
             "name": name,
             "needsRestart": is_active,
             "datapacks": self._datapack_entries(datapacks_dir),
@@ -6742,6 +6945,7 @@ def main() -> None:
     try:
         bridge.refresh_state(force_files=True)
         bridge._refresh_instances_runtime()
+        bridge._sync_global_datapacks()
     except Exception as exc:
         print(f"[bloque-central] Carga inicial con errores: {exc}", flush=True)
     bridge.start_background()

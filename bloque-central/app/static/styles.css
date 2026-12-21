@@ -3549,6 +3549,20 @@ code {
 .datapack-icon .icon { width: 16px; height: 16px; }
 .datapack-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .datapack-info strong { color: #f0f8f1; font-size: .8rem; font-weight: 720; overflow-wrap: anywhere; }
+.datapack-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(92, 200, 255, .35);
+  background: rgba(92, 200, 255, .12);
+  color: #9fdcff;
+  font-size: .62rem;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
 .datapack-info small { color: var(--muted); font-size: .68rem; }
 .datapack-del { flex: none; color: var(--muted); }
 .datapack-del:hover:not(:disabled) { background: rgba(240, 104, 92, .12); border-color: rgba(240, 104, 92, .28); color: #ffb1a9; }

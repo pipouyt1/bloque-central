@@ -65,7 +65,7 @@
     /** Reinicia el estado de la demo a su punto inicial. */
     reset() {
       nextLogId = 1;
-      this._datapacks = { principal: [], creativo: [], aventura: [] };
+      this._datapacks = { principal: [], creativo: [], aventura: [], __global__: [] };
 
       this.state = {
         server: {
@@ -1159,64 +1159,115 @@
 
     async listDatapacks(worldId) {
       await delay(100);
+      const GLOBAL_ID = '__global__';
       const activeId = this.state.worlds.activeId;
       const items = this.state.worlds.items || [];
       const activeItem = items.find((w) => w.id === activeId);
       const worlds = [
-        { id: activeId, name: (activeItem && activeItem.name) || 'Mundo principal', active: true },
-        ...items.filter((w) => w.id !== activeId).map((w) => ({ id: w.id, name: w.name, active: false })),
+        { id: GLOBAL_ID, name: 'Datapacks globales (todos los mundos)', active: false, global: true },
+        { id: activeId, name: (activeItem && activeItem.name) || 'Mundo principal', active: true, global: false },
+        ...items.filter((w) => w.id !== activeId).map((w) => ({ id: w.id, name: w.name, active: false, global: false })),
       ];
       const wid = worldId ? String(worldId) : activeId;
       if (!worlds.some((w) => w.id === wid)) throw new Error('El mundo seleccionado no existe.');
       if (!this._datapacks[wid]) this._datapacks[wid] = [];
+      if (!this._datapacks[GLOBAL_ID]) this._datapacks[GLOBAL_ID] = [];
+      const isGlobal = wid === GLOBAL_ID;
+      const globalEntries = this._datapacks[GLOBAL_ID] || [];
+      const globalNames = new Set(globalEntries.map((d) => d.name));
+      if (!isGlobal) {
+        const synced = (this._datapacks[wid] || []).filter((d) => !d.global || globalNames.has(d.name));
+        globalEntries.forEach((g) => {
+          const existing = synced.find((d) => d.name === g.name);
+          if (existing) existing.global = true;
+          else synced.push({ ...g, global: true });
+        });
+        this._datapacks[wid] = synced;
+      }
+      const datapacks = (this._datapacks[wid] || [])
+        .map((d) => ({ ...d, global: isGlobal || globalNames.has(d.name) }))
+        .sort((a, b) => a.name.localeCompare(b.name));
       return clone({
         worldId: wid,
-        activeWorld: wid === activeId,
+        worldName: isGlobal ? 'Datapacks globales' : (worlds.find((w) => w.id === wid) || {}).name,
+        global: isGlobal,
+        activeWorld: isGlobal || wid === activeId,
         worlds,
-        datapacks: (this._datapacks[wid] || []).slice().sort((a, b) => a.name.localeCompare(b.name)),
+        datapacks,
       });
     }
 
     async uploadDatapack(worldId, filename, dataBase64) {
       await delay(220);
+      const GLOBAL_ID = '__global__';
       const activeId = this.state.worlds.activeId;
       const wid = worldId ? String(worldId) : activeId;
-      if (!(this.state.worlds.items || []).some((w) => w.id === wid)) throw new Error('El mundo seleccionado no existe.');
+      const isGlobal = wid === GLOBAL_ID;
+      if (!isGlobal && !(this.state.worlds.items || []).some((w) => w.id === wid)) {
+        throw new Error('El mundo seleccionado no existe.');
+      }
       const name = String(filename || '').trim();
       if (!/\.zip$/i.test(name) || name.includes('/') || name.includes('\\')) {
         throw new Error('El datapack debe ser un archivo .zip con un nombre válido.');
       }
       if (!String(dataBase64 || '').trim()) throw new Error('No se recibió el archivo del datapack.');
+      if (!this._datapacks[GLOBAL_ID]) this._datapacks[GLOBAL_ID] = [];
+      const globalNames = new Set(this._datapacks[GLOBAL_ID].map((d) => d.name));
+      if (!isGlobal && globalNames.has(name)) {
+        throw new Error(`«${name}» ya existe como datapack global. Gestiónalo desde «Datapacks globales» o usa otro nombre.`);
+      }
       if (!this._datapacks[wid]) this._datapacks[wid] = [];
       if (this._datapacks[wid].some((d) => d.name.toLowerCase() === name.toLowerCase())) {
         throw new Error(`Ya existe un datapack llamado «${name}». Bórralo primero o usa otro nombre.`);
       }
       const sizeBytes = Math.round((String(dataBase64).length * 3) / 4);
-      this._datapacks[wid].push({ name, type: 'zip', sizeBytes });
-      this._log('info', `Datapack «${name}» subido.`);
+      this._datapacks[wid].push({ name, type: 'zip', sizeBytes, global: isGlobal });
+      if (isGlobal) {
+        Object.keys(this._datapacks).forEach((key) => {
+          if (key === GLOBAL_ID) return;
+          const list = this._datapacks[key];
+          const existing = list.find((d) => d.name === name);
+          if (existing) existing.global = true;
+          else list.push({ name, type: 'zip', sizeBytes, global: true });
+        });
+      }
+      this._log('info', isGlobal ? `Datapack global «${name}» subido y aplicado a todos los mundos.` : `Datapack «${name}» subido.`);
       this._emit();
       return clone({
         worldId: wid,
+        global: isGlobal,
         name,
-        needsRestart: wid === activeId,
+        needsRestart: isGlobal || wid === activeId,
         datapacks: this._datapacks[wid].slice().sort((a, b) => a.name.localeCompare(b.name)),
       });
     }
 
     async deleteDatapack(worldId, name) {
       await delay(180);
+      const GLOBAL_ID = '__global__';
       const activeId = this.state.worlds.activeId;
       const wid = worldId ? String(worldId) : activeId;
+      const isGlobal = wid === GLOBAL_ID;
+      if (!isGlobal && (this._datapacks[GLOBAL_ID] || []).some((d) => d.name === String(name || ''))) {
+        throw new Error(`«${String(name || '')}» es un datapack global y se aplica a todos los mundos. Elimínalo desde «Datapacks globales».`);
+      }
       const list = this._datapacks[wid] || [];
       const index = list.findIndex((d) => d.name === String(name || ''));
       if (index < 0) throw new Error('El datapack no existe.');
       const [removed] = list.splice(index, 1);
-      this._log('info', `Datapack «${removed.name}» eliminado.`);
+      if (isGlobal) {
+        Object.keys(this._datapacks).forEach((key) => {
+          if (key === GLOBAL_ID) return;
+          this._datapacks[key] = this._datapacks[key].filter((d) => d.name !== removed.name);
+        });
+      }
+      this._log('info', isGlobal ? `Datapack global «${removed.name}» eliminado de todos los mundos.` : `Datapack «${removed.name}» eliminado.`);
       this._emit();
       return clone({
         worldId: wid,
+        global: isGlobal,
         name: removed.name,
-        needsRestart: wid === activeId,
+        needsRestart: isGlobal || wid === activeId,
         datapacks: list.slice().sort((a, b) => a.name.localeCompare(b.name)),
       });
     }

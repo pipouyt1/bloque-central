@@ -3847,25 +3847,26 @@
     if (!data) return;
     const worlds = Array.isArray(data.worlds) ? data.worlds : [];
     const currentWorld = data.worldId;
+    const isGlobal = Boolean(data.global) || currentWorld === '__global__';
     const entries = Array.isArray(data.datapacks) ? data.datapacks : [];
     const rows = entries.length
       ? entries.map((entry) => `
           <div class="datapack-row">
             <div class="datapack-icon">${icon(entry.type === 'folder' ? 'layers' : 'hard-drive')}</div>
             <div class="datapack-info">
-              <strong>${escapeHtml(entry.name)}</strong>
-              <small>${entry.type === 'folder' ? 'Carpeta' : 'ZIP'} · ${escapeHtml(formatBytes(entry.sizeBytes))}</small>
+              <strong>${escapeHtml(entry.name)}${entry.global && !isGlobal ? ' <span class="datapack-badge">Global</span>' : ''}</strong>
+              <small>${entry.type === 'folder' ? 'Carpeta' : 'ZIP'} · ${escapeHtml(formatBytes(entry.sizeBytes))}${entry.global && !isGlobal ? ' · se aplica a todos los mundos' : ''}</small>
             </div>
-            <button type="button" class="btn btn-ghost btn-sm datapack-del" data-action="datapack-delete" data-world-id="${escapeHtml(String(currentWorld))}" data-name="${escapeHtml(String(entry.name))}" title="Eliminar datapack" aria-label="Eliminar datapack ${escapeHtml(String(entry.name))}">${icon('trash')}</button>
+            ${isGlobal || !entry.global ? `<button type="button" class="btn btn-ghost btn-sm datapack-del" data-action="datapack-delete" data-world-id="${escapeHtml(String(currentWorld))}" data-name="${escapeHtml(String(entry.name))}" title="Eliminar datapack" aria-label="Eliminar datapack ${escapeHtml(String(entry.name))}">${icon('trash')}</button>` : ''}
           </div>`).join('')
-      : `<div class="datapack-empty">${icon('hard-drive')} <span>No hay datapacks instalados en este mundo.</span></div>`;
+      : `<div class="datapack-empty">${icon('hard-drive')} <span>${isGlobal ? 'No hay datapacks globales instalados.' : 'No hay datapacks instalados en este mundo.'}</span></div>`;
     const html = `
       <div class="modal-backdrop">
         <div class="modal modal-md" role="dialog" aria-modal="true" aria-labelledby="datapacks-title">
           <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
           <div class="modal-icon tone-gold">${icon('hard-drive')}</div>
           <h3 id="datapacks-title">Datapacks</h3>
-          <p>Gestiona los datapacks de cada mundo. Los archivos se guardan en la carpeta <code>datapacks</code> del mundo.</p>
+          <p>Gestiona los datapacks de cada mundo o los <strong>datapacks globales</strong>, que se copian automáticamente en todos los mundos: el activo, los guardados y las instancias secundarias.</p>
           <div class="modal-form">
             <label class="form-label" for="datapacks-world-select">Mundo</label>
             <select class="input" id="datapacks-world-select">
@@ -3877,9 +3878,11 @@
               <span class="form-hint" id="datapacks-upload-status">Máx. 30 MB · debe incluir <code>pack.mcmeta</code></span>
             </div>
             <div class="datapack-list">${rows}</div>
-            <p class="form-hint">${data.activeWorld
-              ? 'Estás viendo el mundo activo: al subir o borrar un datapack se aplicará con un <strong>Reinicio Seguro</strong> (los jugadores esperan en el mundo de espera mientras se comprueba que no haya errores).'
-              : 'Mundo guardado inactivo: los cambios se aplicarán cuando lo actives como mundo principal.'}</p>
+            <p class="form-hint">${isGlobal
+              ? 'Estás viendo los <strong>datapacks globales</strong>: al subir o borrar uno se aplicará en todos los mundos y, en el mundo activo, con un <strong>Reinicio Seguro</strong> (los jugadores esperan en el mundo de espera mientras se comprueba que no haya errores). Si un mundo tiene un datapack local con el mismo nombre, prevalece el global.'
+              : data.activeWorld
+                ? 'Estás viendo el mundo activo: al subir o borrar un datapack se aplicará con un <strong>Reinicio Seguro</strong> (los jugadores esperan en el mundo de espera mientras se comprueba que no haya errores).'
+                : 'Mundo guardado inactivo: los cambios se aplicarán cuando lo actives como mundo principal.'}</p>
             <p class="form-error" id="datapacks-error" role="alert" hidden></p>
             <div class="modal-actions">
               <button type="button" class="btn btn-ghost" data-close>Cerrar</button>
@@ -3926,12 +3929,12 @@
         const base64 = await readFileAsBase64(file);
         status.textContent = 'Subiendo datapack…';
         const res = await api.uploadDatapack(currentWorld, file.name, base64);
-        showToast(`Datapack «${file.name}» subido`, 'success');
+        showToast(isGlobal ? `Datapack global «${file.name}» subido y aplicado a todos los mundos` : `Datapack «${file.name}» subido`, 'success');
         if (res && res.needsRestart) {
           closeModal();
           openSafeRestartModal({
             fromDatapack: true,
-            reason: `Aplicar el datapack «${file.name}»`,
+            reason: isGlobal ? `Aplicar el datapack global «${file.name}»` : `Aplicar el datapack «${file.name}»`,
             bossbarText: `Reinicio para aplicar el datapack «${file.name}»…`,
           });
         } else {
@@ -3948,23 +3951,28 @@
   function confirmDatapackDelete(worldId, name) {
     if (!ui.state || actionLock) return;
     const activeId = ui.state.worlds ? ui.state.worlds.activeId : null;
-    const isActive = worldId === activeId;
+    const isGlobal = worldId === '__global__';
+    const isActive = isGlobal || worldId === activeId;
+    const where = isGlobal ? 'de <strong>todos los mundos</strong> (activo, guardados e instancias)' : 'del mundo';
+    const when = isActive
+      ? 'Al afectar al mundo activo, se aplicará con un <strong>Reinicio Seguro</strong>.'
+      : 'El mundo está guardado; se aplicará cuando lo actives.';
     openConfirm({
       tone: 'danger',
       iconName: 'trash',
-      title: `¿Eliminar el datapack «${name}»?`,
-      message: `Se borrará <code>${escapeHtml(name)}</code> del mundo. ${isActive ? 'Al ser el mundo activo, se aplicará con un <strong>Reinicio Seguro</strong>.' : 'El mundo está guardado; se aplicará cuando lo actives.'}`,
+      title: isGlobal ? `¿Eliminar el datapack global «${name}»?` : `¿Eliminar el datapack «${name}»?`,
+      message: `Se borrará <code>${escapeHtml(name)}</code> ${where}. ${when}`,
       confirmText: 'Eliminar datapack',
       cancelText: 'Cancelar',
       onConfirm: async () => {
         try {
           const res = await api.deleteDatapack(worldId, name);
-          showToast(`Datapack «${name}» eliminado`, 'success');
+          showToast(isGlobal ? `Datapack global «${name}» eliminado de todos los mundos` : `Datapack «${name}» eliminado`, 'success');
           if (res && res.needsRestart) {
             if (normalizeInstances(ui.state).items.length > 0) {
               openSafeRestartModal({
                 fromDatapack: true,
-                reason: `Aplicar la eliminación de «${name}»`,
+                reason: isGlobal ? `Eliminar el datapack global «${name}»` : `Aplicar la eliminación de «${name}»`,
                 bossbarText: 'Reinicio para aplicar los cambios en los datapacks…',
               });
             } else {
