@@ -994,6 +994,17 @@ option, optgroup { background: var(--surface); color: var(--text); }
 .ram-watchdog-line .chip { font-size: .68rem; }
 .ram-read-warning { margin: 0 0 10px; }
 .ram-footnote { margin-top: 10px; }
+.ram-metric.is-danger { border-color: var(--red-border); background: var(--red-bg); }
+.ram-metric.is-danger strong { color: var(--red-text); }
+.swap-card { margin-bottom: 14px; }
+.swap-card .form-hint { margin-top: 10px; }
+.swap-inuse-warning { border-color: var(--red-border); background: var(--red-bg); color: var(--red-text); }
+.swap-form-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin-top: 10px; }
+.swap-form-row .form-hint { margin: 0 0 7px; }
+.swap-size-field { flex: 0 1 200px; min-width: 150px; }
+.swap-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.swap-delete-btn { color: var(--red-text); border-color: var(--red-border); }
+.swap-delete-btn:hover:not(:disabled) { background: var(--red-bg); border-color: var(--red-text); color: var(--red-text); }
 
 .instances-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 10px; align-items: stretch; margin-bottom: 12px; }
 .instance-card { display: flex; flex-direction: column; gap: 9px; padding: 15px 15px 13px; min-width: 0; }

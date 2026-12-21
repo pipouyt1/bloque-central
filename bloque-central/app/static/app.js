@@ -206,6 +206,7 @@
     authEnabled: false,
     authUser: '',
     lastErrorId: null,
+    swapAlertActive: false,
   };
 
   let modalSeq = 0;
@@ -2474,6 +2475,25 @@
     return '';
   }
 
+  function renderSwapBanner(s) {
+    const sw = s && s.swap;
+    if (!sw || !sw.alert || !sw.alert.active) return '';
+    const alert = sw.alert;
+    const fileActive = Boolean(sw.file && sw.file.active);
+    return `
+      <div class="ram-banner tone-red swap-alert-banner" role="alert">
+        <span class="ram-banner-ico">${icon('hard-drive')}</span>
+        <div class="ram-banner-text">
+          <strong>${escapeHtml(alert.title || 'Swap en uso')}</strong>
+          <span>${escapeHtml(alert.message || 'El sistema está usando memoria swap; el rendimiento puede bajar.')}</span>
+        </div>
+        <div class="ram-banner-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-action="nav" data-view="instances">${icon('server')} Ver instancias</button>
+          ${fileActive ? `<button type="button" class="btn btn-ghost btn-sm" data-action="swap-deactivate">${icon('power')} Desactivar swap</button>` : ''}
+        </div>
+      </div>`;
+  }
+
   function renderSoftBanner(s) {
     const soft = (s && s.soft) || {};
     if (!soft.active) return '';
@@ -2536,6 +2556,25 @@
         : ram.source === 'docker'
           ? 'Docker /info (solo total)'
           : 'sin fuente disponible';
+    const swap = s.swap || {};
+    const swapFile = swap.file || {};
+    const swapTotal = Number(swap.totalGb) || 0;
+    const swapUsed = Number(swap.usedGb) || 0;
+    const swapFree = Number(swap.freeGb) || 0;
+    const swapUsedPct = Number(swap.usedPct) || 0;
+    const swapAlert = Boolean(swap.alert && swap.alert.active);
+    const swapLimits = swap.limits || {};
+    const swapMinGb = Number(swapLimits.minGb) || 0.5;
+    const swapMaxGb = Number(swapLimits.maxGb) || 16;
+    const swapStatus = swapAlert
+      ? { label: 'En uso · rendimiento', tone: 'red', icon: 'alert' }
+      : swapFile.active
+        ? { label: 'Activa sin uso', tone: 'green', icon: 'shield' }
+        : swapFile.exists
+          ? { label: 'Inactiva', tone: 'neutral', icon: 'clock' }
+          : swapTotal > 0
+            ? { label: 'Swap del sistema', tone: 'blue', icon: 'info' }
+            : { label: 'Sin swap', tone: 'neutral', icon: 'info' };
 
     const runningCount = items.filter((i) => i.running).length;
     const pausedCount = items.filter((i) => i.pausedByWatchdog || i.state === 'paused_ram').length;
@@ -2675,6 +2714,41 @@
           <span class="chip">${icon('clock')} Pausa la secundaria más reciente no protegida</span>
         </div>
         <p class="worlds-footnote ram-footnote">${icon('info')}<span>${lastActionText} Los umbrales se pueden ajustar en la configuración del add-on (<code>watchdog_enabled</code>, <code>ha_reserve_gb</code>, <code>watchdog_critical_gb</code>).</span></p>
+      </section>
+
+      <section class="card ram-card swap-card">
+        <div class="card-head">
+          <div>
+            <h3 class="section-title">${icon('hard-drive')} Memoria swap</h3>
+            <p class="section-sub">Amplía la memoria usando disco. Si el sistema la usa, el rendimiento baja: el panel te avisará al instante con un aviso y una notificación en Home Assistant.</p>
+          </div>
+          <span class="mini-pill tone-${swapStatus.tone}">${icon(swapStatus.icon)} ${swapStatus.label}</span>
+        </div>
+        ${swapAlert && swap.alert ? `<div class="playit-warning ram-read-warning swap-inuse-warning">${icon('alert')}<span>${escapeHtml(swap.alert.message || '')}</span></div>` : ''}
+        <div class="ram-metrics">
+          <div class="ram-metric"><span>Swap total del sistema</span><strong data-live="swap-total">${formatGb(swapTotal)}</strong></div>
+          <div class="ram-metric${swapAlert ? ' is-danger' : ''}"><span>En uso</span><strong data-live="swap-used">${formatGb(swapUsed)}</strong></div>
+          <div class="ram-metric"><span>Libre</span><strong data-live="swap-free">${formatGb(swapFree)}</strong></div>
+          <div class="ram-metric"><span>Porcentaje usado</span><strong data-live="swap-pct">${swapTotal > 0 ? `${swapUsedPct.toFixed(1)} %` : '—'}</strong></div>
+          <div class="ram-metric"><span>Archivo del panel</span><strong>${swapFile.exists ? formatGb(swapFile.sizeGb) : 'Sin crear'}</strong><small>${escapeHtml(swap.path || 'bloque-central/swap/swapfile')}</small></div>
+          <div class="ram-metric"><span>Estado del archivo</span><strong>${swapFile.active ? 'Activa' : (swapFile.exists ? 'Inactiva' : 'Sin archivo')}</strong><small>${swapFile.exists ? 'Se reactiva al iniciar el add-on si está activada' : 'Se guarda en el disco de datos'}</small></div>
+        </div>
+        <p class="form-hint">Crear la swap usa un contenedor auxiliar privilegiado temporal para ejecutar <code>swapon</code> en el host. El archivo ocupa disco (mejor SSD que HDD) y puede desgastarlo; si se empieza a usar, el panel muestra un aviso rojo y envía una notificación persistente a Home Assistant.</p>
+        ${!swapFile.exists ? `
+          <form class="swap-form-row" data-form="swap-create-form" autocomplete="off">
+            <div class="swap-size-field">
+              <label class="form-label" for="swap-size-input">Tamaño de la swap (GB)</label>
+              <input class="input" id="swap-size-input" type="number" min="${swapMinGb}" max="${swapMaxGb}" step="0.5" value="2" />
+            </div>
+            <button type="submit" class="btn btn-primary">${icon('plus')} Crear y activar swap</button>
+            <span class="form-hint">Entre ${swapMinGb} y ${swapMaxGb} GB · se reserva 1 GB libre en disco</span>
+          </form>` : `
+          <div class="swap-actions">
+            ${swapFile.active
+              ? `<button type="button" class="btn btn-ghost" data-action="swap-deactivate">${icon('power')} Desactivar swap</button>`
+              : `<button type="button" class="btn btn-primary" data-action="swap-activate">${icon('zap')} Activar swap</button>`}
+            <button type="button" class="btn btn-ghost swap-delete-btn" data-action="swap-delete">${icon('trash')} Eliminar archivo de swap</button>
+          </div>`}
       </section>
 
       <div class="section-heading">
@@ -2892,7 +2966,12 @@
     }
 
     const bannerRoot = $('#ram-banner-root');
-    if (bannerRoot) bannerRoot.innerHTML = renderSoftBanner(s) + renderRamBanner(s);
+    if (bannerRoot) bannerRoot.innerHTML = renderSoftBanner(s) + renderRamBanner(s) + renderSwapBanner(s);
+    const swapInUse = Boolean(s.swap && s.swap.alert && s.swap.alert.active);
+    if (swapInUse && !ui.swapAlertActive) {
+      showToast(`Swap en uso: el rendimiento puede bajar (${formatGb(s.swap.alert.usedGb)} de ${formatGb(s.swap.alert.totalGb)}).`, 'error');
+    }
+    ui.swapAlertActive = swapInUse;
 
     const instBadge = $('#nav-instances-badge');
     if (instBadge) {
@@ -3059,6 +3138,15 @@
       setAll('[data-live="ram-usable-pct"]', totalRam && usableRam !== null ? `${usablePct}%` : '—');
       $$('[data-live="ram-used-bar"]').forEach((el) => { el.style.width = `${usedPct}%`; });
       $$('[data-live="ram-usable-bar"]').forEach((el) => { el.style.width = `${usablePct}%`; });
+    }
+
+    if (s.swap) {
+      const sw = s.swap;
+      const swTotal = sw.totalGb === null || sw.totalGb === undefined ? null : Number(sw.totalGb);
+      setAll('[data-live="swap-total"]', formatGb(swTotal));
+      setAll('[data-live="swap-used"]', formatGb(sw.usedGb));
+      setAll('[data-live="swap-free"]', formatGb(sw.freeGb));
+      setAll('[data-live="swap-pct"]', swTotal && swTotal > 0 ? `${Number(sw.usedPct || 0).toFixed(1)} %` : '—');
     }
 
     if (s.instances && Array.isArray(s.instances.items)) {
@@ -4340,6 +4428,66 @@
     }
   }
 
+  function submitSwapCreateForm(form) {
+    if (!ui.state || actionLock) return;
+    const input = form.querySelector('#swap-size-input');
+    if (!input) return;
+    const value = Number(input.value);
+    const swap = ui.state.swap || {};
+    const limits = swap.limits || {};
+    const minGb = Number(limits.minGb) || 0.5;
+    const maxGb = Number(limits.maxGb) || 16;
+    if (!Number.isFinite(value) || value < minGb || value > maxGb) {
+      showToast(`El tamaño de swap debe estar entre ${minGb} y ${maxGb} GB.`, 'error');
+      input.focus();
+      return;
+    }
+    const rounded = Math.round(value * 2) / 2;
+    openConfirm({
+      tone: 'warn',
+      iconName: 'hard-drive',
+      title: `¿Crear una swap de ${rounded} GB?`,
+      message: `Se creará un archivo de swap de <strong>${rounded} GB</strong> en el disco de datos y se activará en el host mediante un contenedor auxiliar privilegiado temporal. La swap usa disco y <strong>puede bajar el rendimiento</strong> cuando el sistema empieza a usarla; el panel te avisará en cuanto se use.`,
+      confirmText: 'Crear y activar swap',
+      cancelText: 'Cancelar',
+      onConfirm: async () => {
+        await performAction(() => api.createSwap(rounded), `Swap de ${rounded} GB creada y activada`);
+      },
+    });
+  }
+
+  function confirmDeactivateSwap() {
+    if (!ui.state || actionLock) return;
+    openConfirm({
+      tone: 'warn',
+      iconName: 'power',
+      title: '¿Desactivar la swap?',
+      message: 'Se ejecutará <code>swapoff</code> y los datos que estén en swap volverán a la RAM. Si no hay RAM libre suficiente, la desactivación puede fallar. El archivo de swap se conserva.',
+      confirmText: 'Desactivar swap',
+      cancelText: 'Cancelar',
+      onConfirm: async () => {
+        await performAction(() => api.deactivateSwap(), 'Swap desactivada');
+      },
+    });
+  }
+
+  function confirmDeleteSwap() {
+    if (!ui.state || actionLock) return;
+    const swap = ui.state.swap || {};
+    const file = swap.file || {};
+    openConfirm({
+      tone: 'danger',
+      iconName: 'trash',
+      title: '¿Eliminar el archivo de swap?',
+      message: `${file.active ? 'Se desactivará la swap y se ' : 'Se '}borrará <code>${escapeHtml(String(swap.path || 'bloque-central/swap/swapfile'))}</code> del disco. Podrás crear otra cuando quieras.`,
+      confirmText: 'Eliminar swap',
+      cancelText: 'Cancelar',
+      onConfirm: async () => {
+        await performAction(() => api.deleteSwap(), 'Archivo de swap eliminado');
+      },
+    });
+  }
+
   /* ------------------------------------------------------------------------
      Acciones: multiinstancia + watchdog
      ------------------------------------------------------------------------ */
@@ -4945,6 +5093,15 @@
       case 'dismiss-last-error':
         performAction(() => api.dismissLastError(), null);
         break;
+      case 'swap-activate':
+        performAction(() => api.activateSwap(), 'Swap activada');
+        break;
+      case 'swap-deactivate':
+        confirmDeactivateSwap();
+        break;
+      case 'swap-delete':
+        confirmDeleteSwap();
+        break;
       case 'datapack-delete':
         confirmDatapackDelete(target.dataset.worldId, target.dataset.name);
         break;
@@ -5054,6 +5211,9 @@
         break;
       case 'primary-memory-form':
         submitPrimaryMemoryForm(form);
+        break;
+      case 'swap-create-form':
+        submitSwapCreateForm(form);
         break;
       default:
         break;

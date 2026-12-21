@@ -40,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.17.1"
+APP_VERSION = "0.18.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -86,6 +86,16 @@ SOFT_MAX_DELAY_SECONDS = 300.0
 SOFT_TRANSFER_VERIFY_TIMEOUT = 12.0
 TRANSFER_PREFLIGHT_ENABLED = True
 TRANSFER_PREFLIGHT_TIMEOUT = 4.0
+# --- Memoria swap ---
+SWAP_STATE_FILENAME = "swap.json"
+SWAP_SUBDIR = "swap"
+SWAP_FILE_NAME = "swapfile"
+SWAP_HELPER_CONTAINER = "bc-swap-helper"
+SWAP_MIN_GB = 0.5
+SWAP_MAX_GB = 16.0
+SWAP_ALERT_USED_GB = 0.10
+SWAP_ALERT_CLEAR_GB = 0.05
+SWAP_MIN_FREE_MARGIN_GB = 1.0
 DATAPACK_MAX_BYTES = 30 * 1024 * 1024
 DATAPACK_MAX_BODY_BYTES = 42 * 1024 * 1024
 DATAPACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}\.zip$", re.I)
@@ -2093,6 +2103,9 @@ class MinecraftBridge:
         self._addon_image_ref = None
         self._last_health_check = None
         self._last_error = None
+        self._swap_lock = threading.RLock()
+        self._swap_meta = self._default_swap_meta()
+        self._swap_alert = None
         self._global_datapacks_manifest: list[str] = []
         self._datapacks_lock = threading.RLock()
         # Resource pack del servidor
@@ -2185,6 +2198,10 @@ class MinecraftBridge:
             self._load_resourcepack_meta()
         except Exception as exc:
             print(f"[bloque-central] Aviso leyendo resource pack: {exc}", flush=True)
+        try:
+            self._load_swap_meta()
+        except Exception as exc:
+            print(f"[bloque-central] Aviso leyendo configuración de swap: {exc}", flush=True)
 
     # ----------------------------- estado ---------------------------------
     def _compose_state_locked(self) -> dict:
@@ -2223,6 +2240,7 @@ class MinecraftBridge:
             "soft": copy.deepcopy(self._soft_state),
             "healthCheck": copy.deepcopy(self._last_health_check),
             "ram": copy.deepcopy(self._ram_state),
+            "swap": self.swap_state(),
             "watchdog": self._compose_watchdog_state_locked(),
             "logs": [dict(item) for item in logs],
             "meta": meta,
@@ -4025,6 +4043,421 @@ class MinecraftBridge:
             "publicUrl": public_url,
         }
 
+    # ----------------------------- memoria swap ---------------------------
+    def _default_swap_meta(self) -> dict:
+        return {
+            "version": 1,
+            "enabled": False,
+            "sizeGb": 0.0,
+            "createdAt": None,
+            "updatedAt": None,
+            "lastActivatedAt": None,
+            "lastDeactivatedAt": None,
+        }
+
+    def _swap_meta_path(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, SWAP_STATE_FILENAME)
+
+    def _swap_dir(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, SWAP_SUBDIR)
+
+    def _swap_file_path(self) -> str:
+        return os.path.join(self._swap_dir(), SWAP_FILE_NAME)
+
+    def _swap_host_dir(self) -> str:
+        primary_host = self._primary_host_data_dir
+        if primary_host:
+            return os.path.join(os.path.normpath(primary_host), WORLDS_STATE_SUBDIR, SWAP_SUBDIR).replace("\\", "/")
+        addon_path = self._swap_dir()
+        if addon_path.startswith("/share/"):
+            return "/mnt/data/supervisor/share/" + addon_path[len("/share/"):]
+        return addon_path
+
+    def _load_swap_meta(self) -> None:
+        meta = self._default_swap_meta()
+        raw = None
+        try:
+            with open(self._swap_meta_path(), "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            meta["enabled"] = bool(raw.get("enabled"))
+            try:
+                meta["sizeGb"] = max(0.0, min(SWAP_MAX_GB, float(raw.get("sizeGb") or 0.0)))
+            except (TypeError, ValueError):
+                meta["sizeGb"] = 0.0
+            for key in ("createdAt", "updatedAt", "lastActivatedAt", "lastDeactivatedAt"):
+                val = raw.get(key)
+                if isinstance(val, str) and val.strip():
+                    meta[key] = val.strip()
+        with self._swap_lock:
+            self._swap_meta = meta
+
+    def _persist_swap_meta(self) -> None:
+        with self._swap_lock:
+            payload = copy.deepcopy(self._swap_meta)
+        path = self._swap_meta_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise ActionError(f"No se pudo guardar la configuración de swap: {exc}", 500) from exc
+
+    def _read_proc_swaps(self) -> list[dict]:
+        entries: list[dict] = []
+        try:
+            with open("/proc/swaps", "r", encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()[1:]
+        except OSError:
+            return entries
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            try:
+                size_kb = int(parts[2])
+                used_kb = int(parts[3])
+            except ValueError:
+                size_kb = used_kb = 0
+            entries.append({"filename": parts[0], "type": parts[1], "sizeKb": size_kb, "usedKb": used_kb})
+        return entries
+
+    def _swap_file_active(self) -> bool:
+        entries = self._read_proc_swaps()
+        if entries:
+            for entry in entries:
+                filename = str(entry.get("filename") or "").replace("\\", "/").rstrip("/")
+                if filename == SWAP_FILE_NAME or filename.endswith("/" + SWAP_FILE_NAME):
+                    return True
+            return False
+        # Sin /proc/swaps disponible (p. ej. fuera de Linux): usar el estado guardado.
+        with self._swap_lock:
+            return bool(self._swap_meta.get("enabled")) and os.path.isfile(self._swap_file_path())
+
+    def _swap_file_info(self) -> dict:
+        path = self._swap_file_path()
+        exists = os.path.isfile(path)
+        size_bytes = 0
+        if exists:
+            try:
+                size_bytes = os.path.getsize(path)
+            except OSError:
+                size_bytes = 0
+        return {
+            "exists": exists,
+            "sizeBytes": size_bytes,
+            "sizeGb": round(size_bytes / (1024 ** 3), 2) if size_bytes else 0.0,
+        }
+
+    def _run_swap_helper(self, script: str, timeout: float = 120.0) -> tuple[bool, str]:
+        """Ejecuta un script en un contenedor auxiliar privilegiado con la carpeta de swap montada en /swap."""
+        host_dir = self._swap_host_dir()
+        image_ref = self._detect_addon_image() or "python:3.12-alpine"
+        name = SWAP_HELPER_CONTAINER
+        body = {
+            "Image": image_ref,
+            "Cmd": ["sh", "-c", script],
+            "Labels": {"bloque-central.managed": "true", "bloque-central.role": "swap-helper"},
+            "HostConfig": {
+                "Binds": [f"{host_dir}:/swap:rw"],
+                "NetworkMode": "none",
+                "Privileged": True,
+                "Memory": 32 * 1024 * 1024,
+                "MemorySwap": 32 * 1024 * 1024,
+                "RestartPolicy": {"Name": "no"},
+            },
+        }
+        try:
+            self.docker.remove(name, force=True)
+        except DockerError:
+            pass
+        try:
+            self.docker.create_container(name, body)
+            self.docker.start(name)
+        except DockerError as exc:
+            try:
+                self.docker.remove(name, force=True)
+            except DockerError:
+                pass
+            raise ActionError(f"No se pudo iniciar el contenedor auxiliar de swap: {exc}", 502) from exc
+        finished = self._wait_named_container_running(name, False, timeout)
+        exit_code = None
+        try:
+            inspect = self.docker.inspect(name)
+            exit_code = (inspect.get("State") or {}).get("ExitCode")
+        except DockerError:
+            pass
+        output = ""
+        try:
+            output = self.docker.logs(name, tail=60) or ""
+        except DockerError:
+            output = ""
+        try:
+            self.docker.remove(name, force=True)
+        except DockerError:
+            pass
+        ok = bool(finished and exit_code in (0, None))
+        text = output.strip()
+        return ok, text or ("" if ok else f"código de salida {exit_code}")
+
+    def swap_state(self) -> dict:
+        with self._state_lock:
+            ram = copy.deepcopy(self._ram_state)
+            alert = copy.deepcopy(self._swap_alert)
+        with self._swap_lock:
+            meta = copy.deepcopy(self._swap_meta)
+        total = float(ram.get("swapTotalGb") or 0.0)
+        free = float(ram.get("swapFreeGb") or 0.0) if total > 0 else 0.0
+        used = round(max(0.0, total - free), 2) if total > 0 else 0.0
+        used_pct = round((used / total) * 100.0, 1) if total > 0 else 0.0
+        info = self._swap_file_info()
+        active = self._swap_file_active() if info["exists"] else False
+        size_gb = info["sizeGb"]
+        if info["exists"] and not size_gb and meta.get("sizeGb"):
+            size_gb = round(float(meta.get("sizeGb") or 0.0), 2)
+        return {
+            "totalGb": round(total, 2),
+            "usedGb": used,
+            "freeGb": round(free, 2),
+            "usedPct": used_pct,
+            "inUse": bool(alert and alert.get("active")),
+            "alert": alert,
+            "file": {
+                "exists": info["exists"],
+                "sizeGb": size_gb,
+                "active": active,
+                "enabled": bool(meta.get("enabled")),
+            },
+            "settings": {"sizeGb": round(float(meta.get("sizeGb") or 0.0), 2)},
+            "limits": {"minGb": SWAP_MIN_GB, "maxGb": SWAP_MAX_GB, "alertUsedGb": SWAP_ALERT_USED_GB},
+            "path": f"{WORLDS_STATE_SUBDIR}/{SWAP_SUBDIR}/{SWAP_FILE_NAME}",
+            "createdAt": meta.get("createdAt"),
+            "updatedAt": meta.get("updatedAt"),
+        }
+
+    def create_swap(self, raw_size_gb) -> dict:
+        try:
+            size = round(float(raw_size_gb) * 2.0) / 2.0
+        except (TypeError, ValueError):
+            raise ActionError("Tamaño de swap inválido.", 400)
+        if not (SWAP_MIN_GB <= size <= SWAP_MAX_GB):
+            raise ActionError(
+                f"El tamaño de swap debe estar entre {SWAP_MIN_GB:g} y {SWAP_MAX_GB:g} GB.",
+                400,
+            )
+        with self._swap_lock:
+            swap_path = self._swap_file_path()
+            if os.path.isfile(swap_path):
+                raise ActionError(
+                    "Ya existe un archivo de swap. Actívalo, desactívalo o elimínalo antes de crear otro.",
+                    409,
+                )
+            swap_dir = self._swap_dir()
+            try:
+                os.makedirs(swap_dir, exist_ok=True)
+                free_gb = shutil.disk_usage(swap_dir).free / (1024 ** 3)
+            except OSError as exc:
+                raise ActionError(f"No se pudo preparar la carpeta de swap: {exc}", 500) from exc
+            if free_gb < size + SWAP_MIN_FREE_MARGIN_GB:
+                raise ActionError(
+                    f"No hay espacio suficiente en disco para una swap de {size:g} GB "
+                    f"(libre: {free_gb:.1f} GB; se reserva {SWAP_MIN_FREE_MARGIN_GB:g} GB de margen).",
+                    409,
+                )
+            count_mb = int(round(size * 1024))
+            script = (
+                "set -e; "
+                f"if fallocate -l {count_mb}M /swap/{SWAP_FILE_NAME} 2>/dev/null; then :; "
+                f"else dd if=/dev/zero of=/swap/{SWAP_FILE_NAME} bs=1M count={count_mb} status=none; fi; "
+                f"chmod 600 /swap/{SWAP_FILE_NAME}; "
+                f"mkswap /swap/{SWAP_FILE_NAME} >/dev/null; "
+                f"swapon /swap/{SWAP_FILE_NAME}; "
+                "echo SWAP_OK"
+            )
+            ok, output = self._run_swap_helper(script, timeout=max(60.0, size * 25.0))
+            if not ok:
+                try:
+                    if os.path.isfile(swap_path):
+                        os.remove(swap_path)
+                except OSError:
+                    pass
+                raise ActionError(
+                    f"No se pudo crear/activar la swap ({output or 'error desconocido'}). "
+                    "Comprueba que el sistema permita swapon y que el disco de datos sea compatible (por ejemplo ext4).",
+                    502,
+                )
+            now = utc_now_iso()
+            self._swap_meta = {
+                **self._default_swap_meta(),
+                "enabled": True,
+                "sizeGb": size,
+                "createdAt": now,
+                "updatedAt": now,
+                "lastActivatedAt": now,
+            }
+            self._persist_swap_meta()
+        self._add_action_log(
+            "warn",
+            f"Swap creada y activada: {size:g} GB en {WORLDS_STATE_SUBDIR}/{SWAP_SUBDIR}/{SWAP_FILE_NAME}. "
+            "El rendimiento puede bajar si el sistema empieza a usarla.",
+        )
+        self.refresh_ram_state()
+        return {"swap": self.swap_state()}
+
+    def activate_swap(self) -> dict:
+        with self._swap_lock:
+            if not os.path.isfile(self._swap_file_path()):
+                raise ActionError("No hay ningún archivo de swap creado.", 404)
+            if not self._swap_file_active():
+                script = f"set -e; swapon /swap/{SWAP_FILE_NAME}; echo SWAP_OK"
+                ok, output = self._run_swap_helper(script, timeout=30.0)
+                if not ok:
+                    raise ActionError(f"No se pudo activar la swap ({output or 'error desconocido'}).", 502)
+                now = utc_now_iso()
+                self._swap_meta.update({"enabled": True, "updatedAt": now, "lastActivatedAt": now})
+                self._persist_swap_meta()
+        self._add_action_log("warn", "Swap activada.")
+        self.refresh_ram_state()
+        return {"swap": self.swap_state()}
+
+    def deactivate_swap(self) -> dict:
+        with self._swap_lock:
+            if not self._swap_file_active():
+                raise ActionError("La swap ya está desactivada.", 409)
+            script = f"set -e; swapoff /swap/{SWAP_FILE_NAME}; echo SWAP_OK"
+            ok, output = self._run_swap_helper(script, timeout=90.0)
+            if not ok:
+                raise ActionError(
+                    f"No se pudo desactivar la swap ({output or 'error desconocido'}). "
+                    "Puede que no haya RAM libre suficiente para traer de vuelta los datos; libera memoria e inténtalo de nuevo.",
+                    502,
+                )
+            now = utc_now_iso()
+            self._swap_meta.update({"enabled": False, "updatedAt": now, "lastDeactivatedAt": now})
+            self._persist_swap_meta()
+        self._add_action_log("info", "Swap desactivada (el archivo se conserva).")
+        self.refresh_ram_state()
+        return {"swap": self.swap_state()}
+
+    def delete_swap(self) -> dict:
+        with self._swap_lock:
+            path = self._swap_file_path()
+            if self._swap_file_active():
+                script = f"set -e; swapoff /swap/{SWAP_FILE_NAME}; echo SWAP_OK"
+                ok, output = self._run_swap_helper(script, timeout=90.0)
+                if not ok:
+                    raise ActionError(
+                        f"No se pudo desactivar la swap antes de eliminarla ({output or 'error desconocido'}).",
+                        502,
+                    )
+            try:
+                if os.path.lexists(path):
+                    os.remove(path)
+            except OSError as exc:
+                raise ActionError(f"No se pudo eliminar el archivo de swap: {exc}", 500) from exc
+            now = utc_now_iso()
+            self._swap_meta = {**self._default_swap_meta(), "updatedAt": now, "lastDeactivatedAt": now}
+            self._persist_swap_meta()
+        self._add_action_log("info", "Archivo de swap eliminado.")
+        self.refresh_ram_state()
+        return {"swap": self.swap_state()}
+
+    def ensure_swap_on_start(self) -> dict:
+        with self._swap_lock:
+            meta = copy.deepcopy(self._swap_meta)
+        if not meta.get("enabled") or not os.path.isfile(self._swap_file_path()):
+            return {"ok": True, "skipped": True}
+        if self._swap_file_active():
+            return {"ok": True, "active": True}
+        try:
+            script = f"set -e; swapon /swap/{SWAP_FILE_NAME}; echo SWAP_OK"
+            ok, output = self._run_swap_helper(script, timeout=30.0)
+            if ok:
+                self._add_action_log("info", "Swap reactivada automáticamente al iniciar el add-on.")
+            else:
+                self._add_action_log("warn", f"No se pudo reactivar la swap al iniciar: {output}")
+            return {"ok": ok, "output": output}
+        except Exception as exc:
+            self._add_action_log("warn", f"No se pudo reactivar la swap al iniciar: {exc}")
+            return {"ok": False, "error": str(exc)}
+
+    def _notify_swap_ha(self, in_use: bool, message: str) -> None:
+        token = str(os.environ.get("SUPERVISOR_TOKEN") or "").strip()
+        if not token:
+            return
+
+        def worker():
+            base = "http://supervisor/core/api/services/persistent_notification"
+            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            try:
+                if in_use:
+                    payload = {
+                        "title": "Bloque Central: swap en uso",
+                        "message": message,
+                        "notification_id": "bloque_central_swap",
+                    }
+                    req = urllib.request.Request(
+                        base + "/create",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                else:
+                    payload = {"notification_id": "bloque_central_swap"}
+                    req = urllib.request.Request(
+                        base + "/dismiss",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    resp.read()
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, name="swap-notify", daemon=True).start()
+
+    def _update_swap_alert(self, ram_state: dict) -> None:
+        total = float(ram_state.get("swapTotalGb") or 0.0)
+        free = float(ram_state.get("swapFreeGb") or 0.0) if total > 0 else 0.0
+        used = round(max(0.0, total - free), 2) if total > 0 else 0.0
+        used_pct = round((used / total) * 100.0, 1) if total > 0 else 0.0
+        with self._state_lock:
+            previous = copy.deepcopy(self._swap_alert)
+        was_active = bool(previous and previous.get("active"))
+        if not was_active and total > 0 and used >= SWAP_ALERT_USED_GB:
+            message = (
+                f"El sistema está usando swap: {used:.2f} GB de {total:.2f} GB ({used_pct:.1f} %). "
+                "Usar swap baja el rendimiento del servidor y de Home Assistant; libera RAM o reduce instancias."
+            )
+            alert = {
+                "active": True,
+                "level": "warning",
+                "title": "Swap en uso",
+                "message": message,
+                "usedGb": used,
+                "totalGb": total,
+                "usedPct": used_pct,
+                "at": utc_now_iso(),
+            }
+            with self._state_lock:
+                self._swap_alert = alert
+            self._add_action_log("warn", message)
+            self._notify_swap_ha(True, message)
+        elif was_active and (total <= 0 or used < SWAP_ALERT_CLEAR_GB):
+            with self._state_lock:
+                self._swap_alert = None
+            self._add_action_log("info", "La swap ha dejado de usarse; el rendimiento vuelve a la normalidad.")
+            self._notify_swap_ha(False, "La swap ha dejado de usarse; el rendimiento vuelve a la normalidad.")
+        elif was_active:
+            with self._state_lock:
+                if self._swap_alert:
+                    self._swap_alert.update({"usedGb": used, "totalGb": total, "usedPct": used_pct})
+
     def _compose_watchdog_state_locked(self) -> dict:
         return {
             "enabled": bool(self.watchdog_enabled),
@@ -4071,6 +4504,9 @@ class MinecraftBridge:
                 level = "warning"
             else:
                 level = "ok"
+        swap_total = float(raw.get("swapTotalGb") or 0.0)
+        swap_free = float(raw.get("swapFreeGb") or 0.0) if swap_total > 0 else 0.0
+        swap_used = round(max(0.0, swap_total - swap_free), 2) if swap_total > 0 else 0.0
         state = {
             "ok": bool(raw.get("ok")),
             "totalKnown": bool(raw.get("totalKnown")),
@@ -4078,9 +4514,10 @@ class MinecraftBridge:
             "totalGb": total,
             "availableGb": available,
             "usedGb": raw.get("usedGb"),
-            "swapTotalGb": raw.get("swapTotalGb"),
-            "swapFreeGb": raw.get("swapFreeGb"),
-            "swapUsedPct": raw.get("swapUsedPct"),
+            "swapTotalGb": round(swap_total, 2),
+            "swapFreeGb": round(swap_free, 2),
+            "swapUsedGb": swap_used,
+            "swapUsedPct": round((swap_used / swap_total * 100.0), 1) if swap_total > 0 else 0.0,
             "reserveHaGb": round(reserve, 2),
             "usableForMcGb": usable,
             "criticalThresholdGb": critical,
@@ -4098,6 +4535,7 @@ class MinecraftBridge:
         }
         with self._state_lock:
             self._ram_state = state
+        self._update_swap_alert(state)
         return state
 
     def _refresh_instances_runtime(self) -> None:
@@ -7776,6 +8214,10 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             "/api/instances/primary-memory": lambda p: self.bridge.set_primary_memory(p.get("memoryGb")),
             "/api/watchdog/dismiss": lambda p: self.bridge.dismiss_watchdog_alert(),
             "/api/error/dismiss": lambda p: self.bridge.dismiss_last_error(),
+            "/api/swap/create": lambda p: self.bridge.create_swap(p.get("sizeGb")),
+            "/api/swap/activate": lambda p: self.bridge.activate_swap(),
+            "/api/swap/deactivate": lambda p: self.bridge.deactivate_swap(),
+            "/api/swap/delete": lambda p: self.bridge.delete_swap(),
         }
         soft_routes = {
             "/api/soft/options": lambda p: self.bridge.soft_options(),
@@ -7931,6 +8373,7 @@ def main() -> None:
         bridge.refresh_state(force_files=True)
         bridge._refresh_instances_runtime()
         bridge._sync_global_datapacks()
+        bridge.ensure_swap_on_start()
     except Exception as exc:
         print(f"[bloque-central] Carga inicial con errores: {exc}", flush=True)
     bridge.start_background()

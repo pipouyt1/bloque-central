@@ -91,6 +91,18 @@
         applied: { url: '', sha1: '', required: false, hasPrompt: false, matches: true },
         limits: { maxBytes: 100 * 1024 * 1024, maxPrompt: 200, minecraftMaxBytes: 250 * 1024 * 1024 },
       };
+      this._swap = {
+        totalGb: 0,
+        usedGb: 0,
+        freeGb: 0,
+        usedPct: 0,
+        inUse: false,
+        alert: null,
+        file: { exists: false, sizeGb: 0, active: false, enabled: false },
+        settings: { sizeGb: 0 },
+        limits: { minGb: 0.5, maxGb: 16, alertUsedGb: 0.1 },
+        path: 'bloque-central/swap/swapfile',
+      };
 
       this.state = {
         server: {
@@ -272,6 +284,7 @@
         ],
         meta: { demo: true, softOp: null, lastError: null },
       };
+      this.state.swap = clone(this._swap);
     }
 
     /** Devuelve una copia del estado actual. */
@@ -1085,6 +1098,81 @@
       if (this.state.meta) this.state.meta.lastError = null;
       this._emit();
       return {};
+    }
+
+    _syncMockSwap() {
+      this.state.swap = clone(this._swap);
+    }
+
+    async createSwap(sizeGb) {
+      await delay(300);
+      const size = Math.round(Number(sizeGb) * 2) / 2;
+      if (!Number.isFinite(size) || size < 0.5 || size > 16) {
+        throw new Error('El tamaño de swap debe estar entre 0.5 y 16 GB.');
+      }
+      if (this._swap.file.exists) {
+        throw new Error('Ya existe un archivo de swap. Actívalo, desactívalo o elimínalo antes de crear otro.');
+      }
+      this._swap.totalGb = size;
+      this._swap.freeGb = size;
+      this._swap.usedGb = 0;
+      this._swap.usedPct = 0;
+      this._swap.inUse = false;
+      this._swap.alert = null;
+      this._swap.file = { exists: true, sizeGb: size, active: true, enabled: true };
+      this._swap.settings = { sizeGb: size };
+      this._log('warn', `Swap creada y activada: ${size} GB. El rendimiento puede bajar si el sistema empieza a usarla.`);
+      this._syncMockSwap();
+      this._emit();
+      return { swap: clone(this._swap) };
+    }
+
+    async activateSwap() {
+      await delay(200);
+      if (!this._swap.file.exists) throw new Error('No hay ningún archivo de swap creado.');
+      this._swap.file.active = true;
+      this._swap.file.enabled = true;
+      this._swap.totalGb = this._swap.file.sizeGb;
+      this._swap.freeGb = this._swap.totalGb;
+      this._swap.usedGb = 0;
+      this._swap.usedPct = 0;
+      this._log('warn', 'Swap activada.');
+      this._syncMockSwap();
+      this._emit();
+      return { swap: clone(this._swap) };
+    }
+
+    async deactivateSwap() {
+      await delay(200);
+      if (!this._swap.file.active) throw new Error('La swap ya está desactivada.');
+      this._swap.file.active = false;
+      this._swap.file.enabled = false;
+      this._swap.totalGb = 0;
+      this._swap.freeGb = 0;
+      this._swap.usedGb = 0;
+      this._swap.usedPct = 0;
+      this._swap.inUse = false;
+      this._swap.alert = null;
+      this._log('info', 'Swap desactivada (el archivo se conserva).');
+      this._syncMockSwap();
+      this._emit();
+      return { swap: clone(this._swap) };
+    }
+
+    async deleteSwap() {
+      await delay(200);
+      this._swap.totalGb = 0;
+      this._swap.freeGb = 0;
+      this._swap.usedGb = 0;
+      this._swap.usedPct = 0;
+      this._swap.inUse = false;
+      this._swap.alert = null;
+      this._swap.file = { exists: false, sizeGb: 0, active: false, enabled: false };
+      this._swap.settings = { sizeGb: 0 };
+      this._log('info', 'Archivo de swap eliminado.');
+      this._syncMockSwap();
+      this._emit();
+      return { swap: clone(this._swap) };
     }
 
     /* ----------------------------------------------------------------------

@@ -136,6 +136,11 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
 
+## Memoria swap con aviso de rendimiento
+
+- En **Instancias → Memoria swap** se puede crear una swap de 0,5–16 GB (`bloque-central/swap/swapfile`), activarla, desactivarla o eliminarla. El panel la activa en el host con un contenedor auxiliar privilegiado temporal (`bc-swap-helper`, se elimina al terminar) y la reactiva al iniciar el add-on si estaba activada.
+- Si el sistema empieza a usar la swap (≥ 0,10 GB) aparece un aviso rojo persistente en el panel, un toast y una notificación persistente en Home Assistant (`bloque_central_swap`). El aviso desaparece solo cuando el uso baja de 0,05 GB. La swap usa disco y baja el rendimiento cuando se usa; si `swapon` no está permitido en tu instalación, el panel muestra el error y borra el archivo a medias.
+
 ## Interfaz minimalista, RAM real y errores inmediatos
 
 - **Tema claro / oscuro**: botón sol/luna en la barra superior; la preferencia se guarda en el navegador y, si no hay ninguna, se sigue el tema del sistema. Estilo minimalista en todas las vistas.

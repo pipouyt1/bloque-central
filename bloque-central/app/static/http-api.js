@@ -294,6 +294,7 @@
       const instancePrimary = instances.primary || {};
       const instanceSettings = instances.settings || {};
       const ram = s.ram || {};
+      const swap = s.swap || {};
       const watchdog = s.watchdog || {};
       const panel = s.panel || {};
       const publicTunnel = panel.publicTunnel || null;
@@ -385,6 +386,11 @@
           ncpu: ram.ncpu === undefined ? null : ram.ncpu,
           mismatch: Boolean(ram.mismatch),
           error: ram.error || null,
+        },
+        swap: {
+          totalGb: swap.totalGb === undefined ? null : swap.totalGb,
+          alert: swap.alert ? `${swap.alert.active}|${swap.alert.at || ''}` : null,
+          file: swap.file ? `${swap.file.exists}|${swap.file.active}|${swap.file.sizeGb}` : null,
         },
         watchdog: {
           enabled: Boolean(watchdog.enabled),
@@ -679,6 +685,22 @@
 
     async dismissLastError() {
       return this._post('error/dismiss', {});
+    }
+
+    async createSwap(sizeGb) {
+      return this._post('swap/create', { sizeGb });
+    }
+
+    async activateSwap() {
+      return this._post('swap/activate', {});
+    }
+
+    async deactivateSwap() {
+      return this._post('swap/deactivate', {});
+    }
+
+    async deleteSwap() {
+      return this._post('swap/delete', {});
     }
 
     /* --------------------- apagado suave + barra de jefe ----------------- */
