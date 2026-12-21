@@ -1,5 +1,5 @@
 name: "Bloque Central (Minecraft)"
-version: "0.17.0"
+version: "0.17.1"
 slug: "bloque_central"
 description: "Panel HTML para ver y controlar tu servidor de Minecraft (RCON + Docker)."
 url: "https://github.com/pipouyt1/bloque-central/tree/main/bloque-central"

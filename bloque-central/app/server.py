@@ -40,7 +40,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.17.0"
+APP_VERSION = "0.17.1"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -84,6 +84,8 @@ MAINTENANCE_DEFAULT_MESSAGE2 = "§7Entra y te llevamos al mundo de espera"
 MAINTENANCE_DEFAULT_OFFLINE = "§cEl mundo de espera no está disponible ahora mismo.\n§7Inténtalo de nuevo en unos segundos."
 SOFT_MAX_DELAY_SECONDS = 300.0
 SOFT_TRANSFER_VERIFY_TIMEOUT = 12.0
+TRANSFER_PREFLIGHT_ENABLED = True
+TRANSFER_PREFLIGHT_TIMEOUT = 4.0
 DATAPACK_MAX_BYTES = 30 * 1024 * 1024
 DATAPACK_MAX_BODY_BYTES = 42 * 1024 * 1024
 DATAPACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,80}\.zip$", re.I)
@@ -5971,6 +5973,30 @@ class MinecraftBridge:
             return None
         return list(parsed[2])
 
+    def _preflight_transfer_target(self, host: str, port, label: str) -> None:
+        """Comprueba que el mundo de espera acepta conexiones TCP antes de transferir a nadie."""
+        if not TRANSFER_PREFLIGHT_ENABLED:
+            return
+        target_host = str(host or "").strip()
+        try:
+            target_port = int(port)
+        except (TypeError, ValueError):
+            target_port = 0
+        if not target_host or target_port <= 0:
+            raise RuntimeError(
+                f"La dirección del mundo de espera «{label}» no es válida ({host}:{port}). "
+                "El servidor principal no se ha tocado."
+            )
+        try:
+            with socket.create_connection((target_host, target_port), timeout=TRANSFER_PREFLIGHT_TIMEOUT):
+                return
+        except OSError as exc:
+            raise RuntimeError(
+                f"No se pudo conectar con el mundo de espera «{label}» en {target_host}:{target_port} ({exc}). "
+                "El servidor principal no se ha tocado. Revisa que exista un túnel Minecraft Java de playit.gg "
+                "apuntando al puerto local de la instancia, o escribe su dominio público y puerto 25565 en «Host de destino»."
+            ) from exc
+
     def _verify_transfer_arrival(self, target_container: str, expected_names, timeout: float | None = None) -> dict:
         """Comprueba por RCON que los jugadores transferidos llegaron de verdad al destino."""
         wait_seconds = SOFT_TRANSFER_VERIFY_TIMEOUT if timeout is None else float(timeout)
@@ -6161,6 +6187,14 @@ class MinecraftBridge:
             else:
                 target = fallback_target
             primary_target = self._target_from_tunnel_for_port(primary_port) or self._target_from_lan(primary_port)
+            if target.get("source") == "lan" and primary_target.get("source") == "playit":
+                raise ActionError(
+                    f"No hay ningún túnel de playit activo para el mundo de espera «{label}» (puerto local {defn['port']}). "
+                    "El servidor principal sí es público, así que los jugadores remotos no podrían entrar al mundo de espera usando la dirección LAN. "
+                    f"Crea en playit.gg un túnel Minecraft Java apuntando a 127.0.0.1:{defn['port']} y espera a que aparezca, "
+                    "o escribe el dominio público y el puerto 25565 en «Host de destino».",
+                    409,
+                )
             old_policy = self._get_restart_policy() or "unless-stopped"
             update_payload = {}
             if maintenance_message1 is not None:
@@ -6217,7 +6251,8 @@ class MinecraftBridge:
                 self._refresh_instances_runtime()
                 self._add_action_log("info", f"Instancia destino «{label}» iniciada y lista para recibir jugadores.")
 
-            # Paso 1: anuncio en barra de jefe en el servidor principal.
+            # Paso 1: comprobar que el mundo de espera acepta conexiones antes de avisar o transferir.
+            self._preflight_transfer_target(target["host"], int(target["port"]), label)
             step = 1
             self._set_soft_step(step, "Mostrando el anuncio en la barra de jefe…")
             self._show_bossbar(self.container, text, color)
@@ -6705,6 +6740,14 @@ class MinecraftBridge:
             else:
                 target = fallback_target
             primary_target = self._target_from_tunnel_for_port(primary_port) or self._target_from_lan(primary_port)
+            if target.get("source") == "lan" and primary_target.get("source") == "playit":
+                raise ActionError(
+                    f"No hay ningún túnel de playit activo para el mundo de espera «{label}» (puerto local {defn['port']}). "
+                    "El servidor principal sí es público, así que los jugadores remotos no podrían entrar al mundo de espera usando la dirección LAN. "
+                    f"Crea en playit.gg un túnel Minecraft Java apuntando a 127.0.0.1:{defn['port']} y espera a que aparezca, "
+                    "o escribe el dominio público y el puerto 25565 en «Host de destino».",
+                    409,
+                )
             old_policy = self._get_restart_policy() or "unless-stopped"
             with self._state_lock:
                 maintenance_prefs = copy.deepcopy(self._maintenance_prefs)
@@ -6747,7 +6790,8 @@ class MinecraftBridge:
                 self._refresh_instances_runtime()
                 self._add_action_log("info", f"Instancia destino «{label}» iniciada y lista para recibir jugadores.")
 
-            # Paso 1: barra de jefe, cuenta atrás y transferencia al mundo de espera.
+            # Paso 1: comprobar que el mundo de espera acepta conexiones, avisar y transferir.
+            self._preflight_transfer_target(target["host"], int(target["port"]), label)
             step = 1
             self._set_soft_step(step, f"Avisando y transfiriendo jugadores a «{label}»…")
             self._show_bossbar(self.container, text, color)
