@@ -140,6 +140,48 @@ def _extract_zip_safely(zip_path: str, dest_dir: str) -> None:
                 shutil.copyfileobj(src, dst, 256 * 1024)
 
 
+MC_CHAT_COLORS = {
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold",
+    "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white",
+}
+
+
+def normalize_chat_color(value, default: str = "white") -> str:
+    text = str(value if value is not None else "").strip().lower()
+    if not text:
+        return default
+    if text in MC_CHAT_COLORS:
+        return text
+    if re.match(r"^#[0-9a-f]{6}$", text):
+        return text
+    raise _action_error(
+        "Color inválido. Usa un color de Minecraft (gold, yellow, aqua, green, red, white, gray, blue…) o #RRGGBB.",
+        400,
+    )
+
+
+def build_tellraw_command(
+    prefix,
+    message,
+    prefix_color: str = "gold",
+    text_color: str = "white",
+    target: str = "@a",
+    bold_prefix: bool = True,
+) -> str:
+    """Construye un comando tellraw sin el prefijo [Rcon] que añade /say vía RCON."""
+    clean_prefix = re.sub(r"[\r\n]+", " ", str(prefix if prefix is not None else "")).strip()
+    clean_message = re.sub(r"[\r\n]+", " ", str(message if message is not None else "")).strip()
+    parts = []
+    if clean_prefix:
+        component = {"text": clean_prefix + " ", "color": normalize_chat_color(prefix_color, "gold")}
+        if bold_prefix:
+            component["bold"] = True
+        parts.append(component)
+    parts.append({"text": clean_message, "color": normalize_chat_color(text_color, "white")})
+    payload = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    return f"tellraw {target} {payload}"
+
+
 BUILTIN_DEPENDENCIES = {
     "minecraft", "java", "forge", "neoforge", "fabricloader", "fabric", "quilt_loader",
     "quilt", "paper", "spigot", "bukkit", "purpur", "server", "bootstrap", "fml",
@@ -1412,7 +1454,7 @@ class ExtrasManager:
         elif task_type == "announce":
             message = str(task.get("message") or "").strip()
             if message:
-                self.bridge._rcon_safe(f"say {message}")
+                self.bridge._rcon_safe(self.build_announce_command(message))
                 self.bridge._add_action_log("info", f"Anuncio programado enviado: {message}")
         elif task_type == "cleanup":
             if self.bridge._rcon_safe("save-all") is not None:
@@ -3144,6 +3186,9 @@ class ExtrasManager:
             "vacationMode": False,
             "vacationMessage": "El servidor está de vacaciones. Volvemos pronto.",
             "vacationSince": None,
+            "chatPrefix": "[Servidor]",
+            "chatPrefixColor": "gold",
+            "chatTextColor": "white",
         }
 
     def _load_integrations(self) -> dict:
@@ -3203,6 +3248,11 @@ class ExtrasManager:
         if "vacationMessage" in payload:
             message = " ".join(str(payload.get("vacationMessage") or "").split())[:200]
             settings["vacationMessage"] = message or "El servidor está de vacaciones. Volvemos pronto."
+        if "chatPrefix" in payload:
+            settings["chatPrefix"] = re.sub(r"[\r\n]+", " ", str(payload.get("chatPrefix") or "")).strip()[:40]
+        for key, default in (("chatPrefixColor", "gold"), ("chatTextColor", "white")):
+            if key in payload:
+                settings[key] = normalize_chat_color(payload.get(key), default)
         if "idleStopMinutes" in payload:
             try:
                 minutes = int(payload.get("idleStopMinutes") or 30)
@@ -3227,6 +3277,27 @@ class ExtrasManager:
         data["haTokenPresent"] = bool(str(os.environ.get("SUPERVISOR_TOKEN") or "").strip())
         data["chatBridgePath"] = "/api/bridge/chat"
         return data
+
+    def chat_format(self) -> dict:
+        with self._lock:
+            prefix = str(self._settings.get("chatPrefix") if self._settings.get("chatPrefix") is not None else "[Servidor]")
+            try:
+                prefix_color = normalize_chat_color(self._settings.get("chatPrefixColor"), "gold")
+            except Exception:
+                prefix_color = "gold"
+            try:
+                text_color = normalize_chat_color(self._settings.get("chatTextColor"), "white")
+            except Exception:
+                text_color = "white"
+        return {"prefix": prefix, "prefixColor": prefix_color, "textColor": text_color}
+
+    def build_announce_command(self, message) -> str:
+        fmt = self.chat_format()
+        return build_tellraw_command(fmt["prefix"], message, fmt["prefixColor"], fmt["textColor"])
+
+    def build_bridge_command(self, name, message, color: str = "aqua") -> str:
+        prefix = f"[{name}]"
+        return build_tellraw_command(prefix, message, color, "white")
 
     def _post_json(self, url: str, payload: dict, headers: dict | None = None, timeout: float = 5.0) -> None:
         hdrs = {"Content-Type": "application/json", "User-Agent": "bloque-central/panel"}
@@ -3411,7 +3482,8 @@ class ExtrasManager:
         raw_name = str(author.get("global_name") or author.get("username") or "Discord")
         name = re.sub(r"[^A-Za-z0-9_. -]", "", raw_name)[:24] or "Discord"
         message = content[:200]
-        output = self.bridge._rcon_safe(f"say [Discord] {name}: {message}")
+        command = build_tellraw_command(f"[Discord] {name}:", message, "blue", "white")
+        output = self.bridge._rcon_safe(command)
         if output is None:
             return False
         with self._lock:
@@ -3556,7 +3628,7 @@ class ExtrasManager:
                     continue
                 author = str((message.get("from") or {}).get("username") or (message.get("from") or {}).get("first_name") or "Telegram")
                 safe = re.sub(r"[\r\n]+", " ", text)[:200]
-                self.bridge._rcon_safe(f"say [Telegram] {author}: {safe}")
+                self.bridge._rcon_safe(build_tellraw_command(f"[Telegram] {author}:", safe, "blue", "white"))
                 self.audit("telegram", "chat.inbound", safe)
             except Exception:
                 continue
@@ -3572,7 +3644,7 @@ class ExtrasManager:
         message = re.sub(r"[\r\n]+", " ", str(payload.get("message") or "")).strip()[:200]
         if not message:
             raise _action_error("Mensaje vacío.", 400)
-        output = self.bridge._rcon_safe(f"say [{name}] {message}")
+        output = self.bridge._rcon_safe(self.build_bridge_command(name, message))
         if output is None:
             raise _action_error("El servidor no está en línea.", 409)
         self.audit(name, "chat.inbound", message)

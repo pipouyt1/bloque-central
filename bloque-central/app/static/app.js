@@ -143,6 +143,13 @@
     { key: 'finish', label: 'Finalizando', detail: 'Servidor principal de vuelta en línea' },
   ];
 
+  const CHAT_COLORS = ['gold', 'yellow', 'aqua', 'green', 'red', 'light_purple', 'blue', 'white', 'gray'];
+
+  function colorOptionsHtml(selected) {
+    const value = String(selected || '').toLowerCase();
+    return CHAT_COLORS.map((c) => `<option value="${c}"${value === c ? ' selected' : ''}>${c}</option>`).join('');
+  }
+
   const BOSSBAR_COLORS = [
     { value: 'yellow', label: 'Amarillo' },
     { value: 'green', label: 'Verde' },
@@ -3514,6 +3521,15 @@
               <label class="field"><span>API key de CurseForge (opcional, actualizaciones)</span>
                 <input class="input" id="int-curseforge-key" type="password" placeholder="$2a$10$…" value="${escapeHtml(cfg.curseforgeApiKey || '')}" autocomplete="off" />
               </label>
+              <label class="field"><span>Prefijo de anuncios del servidor</span>
+                <input class="input" id="int-chat-prefix" type="text" maxlength="40" placeholder="[Servidor]" value="${escapeHtml(cfg.chatPrefix !== undefined ? cfg.chatPrefix : '[Servidor]')}" />
+              </label>
+              <label class="field"><span>Color del prefijo</span>
+                <select class="input" id="int-chat-prefix-color">${colorOptionsHtml(cfg.chatPrefixColor || 'gold')}</select>
+              </label>
+              <label class="field"><span>Color del texto</span>
+                <select class="input" id="int-chat-text-color">${colorOptionsHtml(cfg.chatTextColor || 'white')}</select>
+              </label>
               <label class="field"><span>URL del mapa (BlueMap/Dynmap)</span>
                 <input class="input" id="int-map-url" type="url" placeholder="http://192.168.1.16:8100" value="${escapeHtml(cfg.mapUrl || '')}" />
               </label>
@@ -3535,6 +3551,7 @@
             </div>
             <div class="form-actions">
               <button class="btn btn-primary" type="submit">${icon('save')} Guardar integraciones</button>
+              <span class="form-hint">Los anuncios del panel y los mensajes del puente (Discord/Telegram/URL del puente) se envían con <code>tellraw</code>, sin el prefijo <code>[Rcon]</code>. El prefijo vacío muestra solo el mensaje.</span>
             </div>
           </form>
         </section>
@@ -6154,6 +6171,9 @@
       discordBotToken: val('int-discord-token'),
       discordChannelId: val('int-discord-channel'),
       curseforgeApiKey: val('int-curseforge-key'),
+      chatPrefix: val('int-chat-prefix'),
+      chatPrefixColor: val('int-chat-prefix-color'),
+      chatTextColor: val('int-chat-text-color'),
       mapUrl: val('int-map-url'),
       backupRetention: Number(val('int-retention') || 7),
       idleStopMinutes: Number(val('int-idle-minutes') || 30),

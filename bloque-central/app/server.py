@@ -42,12 +42,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
 try:
-    from features import ExtrasManager
+    from features import ExtrasManager, build_tellraw_command
 except Exception as _features_import_error:  # pragma: no cover - defensivo
     ExtrasManager = None
+    build_tellraw_command = None
     print(f"[bloque-central] Aviso: no se pudo cargar features.py: {_features_import_error}", flush=True)
 
-APP_VERSION = "0.21.1"
+APP_VERSION = "0.22.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -2529,6 +2530,15 @@ class MinecraftBridge:
             )
         return text
 
+    def _chat_announce_command(self, message: str) -> str:
+        """Comando tellraw para anuncios (evita el prefijo [Rcon] que añade /say)."""
+        extras = getattr(self, "extras", None)
+        if extras is not None:
+            return extras.build_announce_command(message)
+        if build_tellraw_command is not None:
+            return build_tellraw_command("[Servidor]", message, "gold", "white")
+        return f"say {message}"
+
     def _exec_safe(self, cmd: list[str], timeout: float = 8.0):
         try:
             return self.docker.exec_run(self.container, cmd, timeout=timeout)
@@ -3370,8 +3380,9 @@ class MinecraftBridge:
         message = normalize_message(raw_message)
         with self._action_lock:
             self._assert_ready()
-            self._rcon_or_raise(f"say {message}")
-            self._add_action_log("rcon", f"say {message}")
+            announce_cmd = self._chat_announce_command(message)
+            self._rcon_or_raise(announce_cmd)
+            self._add_action_log("rcon", announce_cmd)
             self._add_action_log("chat", f"Anuncio: {message}")
             self._add_action_log("ok", "Anuncio enviado a todos los jugadores.")
             self._refresh_after_action()
@@ -3470,8 +3481,9 @@ class MinecraftBridge:
                     if not arg:
                         raise ActionError("Uso: say <mensaje>")
                     message = normalize_message(arg)
-                    self._rcon_or_raise(f"say {message}")
-                    self._add_action_log("rcon", f"say {message}")
+                    announce_cmd = self._chat_announce_command(message)
+                    self._rcon_or_raise(announce_cmd)
+                    self._add_action_log("rcon", announce_cmd)
                     self._add_action_log("chat", f"Anuncio: {message}")
                     self._add_action_log("ok", "Anuncio enviado a todos los jugadores.")
                     self._refresh_after_action()
