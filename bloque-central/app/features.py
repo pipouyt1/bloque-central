@@ -1283,6 +1283,7 @@ class ExtrasManager:
         allowed_types = (
             "backup", "restart", "announce", "cleanup", "idle_stop", "summary",
             "maintenance", "secondary_start", "secondary_stop", "secondary_idle_stop",
+            "primary_start", "primary_stop", "vacation_start", "whitelist_on", "whitelist_off",
         )
         if task_type not in allowed_types:
             raise _action_error("Tipo de tarea inválido.", 400)
@@ -1350,7 +1351,10 @@ class ExtrasManager:
             if not self._instance_exists(iid):
                 raise _action_error("La instancia secundaria no existe.", 404)
             base["instanceId"] = iid
-        if task_type in ("backup", "restart", "announce", "summary", "maintenance", "secondary_start", "secondary_stop") and not base.get("time") and not int(base.get("intervalMinutes") or 0):
+        if task_type in (
+            "backup", "restart", "announce", "summary", "maintenance", "secondary_start", "secondary_stop",
+            "primary_start", "primary_stop", "vacation_start", "whitelist_on", "whitelist_off",
+        ) and not base.get("time") and not int(base.get("intervalMinutes") or 0):
             raise _action_error("Indica una hora (HH:MM) o un intervalo en minutos.", 400)
         if task_type == "cleanup" and not int(base.get("intervalMinutes") or 0) and not base.get("time"):
             raise _action_error("Indica una hora (HH:MM) o un intervalo en minutos para la limpieza.", 400)
@@ -1436,6 +1440,17 @@ class ExtrasManager:
             with self._lock:
                 self._secondary_idle_since.pop(iid, None)
             self.bridge._add_action_log("info", f"Instancia «{self._instance_label(iid)}» detenida por inactividad.")
+        elif task_type == "primary_start":
+            self.start_primary_server(user="sistema", reason="inicio programado")
+            self.bridge._add_action_log("info", "Servidor principal iniciado por horario.")
+        elif task_type == "primary_stop":
+            self.stop_primary_server(user="sistema", reason="apagado programado")
+        elif task_type == "vacation_start":
+            self.enable_vacation({"message": task.get("message") or ""}, user="sistema")
+        elif task_type in ("whitelist_on", "whitelist_off"):
+            enabled = task_type == "whitelist_on"
+            self.bridge.action_set_whitelist(enabled)
+            self.bridge._add_action_log("info", f"Lista blanca {'activada' if enabled else 'desactivada'} por horario.")
         elif task_type == "summary":
             self._refresh_summary(force=True)
             s = self._summary or {}
@@ -1526,7 +1541,53 @@ class ExtrasManager:
         if changed:
             self._save_scheduler()
 
-    def start_primary_server(self, user="panel") -> dict:
+    def _set_vacation_state(self, active: bool, message: str | None = None) -> dict:
+        with self._lock:
+            self._settings["vacationMode"] = bool(active)
+            if message is not None:
+                self._settings["vacationMessage"] = message
+            self._settings["vacationSince"] = utc_now_iso() if active else None
+            snapshot = copy.deepcopy(self._settings)
+        self._save_integrations()
+        return snapshot
+
+    def enable_vacation(self, payload: dict, user="panel") -> dict:
+        payload = payload or {}
+        message = " ".join(str(payload.get("message") or "").split())[:200]
+        with self._lock:
+            if not message:
+                message = str(self._settings.get("vacationMessage") or "El servidor está de vacaciones. Volvemos pronto.")
+        self._set_vacation_state(True, message)
+        self.audit(user, "vacation.enable", message)
+        self.bridge._add_action_log("warn", f"Modo vacaciones activado: {message}")
+        stopped = False
+        try:
+            result = self.stop_primary_server(user=user, reason="modo vacaciones")
+            stopped = bool(result.get("stopped") or result.get("alreadyStopped"))
+        except Exception as exc:
+            self.bridge._add_action_log("warn", f"No se pudo detener el servidor al activar vacaciones: {exc}")
+        self.notify("Modo vacaciones", f"Modo vacaciones activado. {message}", kind="info", notification_id="bloque_central_vacation")
+        return {"vacationMode": True, "message": message, "stopped": stopped}
+
+    def disable_vacation(self, payload: dict, user="panel") -> dict:
+        payload = payload or {}
+        self._set_vacation_state(False)
+        self._dismiss_ha_notification("bloque_central_vacation")
+        self.audit(user, "vacation.disable", "start" if payload.get("start") else "")
+        self.bridge._add_action_log("info", "Modo vacaciones desactivado.")
+        started = False
+        if payload.get("start"):
+            result = self.start_primary_server(user=user, reason="salir de modo vacaciones")
+            started = bool(result.get("started") or result.get("alreadyRunning"))
+        return {"vacationMode": False, "started": started}
+
+    def start_primary_server(self, user="panel", reason="") -> dict:
+        with self._lock:
+            was_vacation = bool(self._settings.get("vacationMode"))
+        if was_vacation:
+            self._set_vacation_state(False)
+            self._dismiss_ha_notification("bloque_central_vacation")
+            self.bridge._add_action_log("info", "Modo vacaciones desactivado al iniciar el servidor.")
         try:
             inspect = self.bridge.docker.inspect(self.bridge.container)
             running = bool((inspect.get("State") or {}).get("Running"))
@@ -1539,8 +1600,8 @@ class ExtrasManager:
             self.bridge.docker.start(self.bridge.container)
         except Exception as exc:
             raise _action_error(f"No se pudo iniciar el servidor: {exc}", 500)
-        self.bridge._add_action_log("info", "Servidor principal iniciado desde el panel.")
-        self.audit(user, "server.start", "Inicio manual del servidor principal")
+        self.bridge._add_action_log("info", "Servidor principal iniciado" + (f" ({reason})." if reason else " desde el panel."))
+        self.audit(user, "server.start", reason or "Inicio manual del servidor principal")
         self.bridge.refresh_state(force_files=True)
         return {"started": True}
 
@@ -3071,6 +3132,9 @@ class ExtrasManager:
             "backupRetention": BACKUP_RETENTION_DEFAULT,
             "idleStopEnabled": False,
             "idleStopMinutes": 30,
+            "vacationMode": False,
+            "vacationMessage": "El servidor está de vacaciones. Volvemos pronto.",
+            "vacationSince": None,
         }
 
     def _load_integrations(self) -> dict:
@@ -3127,6 +3191,9 @@ class ExtrasManager:
             if retention < 1 or retention > 60:
                 raise _action_error("La retención debe estar entre 1 y 60 backups.", 400)
             settings["backupRetention"] = retention
+        if "vacationMessage" in payload:
+            message = " ".join(str(payload.get("vacationMessage") or "").split())[:200]
+            settings["vacationMessage"] = message or "El servidor está de vacaciones. Volvemos pronto."
         if "idleStopMinutes" in payload:
             try:
                 minutes = int(payload.get("idleStopMinutes") or 30)
@@ -3728,6 +3795,10 @@ class ExtrasManager:
             return self.start_primary_server(user)
         if action == "server_stop":
             return self.stop_primary_server(user, payload.get("reason") or "detención manual desde el panel")
+        if action == "vacation_enable":
+            return self.enable_vacation(payload, user)
+        if action == "vacation_disable":
+            return self.disable_vacation(payload, user)
         raise _action_error("Acción extra no reconocida.", 400)
 
 

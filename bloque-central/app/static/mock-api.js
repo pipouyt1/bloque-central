@@ -370,7 +370,7 @@
         ], updatedAt: ago(30) },
         tools: { chunky: true, spark: true, bluemap: false, dynmap: false, lastOutput: null },
         configFiles: Object.keys(this._configDemo || {}).map((name) => ({ name, sizeBytes: (this._configDemo[name] || '').length, modifiedAt: ago(86400) })),
-        integrations: { webhookUrl: '', telegramBotToken: '', telegramChatId: '', discordBotToken: '', discordChannelId: '', curseforgeApiKey: '', chatBridgeToken: 'demo-chat-token', haSensors: true, notifyJoinLeave: true, notifyChat: true, notifyErrors: true, notifyBackups: true, mapUrl: '', backupRetention: 7, idleStopEnabled: false, idleStopMinutes: 30, haTokenPresent: false, chatBridgePath: '/api/bridge/chat', discordGateway: { connected: false, connecting: false, lastError: null, channelId: '', user: null } },
+        integrations: { webhookUrl: '', telegramBotToken: '', telegramChatId: '', discordBotToken: '', discordChannelId: '', curseforgeApiKey: '', chatBridgeToken: 'demo-chat-token', haSensors: true, notifyJoinLeave: true, notifyChat: true, notifyErrors: true, notifyBackups: true, mapUrl: '', backupRetention: 7, idleStopEnabled: false, idleStopMinutes: 30, vacationMode: false, vacationMessage: 'El servidor está de vacaciones. Volvemos pronto.', vacationSince: null, haTokenPresent: false, chatBridgePath: '/api/bridge/chat', discordGateway: { connected: false, connecting: false, lastError: null, channelId: '', user: null } },
         audit: [
           { ts: ago(600), user: 'admin', action: 'backup.create', detail: 'backup-20261221-040000-programado.zip' },
           { ts: ago(3600), user: 'admin', action: 'panel.action', detail: '/api/restart' },
@@ -2159,6 +2159,33 @@
       this._log('info', `Servidor detenido (demo)${reason ? ': ' + reason : ''}.`);
       this._emit();
       return { result: { stopped: true } };
+    }
+
+    async enableVacation(message = '') {
+      const cfg = this.state.extras.integrations;
+      cfg.vacationMode = true;
+      cfg.vacationSince = new Date().toISOString();
+      if (message) cfg.vacationMessage = message;
+      this.state.server.state = 'offline';
+      this.state.server.uptimeSeconds = 0;
+      this.state.players = [];
+      this._log('warn', `Modo vacaciones activado (demo): ${cfg.vacationMessage}`);
+      this._emit();
+      return { result: { vacationMode: true, message: cfg.vacationMessage, stopped: true } };
+    }
+
+    async disableVacation(start = false) {
+      const cfg = this.state.extras.integrations;
+      cfg.vacationMode = false;
+      cfg.vacationSince = null;
+      if (start) {
+        this.state.server.state = 'online';
+        this.state.server.uptimeSeconds = 1;
+        this.state.players = [{ name: 'crispetas', ping: 18, sessionSeconds: 0 }];
+      }
+      this._log('info', 'Modo vacaciones desactivado (demo).');
+      this._emit();
+      return { result: { vacationMode: false, started: Boolean(start) } };
     }
 
     async resetPlaytime() {

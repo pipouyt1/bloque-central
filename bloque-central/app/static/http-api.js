@@ -1009,6 +1009,8 @@
     async dismissAlert(id) { return this._extras('alert_dismiss', { id }); }
     async startServer() { return this._extras('server_start', {}); }
     async stopServer(reason = '') { return this._extras('server_stop', { reason }); }
+    async enableVacation(message = '') { return this._extras('vacation_enable', { message }); }
+    async disableVacation(start = false) { return this._extras('vacation_disable', { start: Boolean(start) }); }
     async resetPlaytime() { return this._extras('playtime_reset', { confirm: true }); }
 
     async totpSetup() {

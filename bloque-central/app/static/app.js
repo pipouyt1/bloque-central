@@ -333,6 +333,11 @@
     secondary_start: 'Encender instancia secundaria',
     secondary_stop: 'Apagar instancia secundaria',
     secondary_idle_stop: 'Apagar instancia por inactividad',
+    primary_start: 'Encender servidor principal',
+    primary_stop: 'Apagar servidor principal',
+    vacation_start: 'Iniciar modo vacaciones',
+    whitelist_on: 'Activar lista blanca',
+    whitelist_off: 'Desactivar lista blanca',
   };
 
   function renderSparkline(samples, key, { color = '#3b82f6', max = null, height = 56, width = 320, suffix = '' } = {}) {
@@ -2662,6 +2667,25 @@
       </div>`;
   }
 
+  function renderVacationBanner(s) {
+    const cfg = (s && s.extras && s.extras.integrations) || {};
+    if (!cfg.vacationMode) return '';
+    const message = escapeHtml(cfg.vacationMessage || 'El servidor está de vacaciones. Volvemos pronto.');
+    const since = cfg.vacationSince ? escapeHtml(formatLogTime(cfg.vacationSince) || '') : '';
+    return `
+      <div class="soft-banner" role="status">
+        <span class="soft-banner-ico">${icon('moon')}</span>
+        <div class="ram-banner-text">
+          <strong>Modo vacaciones activo</strong>
+          <span>${message}${since ? ` <small>(desde ${since})</small>` : ''} El servidor principal está detenido; puedes programar una tarea <strong>Encender servidor principal</strong> o salir del modo vacaciones.</span>
+        </div>
+        <div class="ram-banner-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-action="vacation-disable">${icon('x')} Salir del modo vacaciones</button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="vacation-exit-start">${icon('zap')} Salir e iniciar servidor</button>
+        </div>
+      </div>`;
+  }
+
   function renderSoftBanner(s) {
     const soft = (s && s.soft) || {};
     if (!soft.active) return '';
@@ -3198,6 +3222,11 @@
                   <option value="secondary_start">Encender instancia secundaria</option>
                   <option value="secondary_stop">Apagar instancia secundaria</option>
                   <option value="secondary_idle_stop">Apagar instancia por inactividad</option>
+                  <option value="primary_start">Encender servidor principal</option>
+                  <option value="primary_stop">Apagar servidor principal</option>
+                  <option value="vacation_start">Iniciar modo vacaciones (apagar principal)</option>
+                  <option value="whitelist_on">Activar lista blanca</option>
+                  <option value="whitelist_off">Desactivar lista blanca</option>
                   <option value="idle_stop">Apagado del principal por inactividad</option>
                 </select>
               </label>
@@ -3216,7 +3245,7 @@
               <label class="field"><span>Minutos sin jugadores (apagado)</span>
                 <input class="input" id="task-minutes-input" name="minutes" type="number" min="1" max="1440" placeholder="Ej. 30" value="" />
               </label>
-              <label class="field field-wide"><span>Mensaje (solo anuncios)</span>
+              <label class="field field-wide"><span>Mensaje (solo anuncios o modo vacaciones)</span>
                 <input class="input" id="task-message-input" name="message" type="text" maxlength="256" placeholder="Ej. ¡Disfruta del servidor!" value="" />
               </label>
             </div>
@@ -3511,6 +3540,27 @@
           <section class="card">
             <div class="card-head">
               <div>
+                <h3 class="section-title">${icon('moon')} Modo vacaciones</h3>
+                <p class="section-sub">Detiene el servidor principal y muestra un aviso; programa una tarea «Encender servidor principal» para reactivarlo automáticamente.</p>
+              </div>
+              <span class="mini-pill tone-${cfg.vacationMode ? 'amber' : 'green'}"><span class="badge-dot"></span> ${cfg.vacationMode ? 'activado' : 'desactivado'}</span>
+            </div>
+            <div class="bridge-box">
+              <label class="form-label" for="vacation-message-input">Mensaje de vacaciones</label>
+              <input class="input" id="vacation-message-input" type="text" maxlength="200" value="${escapeHtml(cfg.vacationMessage || 'El servidor está de vacaciones. Volvemos pronto.')}" />
+              ${cfg.vacationMode ? `<p class="section-hint">${icon('info')} Activado${cfg.vacationSince ? ` el ${escapeHtml(formatLogTime(cfg.vacationSince) || '')}` : ''}. El servidor principal está detenido.</p>` : ''}
+              <div class="tool-actions">
+                ${cfg.vacationMode
+                  ? `<button type="button" class="btn btn-ghost btn-sm" data-action="vacation-disable">${icon('x')} Salir del modo vacaciones</button>
+                     <button type="button" class="btn btn-primary btn-sm" data-action="vacation-exit-start">${icon('zap')} Salir e iniciar servidor</button>`
+                  : `<button type="button" class="btn btn-warn btn-sm" data-action="vacation-enable">${icon('moon')} Activar modo vacaciones</button>`}
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
                 <h3 class="section-title">${icon('send')} Puente de chat entrante</h3>
                 <p class="section-sub">Permite que un bot externo (Discord, Telegram u otro) escriba en el chat del juego.</p>
               </div>
@@ -3653,7 +3703,7 @@
     }
 
     const bannerRoot = $('#ram-banner-root');
-    if (bannerRoot) bannerRoot.innerHTML = renderSoftBanner(s) + renderRamBanner(s) + renderSwapBanner(s);
+    if (bannerRoot) bannerRoot.innerHTML = renderVacationBanner(s) + renderSoftBanner(s) + renderRamBanner(s) + renderSwapBanner(s);
     const swapInUse = Boolean(s.swap && s.swap.alert && s.swap.alert.active);
     if (swapInUse && !ui.swapAlertActive) {
       showToast(`Swap en uso: el rendimiento puede bajar (${formatGb(s.swap.alert.usedGb)} de ${formatGb(s.swap.alert.totalGb)}).`, 'error');
@@ -6069,7 +6119,7 @@
     const message = $('#task-message-input', form)?.value.trim() || '';
     const targetId = $('#task-instance-input', form)?.value || '';
     const payload = { type, enabled: true, time, intervalMinutes: interval, minutes, message };
-    if (type !== 'announce') payload.message = '';
+    if (type !== 'announce' && type !== 'vacation_start') payload.message = '';
     if (type === 'maintenance') {
       if (!targetId) {
         showToast('Elige la instancia destino para el mantenimiento programado.', 'error');
@@ -6341,6 +6391,23 @@
         break;
       case 'server-stop':
         confirmStopServer();
+        break;
+      case 'vacation-enable': {
+        const input = document.querySelector('#vacation-message-input');
+        const message = input ? input.value.trim() : '';
+        openConfirm({
+          tone: 'warn', iconName: 'moon', title: '¿Activar el modo vacaciones?',
+          message: 'Se guardará el mundo y se detendrá el servidor principal. El aviso de vacaciones se mostrará en el panel; podrás salir manualmente o programar una tarea «Encender servidor principal».',
+          confirmText: 'Sí, activar',
+          onConfirm: () => performAction(() => api.enableVacation(message), 'Modo vacaciones activado'),
+        });
+        break;
+      }
+      case 'vacation-disable':
+        performAction(() => api.disableVacation(false), 'Modo vacaciones desactivado');
+        break;
+      case 'vacation-exit-start':
+        performAction(() => api.disableVacation(true), 'Modo vacaciones desactivado; servidor iniciado');
         break;
       case 'addon-refresh-health':
         performAction(() => api.refreshAddonHealth(), 'Salud de plugins/mods revisada');

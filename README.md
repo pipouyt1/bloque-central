@@ -136,6 +136,12 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
 
+## Automatización del servidor principal y modo vacaciones (v0.21.0)
+
+- Tareas programadas `primary_start` / `primary_stop` para encender y apagar el servidor principal por horario.
+- **Modo vacaciones**: detiene el servidor con un mensaje, muestra un banner global y se puede salir manualmente o programar `vacation_start` / `primary_start`; persiste entre reinicios.
+- Tareas `whitelist_on` / `whitelist_off` para abrir y cerrar la lista blanca por horario.
+
 ## Ampliación v0.20.0
 
 - **Programador**: mantenimiento programado (apagado suave con instancia destino), encender/apagar secundarias por horario y apagado de secundarias por inactividad.
