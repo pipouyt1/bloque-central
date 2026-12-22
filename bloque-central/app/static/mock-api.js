@@ -357,6 +357,7 @@
           checkedAt: null,
           error: null,
           engine: 'PAPER',
+          health: { errors: [], missingDependencies: [], checkedAt: null },
         },
         serverUpdate: { available: false, checkedAt: null, error: null, currentVersion: 'Paper 26.3', latestVersion: null, latestBuild: null, engine: 'PAPER', op: null },
         profiles: [
@@ -369,7 +370,7 @@
         ], updatedAt: ago(30) },
         tools: { chunky: true, spark: true, bluemap: false, dynmap: false, lastOutput: null },
         configFiles: Object.keys(this._configDemo || {}).map((name) => ({ name, sizeBytes: (this._configDemo[name] || '').length, modifiedAt: ago(86400) })),
-        integrations: { webhookUrl: '', telegramBotToken: '', telegramChatId: '', chatBridgeToken: 'demo-chat-token', haSensors: true, notifyJoinLeave: true, notifyChat: true, notifyErrors: true, notifyBackups: true, mapUrl: '', backupRetention: 7, idleStopEnabled: false, idleStopMinutes: 30, haTokenPresent: false, chatBridgePath: '/api/bridge/chat' },
+        integrations: { webhookUrl: '', telegramBotToken: '', telegramChatId: '', discordBotToken: '', discordChannelId: '', curseforgeApiKey: '', chatBridgeToken: 'demo-chat-token', haSensors: true, notifyJoinLeave: true, notifyChat: true, notifyErrors: true, notifyBackups: true, mapUrl: '', backupRetention: 7, idleStopEnabled: false, idleStopMinutes: 30, haTokenPresent: false, chatBridgePath: '/api/bridge/chat', discordGateway: { connected: false, connecting: false, lastError: null, channelId: '', user: null } },
         audit: [
           { ts: ago(600), user: 'admin', action: 'backup.create', detail: 'backup-20261221-040000-programado.zip' },
           { ts: ago(3600), user: 'admin', action: 'panel.action', detail: '/api/restart' },
@@ -1963,6 +1964,9 @@
         intervalMinutes: Number(payload.intervalMinutes || 0),
         message: payload.message || '',
         minutes: Number(payload.minutes || 0),
+        instanceId: payload.instanceId || '',
+        destinationId: payload.destinationId || '',
+        delaySeconds: Number(payload.delaySeconds || 5),
         lastRun: null,
         lastRunSlot: null,
       };
@@ -2042,6 +2046,11 @@
       this.state.extras.addons.updates = {};
       this._emit();
       return { result: { updates: {}, error: null } };
+    }
+
+    async refreshAddonHealth() {
+      this._emit();
+      return { result: { health: this.state.extras.addons.health || { errors: [], missingDependencies: [] } } };
     }
 
     async updateAddon(kind, name) {

@@ -426,8 +426,9 @@
             backups: (backups.items || []).map((b) => `${b.name}|${b.sizeBytes}|${b.createdAt}`),
             tasks: (e.scheduler && e.scheduler.tasks || []).map((t) => `${t.id}|${t.type}|${t.enabled}|${t.time}|${t.intervalMinutes}|${t.message || ''}|${t.minutes || ''}|${t.lastRun || ''}`),
             alerts: (e.alerts || []).map((a) => `${a.id}|${a.level}|${a.message}`),
-            addons: ['plugins', 'mods'].map((k) => (e.addons && e.addons[k] || []).map((x) => `${x.kind}|${x.file}|${x.enabled}|${x.sizeBytes}`).join(',')).join('||'),
-            addonUpdates: Object.keys((e.addons && e.addons.updates) || {}).sort().map((k) => `${k}|${e.addons.updates[k].latestVersion}`),
+            addons: ['plugins', 'mods'].map((k) => (e.addons && e.addons[k] || []).map((x) => `${x.kind}|${x.file}|${x.enabled}|${x.sizeBytes}|${x.metadata && x.metadata.version || ''}|${(x.missingDependencies || []).join(',')}`).join(',')).join('||'),
+            addonHealth: JSON.stringify((e.addons && e.addons.health) || {}),
+            addonUpdates: Object.keys((e.addons && e.addons.updates) || {}).sort().map((k) => `${k}|${e.addons.updates[k].latestVersion}|${e.addons.updates[k].source || ''}`),
             addonsCheckedAt: (e.addons && e.addons.checkedAt) || null,
             serverUpdate: e.serverUpdate ? `${e.serverUpdate.available}|${e.serverUpdate.latestVersion}|${e.serverUpdate.latestBuild}|${e.serverUpdate.error || ''}|${e.serverUpdate.op ? e.serverUpdate.op.active + '|' + e.serverUpdate.op.done + '|' + (e.serverUpdate.op.error || '') : ''}` : null,
             profiles: (e.profiles || []).map((p) => `${p.id}|${p.name}|${p.sizeBytes}|${p.createdAt}`),
@@ -993,6 +994,7 @@
     async toggleAddon(kind, name) { return this._extras('addon_toggle', { kind, name }); }
     async deleteAddon(kind, name) { return this._extras('addon_delete', { kind, name }); }
     async checkAddonUpdates() { return this._extras('addon_check_updates', {}); }
+    async refreshAddonHealth() { return this._extras('addon_health', {}); }
     async updateAddon(kind, name) { return this._extras('addon_update', { kind, name }); }
     async checkServerUpdate() { return this._extras('server_check_update', {}); }
     async applyServerUpdate() { return this._extras('server_apply_update', {}); }

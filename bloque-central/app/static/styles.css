@@ -1471,3 +1471,4 @@ textarea.input { resize: vertical; min-height: 76px; font-family: var(--font-san
 .console-tools .input { max-width: 260px; }
 .console-tools select.input { max-width: 170px; }
 .audit-list .data-row { padding: 8px 10px; }
+.health-error-line { margin-top: 4px; font-size: 12px; line-height: 1.45; }

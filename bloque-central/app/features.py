@@ -19,8 +19,12 @@ import os
 import re
 import secrets
 import shutil
+import socket
+import ssl
+import struct
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -136,6 +140,299 @@ def _extract_zip_safely(zip_path: str, dest_dir: str) -> None:
                 shutil.copyfileobj(src, dst, 256 * 1024)
 
 
+BUILTIN_DEPENDENCIES = {
+    "minecraft", "java", "forge", "neoforge", "fabricloader", "fabric", "quilt_loader",
+    "quilt", "paper", "spigot", "bukkit", "purpur", "server", "bootstrap", "fml",
+}
+
+
+def _yaml_scalar(lines: list[str], key: str) -> str:
+    pattern = re.compile(rf"^{re.escape(key)}\s*:\s*(.+?)\s*$")
+    for line in lines:
+        match = pattern.match(line)
+        if match:
+            value = match.group(1).strip().strip("\"'")
+            if value and not value.startswith("${"):
+                return value
+    return ""
+
+
+def _yaml_list(lines: list[str], key: str) -> list[str]:
+    result: list[str] = []
+    key_re = re.compile(rf"^{re.escape(key)}\s*:\s*(.*)$")
+    for index, line in enumerate(lines):
+        match = key_re.match(line)
+        if not match:
+            continue
+        inline = match.group(1).strip()
+        if inline:
+            inline = inline.strip("[]")
+            for part in re.split(r"[,\s]+", inline):
+                part = part.strip().strip("\"'")
+                if part:
+                    result.append(part)
+            break
+        for follow in lines[index + 1:]:
+            if not follow.strip() or follow.lstrip().startswith("#"):
+                continue
+            if not follow.startswith((" ", "\t")):
+                break
+            item = follow.strip()
+            if item.startswith("-"):
+                value = item[1:].strip().strip("\"'")
+                if value:
+                    result.append(value)
+        break
+    return result
+
+
+def inspect_addon_file(path: str) -> dict:
+    """Lee metadatos básicos de un plugin (plugin.yml/paper-plugin.yml) o mod (mods.toml/fabric.mod.json)."""
+    info = {"id": "", "name": "", "version": "", "depends": [], "optionalDepends": [], "provides": [], "loader": ""}
+    stem = os.path.basename(path)
+    for suffix in (".jar.disabled", ".jar"):
+        if stem.lower().endswith(suffix):
+            stem = stem[:-len(suffix)]
+            break
+    info["id"] = stem
+    info["name"] = stem
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            names = set(archive.namelist())
+            plugin_file = "paper-plugin.yml" if "paper-plugin.yml" in names else ("plugin.yml" if "plugin.yml" in names else None)
+            if plugin_file:
+                text = archive.read(plugin_file).decode("utf-8", "replace")
+                lines = text.splitlines()
+                info["loader"] = "paper-plugin" if plugin_file == "paper-plugin.yml" else "bukkit-plugin"
+                name = _yaml_scalar(lines, "name")
+                version = _yaml_scalar(lines, "version")
+                if name:
+                    info["name"] = name
+                    info["id"] = name
+                info["version"] = version
+                if plugin_file == "plugin.yml":
+                    info["depends"] = _yaml_list(lines, "depend")
+                    info["optionalDepends"] = _yaml_list(lines, "softdepend")
+                    info["provides"] = _yaml_list(lines, "provides")
+                else:
+                    # paper-plugin.yml: dependencies.<scope>.<Nombre>: { required: true|false }
+                    deps_required: list[str] = []
+                    deps_optional: list[str] = []
+                    in_deps = False
+                    scope_indent = None
+                    current_scope = ""
+                    current_dep = None
+                    for line in lines:
+                        if not line.strip() or line.lstrip().startswith("#"):
+                            continue
+                        indent = len(line) - len(line.lstrip(" "))
+                        stripped = line.strip()
+                        if indent == 0:
+                            in_deps = stripped.startswith("dependencies:")
+                            current_scope = ""
+                            current_dep = None
+                            continue
+                        if not in_deps:
+                            continue
+                        if stripped.endswith(":") and not stripped.startswith("-"):
+                            key = stripped[:-1].strip()
+                            if current_scope == "":
+                                current_scope = key
+                                scope_indent = indent
+                            elif current_dep is None:
+                                current_dep = key
+                            continue
+                        if current_dep and stripped.startswith("required:"):
+                            value = stripped.split(":", 1)[1].strip().lower()
+                            target = deps_required if value != "false" else deps_optional
+                            if current_dep not in target:
+                                target.append(current_dep)
+                            if current_dep in deps_required and target is deps_optional:
+                                deps_required.remove(current_dep)
+                            current_dep = None
+                    if not deps_required and not deps_optional:
+                        # Bloque dependencies sin required explícito: tratarlos como requeridos.
+                        deps_required = [
+                            ln.strip()[:-1].strip()
+                            for ln in lines
+                            if ln.strip().endswith(":") and ln.startswith("    ") and not ln.startswith("      ")
+                            and ln.strip()[:-1] not in ("server", "bootstrap", "paper", "required", "join-classpath", "load")
+                        ]
+                    info["depends"] = deps_required
+                    info["optionalDepends"] = deps_optional
+                return info
+            toml_name = "META-INF/neoforge.mods.toml" if "META-INF/neoforge.mods.toml" in names else (
+                "META-INF/mods.toml" if "META-INF/mods.toml" in names else None
+            )
+            if toml_name:
+                text = archive.read(toml_name).decode("utf-8", "replace")
+                try:
+                    data = tomllib.loads(text)
+                except Exception:
+                    data = {}
+                mods = data.get("mods") if isinstance(data.get("mods"), list) else []
+                if mods and isinstance(mods[0], dict):
+                    first = mods[0]
+                    info["loader"] = "neoforge" if "neoforge" in toml_name else "forge"
+                    info["id"] = str(first.get("modId") or info["id"])
+                    info["name"] = str(first.get("displayName") or info["id"])
+                    version = str(first.get("version") or "")
+                    if version and not version.startswith("${"):
+                        info["version"] = version
+                required: list[str] = []
+                optional: list[str] = []
+                deps = data.get("dependencies") if isinstance(data.get("dependencies"), dict) else {}
+                for _modid, entries in deps.items():
+                    for dep in entries if isinstance(entries, list) else []:
+                        if not isinstance(dep, dict):
+                            continue
+                        dep_id = str(dep.get("modId") or "").strip()
+                        if not dep_id or dep_id.lower() in BUILTIN_DEPENDENCIES:
+                            continue
+                        mandatory = dep.get("mandatory", True)
+                        if mandatory is False or str(mandatory).lower() == "false":
+                            if dep_id not in optional:
+                                optional.append(dep_id)
+                        elif dep_id not in required:
+                            required.append(dep_id)
+                info["depends"] = required
+                info["optionalDepends"] = optional
+                return info
+            if "fabric.mod.json" in names:
+                try:
+                    data = json.loads(archive.read("fabric.mod.json").decode("utf-8", "replace"))
+                except Exception:
+                    data = {}
+                if isinstance(data, dict):
+                    info["loader"] = "fabric"
+                    info["id"] = str(data.get("id") or info["id"])
+                    info["name"] = str(data.get("name") or info["id"])
+                    info["version"] = str(data.get("version") or "")
+                    depends = data.get("depends") if isinstance(data.get("depends"), dict) else {}
+                    required = [str(k) for k in depends.keys() if str(k).lower() not in BUILTIN_DEPENDENCIES]
+                    optional: list[str] = []
+                    for key in ("recommends", "suggests"):
+                        block = data.get(key)
+                        if isinstance(block, dict):
+                            for dep_id in block.keys():
+                                if str(dep_id).lower() not in BUILTIN_DEPENDENCIES and str(dep_id) not in required and str(dep_id) not in optional:
+                                    optional.append(str(dep_id))
+                    info["depends"] = required
+                    info["optionalDepends"] = optional
+                return info
+    except Exception:
+        pass
+    return info
+
+
+class _DiscordWS:
+    """Cliente WebSocket mínimo (RFC 6455) para el gateway de Discord (sin dependencias)."""
+
+    def __init__(self, host: str = "gateway.discord.gg", path: str = "/?v=10&encoding=json", timeout: float = 10.0):
+        self.host = host
+        self.path = path
+        self.timeout = timeout
+        self.sock = None
+        self.buf = bytearray()
+
+    def connect(self) -> None:
+        raw = socket.create_connection((self.host, 443), timeout=self.timeout)
+        ctx = ssl.create_default_context()
+        self.sock = ctx.wrap_socket(raw, server_hostname=self.host)
+        self.sock.settimeout(self.timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            f"GET {self.path} HTTP/1.1\r\n"
+            f"Host: {self.host}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self.sock.sendall(request)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("Conexión cerrada durante el handshake WebSocket.")
+            data += chunk
+            if len(data) > 65536:
+                raise ConnectionError("Respuesta de handshake WebSocket demasiado grande.")
+        header, rest = data.split(b"\r\n\r\n", 1)
+        status_line = header.split(b"\r\n", 1)[0]
+        if b" 101 " not in status_line + b" ":
+            raise ConnectionError(f"Handshake WebSocket rechazado: {status_line[:120]!r}")
+        self.buf.extend(rest)
+
+    def close(self) -> None:
+        try:
+            if self.sock is not None:
+                self.sock.close()
+        except Exception:
+            pass
+        self.sock = None
+
+    def _read_exact(self, count: int) -> bytes:
+        while len(self.buf) < count:
+            chunk = self.sock.recv(max(4096, count - len(self.buf)))
+            if not chunk:
+                raise ConnectionError("Conexión WebSocket cerrada.")
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:count])
+        del self.buf[:count]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack(">H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack(">Q", length))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send_json(self, obj) -> None:
+        self._send_frame(0x1, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+    def recv_json(self, timeout: float | None = None):
+        self.sock.settimeout(self.timeout if timeout is None else max(0.05, timeout))
+        chunks: list[bytes] = []
+        while True:
+            first, second = self._read_exact(2)
+            fin = bool(first & 0x80)
+            opcode = first & 0x0F
+            masked = bool(second & 0x80)
+            length = second & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else None
+            data = self._read_exact(length) if length else b""
+            if mask:
+                data = bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
+            if opcode == 0x9:
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0x8:
+                raise ConnectionError("Discord cerró la conexión WebSocket.")
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x0):
+                chunks.append(data)
+                if fin:
+                    break
+                continue
+        return json.loads(b"".join(chunks).decode("utf-8", "replace"))
+
+
 class ExtrasManager:
     def __init__(self, bridge):
         self.bridge = bridge
@@ -157,7 +454,8 @@ class ExtrasManager:
         self._restore_op = None
         self._profile_op = None
         self._server_update_op = None
-        self._addons = {"plugins": [], "mods": [], "updates": {}, "checkedAt": None, "error": None, "engine": None}
+        self._addons = {"plugins": [], "mods": [], "updates": {}, "checkedAt": None, "error": None, "engine": None, "health": {"errors": [], "missingDependencies": [], "checkedAt": None}}
+        self._addon_meta_cache: dict[tuple, dict] = {}
         self._server_update = {"available": False, "checkedAt": None, "error": None, "currentVersion": None, "latestVersion": None, "latestBuild": None, "engine": None}
         self._profiles: list[dict] = []
         self._moderation = {"banned": [], "updatedAt": None}
@@ -172,7 +470,11 @@ class ExtrasManager:
         self._last_playtime_save = 0.0
         self._last_telegram_poll = 0.0
         self._telegram_offset = 0
+        self._discord_thread = None
+        self._discord_signature = None
+        self._discord_gateway_state = {"connected": False, "connecting": False, "lastError": None, "channelId": "", "user": None, "lastEventAt": None}
         self._idle_since = None
+        self._secondary_idle_since: dict[str, float] = {}
         self._tps_low_streak = 0
         self._offline_streak = 0
         self._error_notified: dict[str, float] = {}
@@ -518,7 +820,13 @@ class ExtrasManager:
         ):
             if os.path.exists(os.path.join(self.data_dir, BC_SUBDIR, rel)):
                 sources.append(f"{BC_SUBDIR}/{rel}")
+        # Instancias secundarias (carpeta hermana mc-instances).
+        if os.path.isdir(self._secondary_instances_root()):
+            sources.append("mc-instances")
         return sources
+
+    def _secondary_instances_root(self) -> str:
+        return os.path.join(os.path.dirname(os.path.normpath(self.data_dir)), "mc-instances")
 
     def _backup_zip_path(self, name: str) -> str:
         return self._path(BACKUPS_DIR, name)
@@ -605,6 +913,26 @@ class ExtrasManager:
                 }
                 archive.writestr("backup-meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
                 for rel in sources:
+                    if rel == "mc-instances":
+                        secondary_root = self._secondary_instances_root()
+                        if not os.path.isdir(secondary_root):
+                            continue
+                        for base, dirs, files in os.walk(secondary_root, followlinks=False):
+                            for filename in files:
+                                file_path = os.path.join(base, filename)
+                                if not os.path.isfile(file_path) or os.path.islink(file_path):
+                                    continue
+                                arc = "mc-instances/" + os.path.relpath(file_path, secondary_root).replace("\\", "/")
+                                try:
+                                    archive.write(file_path, arc)
+                                except OSError:
+                                    continue
+                                count += 1
+                                if not internal and count % 200 == 0:
+                                    with self._lock:
+                                        if self._backup_op:
+                                            self._backup_op["step"] = f"Empaquetando archivos ({count})…"
+                        continue
                     full = os.path.join(self.data_dir, rel.replace("/", os.sep))
                     if os.path.isfile(full):
                         archive.write(full, rel.replace("\\", "/"))
@@ -738,16 +1066,58 @@ class ExtrasManager:
         old_policy = "unless-stopped"
         policy_changed = False
         stopped = False
+        running_secondaries: list[str] = []
+        secondaries_restarted = False
 
         def set_step(step):
             with self._lock:
                 if self._restore_op:
                     self._restore_op["step"] = step
 
+        def stop_running_secondaries():
+            nonlocal running_secondaries
+            with bridge._state_lock:
+                defs = copy.deepcopy(bridge._instances_items)
+                runtime = copy.deepcopy(bridge._instances_runtime)
+            running_secondaries = []
+            for defn in defs:
+                iid = defn.get("id")
+                if iid and runtime.get(iid, {}).get("running"):
+                    running_secondaries.append(iid)
+                    try:
+                        bridge._stop_secondary_container(defn)
+                    except Exception:
+                        pass
+
+        def restart_secondaries():
+            nonlocal secondaries_restarted
+            if secondaries_restarted or not running_secondaries:
+                return
+            secondaries_restarted = True
+            try:
+                bridge._refresh_instances_meta()
+            except Exception:
+                pass
+            with bridge._state_lock:
+                defs = copy.deepcopy(bridge._instances_items)
+            for iid in running_secondaries:
+                defn = next((d for d in defs if d.get("id") == iid), None)
+                if defn is None:
+                    continue
+                try:
+                    bridge._start_secondary_container(defn)
+                except Exception:
+                    pass
+            try:
+                bridge._refresh_instances_runtime()
+            except Exception:
+                pass
+
         try:
             set_step("Creando copia de seguridad previa…")
             self._create_backup_sync("pre-restore", internal=True)
-            set_step("Deteniendo el servidor…")
+            set_step("Deteniendo el servidor y las instancias…")
+            stop_running_secondaries()
             try:
                 old_policy = bridge._get_restart_policy() or "unless-stopped"
             except Exception:
@@ -783,6 +1153,10 @@ class ExtrasManager:
                         target = os.path.join(self.data_dir, BC_SUBDIR, child)
                         self._replace_path(os.path.join(bc_stage, child), target)
                     continue
+                if entry == "mc-instances":
+                    target = self._secondary_instances_root()
+                    self._replace_path(src, target)
+                    continue
                 target = os.path.join(self.data_dir, entry)
                 self._replace_path(src, target)
             set_step("Corrigiendo permisos…")
@@ -800,6 +1174,7 @@ class ExtrasManager:
                 pass
             if not ready:
                 raise RuntimeError("El servidor no respondió por RCON tras restaurar el backup.")
+            restart_secondaries()
             with self._lock:
                 self._restore_op = {"active": False, "step": "Completado", "done": True, "error": None, "name": name, "finishedAt": utc_now_iso()}
             bridge._add_action_log("ok", f"Backup «{name}» restaurado correctamente.")
@@ -815,6 +1190,8 @@ class ExtrasManager:
                         bridge._update_restart_policy(old_policy)
                 except Exception:
                     pass
+            if running_secondaries:
+                restart_secondaries()
             with self._lock:
                 self._restore_op = {"active": False, "step": "Error", "done": True, "error": message, "name": name, "finishedAt": utc_now_iso()}
             bridge._add_action_log("error", f"No se pudo restaurar el backup «{name}»: {message}")
@@ -848,10 +1225,66 @@ class ExtrasManager:
         except OSError:
             pass
 
+    def _instance_defs(self) -> list[dict]:
+        with self.bridge._state_lock:
+            return copy.deepcopy(self.bridge._instances_items or [])
+
+    def _instance_exists(self, instance_id: str) -> bool:
+        return any(str(d.get("id")) == str(instance_id) for d in self._instance_defs())
+
+    def _instance_label(self, instance_id: str) -> str:
+        for d in self._instance_defs():
+            if str(d.get("id")) == str(instance_id):
+                return str(d.get("worldName") or d.get("name") or instance_id)
+        return str(instance_id or "")
+
+    def _secondary_is_running(self, instance_id: str) -> bool:
+        with self.bridge._state_lock:
+            runtime = copy.deepcopy(self.bridge._instances_runtime or {})
+        if instance_id in runtime:
+            return bool(runtime[instance_id].get("running"))
+        defn = next((d for d in self._instance_defs() if str(d.get("id")) == str(instance_id)), None)
+        if defn is None:
+            return False
+        try:
+            return bool(self.bridge._secondary_is_running(defn))
+        except Exception:
+            return False
+
+    def _track_secondary_players(self, now: float) -> None:
+        """Rastrea jugadores en instancias secundarias para el apagado por inactividad."""
+        with self.bridge._state_lock:
+            defs = copy.deepcopy(self.bridge._instances_items or [])
+            runtime = copy.deepcopy(self.bridge._instances_runtime or {})
+        for defn in defs:
+            iid = defn.get("id")
+            if not iid:
+                continue
+            if not runtime.get(iid, {}).get("running"):
+                with self._lock:
+                    self._secondary_idle_since.pop(iid, None)
+                continue
+            container = self.bridge._secondary_container_name(defn)
+            try:
+                names = self.bridge._list_players_in(container)
+            except Exception:
+                names = None
+            if names is None:
+                continue
+            with self._lock:
+                if names:
+                    self._secondary_idle_since.pop(iid, None)
+                elif iid not in self._secondary_idle_since:
+                    self._secondary_idle_since[iid] = now
+
     def _normalize_task(self, payload: dict, existing: dict | None = None) -> dict:
         base = dict(existing or {})
         task_type = str(payload.get("type", base.get("type") or "")).strip().lower()
-        if task_type not in ("backup", "restart", "announce", "cleanup", "idle_stop", "summary"):
+        allowed_types = (
+            "backup", "restart", "announce", "cleanup", "idle_stop", "summary",
+            "maintenance", "secondary_start", "secondary_stop", "secondary_idle_stop",
+        )
+        if task_type not in allowed_types:
             raise _action_error("Tipo de tarea inválido.", 400)
         base["type"] = task_type
         if "enabled" in payload:
@@ -883,7 +1316,7 @@ class ExtrasManager:
                 base["message"] = message[:256]
         elif "message" in payload:
             base["message"] = str(payload.get("message") or "").strip()[:256]
-        if task_type == "idle_stop":
+        if task_type in ("idle_stop", "secondary_idle_stop"):
             try:
                 minutes = int(payload.get("minutes", base.get("minutes") or 30))
             except (TypeError, ValueError):
@@ -893,7 +1326,31 @@ class ExtrasManager:
             base["minutes"] = minutes
             base.setdefault("intervalMinutes", 0)
             base.setdefault("time", "")
-        if task_type in ("backup", "restart", "announce", "summary") and not base.get("time") and not int(base.get("intervalMinutes") or 0):
+        if task_type == "maintenance":
+            dest = str(payload.get("destinationId", base.get("destinationId") or "")).strip()
+            if not dest:
+                raise _action_error("Elige la instancia destino para el mantenimiento programado.", 400)
+            if not self._instance_exists(dest):
+                raise _action_error("La instancia destino del mantenimiento no existe.", 404)
+            base["destinationId"] = dest
+            if "delaySeconds" in payload:
+                try:
+                    delay = int(payload.get("delaySeconds") or 5)
+                except (TypeError, ValueError):
+                    raise _action_error("Retardo inválido.", 400)
+                if delay < 0 or delay > 300:
+                    raise _action_error("El retardo debe estar entre 0 y 300 segundos.", 400)
+                base["delaySeconds"] = delay
+            else:
+                base.setdefault("delaySeconds", 5)
+        elif task_type in ("secondary_start", "secondary_stop", "secondary_idle_stop"):
+            iid = str(payload.get("instanceId", base.get("instanceId") or "")).strip()
+            if not iid:
+                raise _action_error("Elige la instancia secundaria para esta tarea.", 400)
+            if not self._instance_exists(iid):
+                raise _action_error("La instancia secundaria no existe.", 404)
+            base["instanceId"] = iid
+        if task_type in ("backup", "restart", "announce", "summary", "maintenance", "secondary_start", "secondary_stop") and not base.get("time") and not int(base.get("intervalMinutes") or 0):
             raise _action_error("Indica una hora (HH:MM) o un intervalo en minutos.", 400)
         if task_type == "cleanup" and not int(base.get("intervalMinutes") or 0) and not base.get("time"):
             raise _action_error("Indica una hora (HH:MM) o un intervalo en minutos para la limpieza.", 400)
@@ -960,6 +1417,25 @@ class ExtrasManager:
                 self.bridge._add_action_log("info", "Limpieza programada: objetos del suelo eliminados y mundo guardado.")
         elif task_type == "idle_stop":
             self.stop_primary_server(reason=f"sin jugadores durante {task.get('minutes')} min")
+        elif task_type == "maintenance":
+            dest = str(task.get("destinationId") or "")
+            delay = task.get("delaySeconds")
+            self.bridge.start_soft_shutdown(dest, None, None, None, None, delay)
+            self.bridge._add_action_log("info", f"Mantenimiento programado iniciado: apagado suave hacia «{self._instance_label(dest)}».")
+        elif task_type == "secondary_start":
+            iid = str(task.get("instanceId") or "")
+            self.bridge.start_secondary(iid, force=False)
+            self.bridge._add_action_log("info", f"Instancia «{self._instance_label(iid)}» iniciada por horario.")
+        elif task_type == "secondary_stop":
+            iid = str(task.get("instanceId") or "")
+            self.bridge.stop_secondary(iid)
+            self.bridge._add_action_log("info", f"Instancia «{self._instance_label(iid)}» detenida por horario.")
+        elif task_type == "secondary_idle_stop":
+            iid = str(task.get("instanceId") or "")
+            self.bridge.stop_secondary(iid)
+            with self._lock:
+                self._secondary_idle_since.pop(iid, None)
+            self.bridge._add_action_log("info", f"Instancia «{self._instance_label(iid)}» detenida por inactividad.")
         elif task_type == "summary":
             self._refresh_summary(force=True)
             s = self._summary or {}
@@ -1013,6 +1489,15 @@ class ExtrasManager:
                     state = "offline"
                 if state == "online" and idle_since is not None and now - idle_since >= minutes * 60:
                     slot = f"idle-{date_key}-{int(idle_since // 60)}"
+                    if task.get("lastRunSlot") != slot:
+                        run = True
+            elif task_type == "secondary_idle_stop":
+                iid = str(task.get("instanceId") or "")
+                minutes = int(task.get("minutes") or 30)
+                with self._lock:
+                    idle_since = self._secondary_idle_since.get(iid)
+                if self._secondary_is_running(iid) and idle_since is not None and now - idle_since >= minutes * 60:
+                    slot = f"idle2-{iid}-{date_key}-{int(idle_since // 60)}"
                     if task.get("lastRunSlot") != slot:
                         run = True
             elif task.get("time") and task.get("time") == hhmm:
@@ -1287,8 +1772,92 @@ class ExtrasManager:
             raise _action_error("Tipo inválido: usa plugins o mods.", 400)
         return os.path.join(self.data_dir, kind)
 
+    def _collect_health_log_lines(self) -> list[tuple]:
+        lines: list[tuple] = []
+        try:
+            with self.bridge._state_lock:
+                entries = copy.deepcopy(list(self.bridge._log_ring)[-500:])
+            for entry in entries:
+                lines.append((entry.get("ts"), str(entry.get("level") or "info"), str(entry.get("text") or "")))
+        except Exception:
+            pass
+        latest = os.path.join(self.data_dir, "logs", "latest.log")
+        try:
+            st = os.stat(latest)
+            with open(latest, "r", encoding="utf-8", errors="replace") as handle:
+                raw = handle.readlines()[-800:]
+            start = 0
+            for idx, line in enumerate(raw):
+                if "starting minecraft server" in line.lower():
+                    start = idx
+            for line in raw[start:]:
+                text = line.strip()
+                if not text:
+                    continue
+                low = text.lower()
+                if any(k in low for k in ("error", "warn", "exception", "could not load", "failed to load", "unable to load", "unknown dependency", "missing dependency", "requires")):
+                    level = "error" if any(k in low for k in ("error", "exception", "failed", "could not", "unable", "unknown dependency", "missing dependency")) else "warn"
+                    lines.append((iso_from_epoch(st.st_mtime), level, text[:400]))
+        except OSError:
+            pass
+        return lines
+
+    def _scan_addon_health(self, entries: list[dict]) -> list[dict]:
+        keywords = (
+            "could not load", "error occurred while enabling", "error occurred while disabling",
+            "failed to load", "unable to load", "unknown dependency", "missing dependency",
+            "requires ", "incompatible", "unsupported", "cannot load", "invalid plugin",
+            "exception", "error",
+        )
+        tokens_by_file = []
+        for entry in entries:
+            meta = entry.get("metadata") or {}
+            tokens = {
+                str(entry.get("name") or "").lower(),
+                str(entry.get("name") or "").lower().removesuffix(".jar").removesuffix(".disabled"),
+                str(meta.get("id") or "").lower(),
+                str(meta.get("name") or "").lower(),
+            }
+            tokens = {t for t in tokens if len(t) >= 3}
+            tokens_by_file.append((entry, tokens))
+        errors: list[dict] = []
+        seen: set[tuple] = set()
+        for ts, level, text in self._collect_health_log_lines():
+            low = text.lower()
+            if not any(k in low for k in keywords):
+                continue
+            if level not in ("error", "warn", "fatal") and not any(k in low for k in ("could not load", "error occurred", "failed to load", "unknown dependency", "missing dependency", "exception", "invalid plugin", "cannot load", "unable to load")):
+                continue
+            if "starting minecraft server" in low or "done (" in low:
+                continue
+            matched = None
+            for entry, tokens in tokens_by_file:
+                if any(tok in low for tok in tokens):
+                    matched = entry
+                    break
+            if matched is None and not any(g in low for g in ("plugin", "mod ", "mods", "dependency", "dependenc")):
+                continue
+            key = (matched["file"] if matched else "", low[:180])
+            if key in seen:
+                continue
+            seen.add(key)
+            errors.append({
+                "file": matched["file"] if matched else None,
+                "name": matched["name"] if matched else None,
+                "level": level,
+                "message": text[:320],
+                "ts": ts,
+            })
+            if len(errors) >= 25:
+                break
+        return errors
+
     def refresh_addons(self, scan: bool = True) -> None:
-        result = {"plugins": [], "mods": [], "updates": {}, "checkedAt": self._addons.get("checkedAt"), "error": None, "engine": None}
+        result = {
+            "plugins": [], "mods": [], "updates": {}, "checkedAt": self._addons.get("checkedAt"),
+            "error": None, "engine": None,
+            "health": {"errors": [], "missingDependencies": [], "checkedAt": None},
+        }
         with self.bridge._state_lock:
             env = dict(self.bridge._primary_env)
         result["engine"] = str(env.get("TYPE") or "PAPER").upper()
@@ -1314,8 +1883,13 @@ class ExtrasManager:
                     st = os.stat(full)
                     size = int(st.st_size)
                     modified = iso_from_epoch(st.st_mtime)
+                    cache_key = (full, st.st_mtime_ns, size)
                 except OSError:
                     continue
+                meta = self._addon_meta_cache.get(cache_key)
+                if meta is None:
+                    meta = inspect_addon_file(full)
+                    self._addon_meta_cache[cache_key] = meta
                 entries.append({
                     "name": base_name,
                     "file": filename,
@@ -1323,8 +1897,46 @@ class ExtrasManager:
                     "enabled": enabled,
                     "sizeBytes": size,
                     "modifiedAt": modified,
+                    "metadata": copy.deepcopy(meta),
+                    "missingDependencies": [],
+                    "missingOptionalDependencies": [],
                 })
             result[kind] = entries
+        installed: set[str] = set()
+        for kind in ("plugins", "mods"):
+            for entry in result[kind]:
+                if not entry.get("enabled"):
+                    continue
+                meta = entry.get("metadata") or {}
+                installed.add(str(entry.get("name") or "").lower())
+                installed.add(re.sub(r"\.jar(?:\.disabled)?$", "", str(entry.get("name") or ""), flags=re.I).lower())
+                for key in ("id", "name"):
+                    if meta.get(key):
+                        installed.add(str(meta[key]).lower())
+                for provided in meta.get("provides") or []:
+                    installed.add(str(provided).lower())
+        missing_list = []
+        for kind in ("plugins", "mods"):
+            for entry in result[kind]:
+                meta = entry.get("metadata") or {}
+                missing = [
+                    dep for dep in (meta.get("depends") or [])
+                    if str(dep).lower() not in installed and str(dep).lower() not in BUILTIN_DEPENDENCIES
+                ]
+                optional = [
+                    dep for dep in (meta.get("optionalDepends") or [])
+                    if str(dep).lower() not in installed and str(dep).lower() not in BUILTIN_DEPENDENCIES
+                ]
+                entry["missingDependencies"] = missing
+                entry["missingOptionalDependencies"] = optional
+                if entry.get("enabled") and missing:
+                    missing_list.append({"file": entry["file"], "name": entry["name"], "missing": missing})
+        errors = self._scan_addon_health([e for kind in ("plugins", "mods") for e in result[kind]])
+        result["health"] = {
+            "errors": errors,
+            "missingDependencies": missing_list,
+            "checkedAt": utc_now_iso(),
+        }
         detected = {e["name"].lower() for kind in ("plugins", "mods") for e in result[kind] if e["enabled"]}
         def has(prefix):
             return any(n.startswith(prefix) for n in detected)
@@ -1448,15 +2060,209 @@ class ExtrasManager:
             raw = resp.read()
         return json.loads(raw.decode("utf-8", "replace")) if raw else {}
 
+    def _addon_version_tokens(self, entry: dict) -> tuple[str, list[str]]:
+        meta = entry.get("metadata") or {}
+        current = str(meta.get("version") or "").strip()
+        if not current:
+            match = re.search(r"[-_ ]v?(\d+(?:\.\d+)+)", str(entry.get("name") or ""))
+            if match:
+                current = match.group(1)
+        candidates: list[str] = []
+        raw_names = [meta.get("id"), meta.get("name"), entry.get("name")]
+        for raw in raw_names:
+            if not raw:
+                continue
+            text = re.sub(r"\.jar(?:\.disabled)?$", "", str(raw), flags=re.I)
+            text = re.sub(r"[-_ ]v?\d+(?:\.\d+)+.*$", "", text).strip()
+            if not text:
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+            for value in (slug, slug.replace("-bukkit", ""), slug.replace("-paper", "")):
+                value = value.strip("-")
+                if value and value not in candidates:
+                    candidates.append(value)
+        return current, candidates[:2]
+
+    @staticmethod
+    def _version_differs(current: str, latest: str, filename: str) -> bool:
+        latest_text = str(latest or "").strip()
+        if not latest_text:
+            return False
+        cur_text = str(current or "").strip()
+        if cur_text and cur_text.lower() == latest_text.lower():
+            return False
+        cur_num = re.search(r"\d+(?:\.\d+)+", cur_text)
+        lat_num = re.search(r"\d+(?:\.\d+)+", latest_text)
+        if cur_num and lat_num and cur_num.group(0) == lat_num.group(0):
+            return False
+        fname = str(filename or "").lower()
+        if latest_text.lower() in fname:
+            return False
+        if lat_num and lat_num.group(0) in fname:
+            return False
+        return True
+
+    def _lookup_hangar_update(self, entry: dict):
+        if entry.get("kind") != "plugins":
+            return None
+        current, candidates = self._addon_version_tokens(entry)
+        for slug in candidates:
+            try:
+                data = self._http_json(
+                    f"https://hangar.papermc.io/api/v1/projects/{urllib.parse.quote(slug)}/versions?limit=1&offset=0",
+                    timeout=8.0,
+                )
+            except Exception:
+                continue
+            versions = data.get("result") if isinstance(data, dict) else data
+            if not isinstance(versions, list) or not versions:
+                continue
+            latest = versions[0] if isinstance(versions[0], dict) else {}
+            latest_version = str(latest.get("name") or latest.get("version") or "").strip()
+            downloads = latest.get("downloads") if isinstance(latest.get("downloads"), dict) else {}
+            url = ""
+            for platform in ("PAPER", "WATERFALL", "VELOCITY"):
+                if downloads.get(platform):
+                    url = str(downloads[platform])
+                    break
+            if not url and downloads:
+                url = str(next(iter(downloads.values())))
+            if not url or not self._version_differs(current, latest_version, entry.get("file", "")):
+                continue
+            filename = os.path.basename(urllib.parse.urlparse(url).path) or entry.get("file", "")
+            if not filename.lower().endswith(".jar"):
+                filename = entry.get("name") or filename
+            return {
+                "kind": entry["kind"],
+                "name": entry["name"],
+                "currentFile": entry["file"],
+                "latestVersion": latest_version or "?",
+                "versionName": latest_version,
+                "downloadUrl": url,
+                "fileName": filename,
+                "sha1": "",
+                "projectId": f"hangar:{slug}",
+                "source": "Hangar",
+            }
+        return None
+
+    def _lookup_spiget_update(self, entry: dict):
+        if entry.get("kind") != "plugins":
+            return None
+        current, candidates = self._addon_version_tokens(entry)
+        meta = entry.get("metadata") or {}
+        query = str(meta.get("name") or entry.get("name") or "").split("-")[0].strip()
+        if not query:
+            return None
+        try:
+            results = self._http_json(
+                f"https://api.spiget.org/v2/search/resources/{urllib.parse.quote(query)}?field=name&size=10",
+                timeout=8.0,
+            )
+        except Exception:
+            return None
+        if not isinstance(results, list) or not results:
+            return None
+        normalized = {re.sub(r"[^a-z0-9]+", "", str(v).lower()) for v in candidates + [meta.get("name") or "", entry.get("name") or ""]}
+        normalized.discard("")
+        chosen = None
+        for item in results:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            item_name = re.sub(r"[^a-z0-9]+", "", str(item.get("name") or "").lower())
+            if item_name in normalized or any(n and (n in item_name or item_name in n) for n in normalized if len(n) >= 3):
+                chosen = item
+                break
+        if chosen is None:
+            return None
+        try:
+            latest = self._http_json(f"https://api.spiget.org/v2/resources/{chosen['id']}/versions/latest", timeout=8.0)
+        except Exception:
+            return None
+        latest_version = str((latest or {}).get("name") or (latest or {}).get("id") or "").strip()
+        if not self._version_differs(current, latest_version, entry.get("file", "")):
+            return None
+        return {
+            "kind": entry["kind"],
+            "name": entry["name"],
+            "currentFile": entry["file"],
+            "latestVersion": latest_version or "?",
+            "versionName": str((latest or {}).get("name") or ""),
+            "downloadUrl": f"https://api.spiget.org/v2/resources/{chosen['id']}/download",
+            "fileName": entry.get("file", ""),
+            "sha1": "",
+            "projectId": f"spiget:{chosen['id']}",
+            "source": "SpigotMC",
+        }
+
+    def _lookup_curseforge_update(self, entry: dict):
+        with self._lock:
+            api_key = str(self._settings.get("curseforgeApiKey") or "").strip()
+        if not api_key:
+            return None
+        current, candidates = self._addon_version_tokens(entry)
+        headers = {"x-api-key": api_key, "Accept": "application/json"}
+        mod = None
+        for slug in candidates:
+            try:
+                data = self._http_json(
+                    f"https://api.curseforge.com/v1/mods/search?gameId=432&slug={urllib.parse.quote(slug)}",
+                    headers=headers,
+                    timeout=8.0,
+                )
+            except Exception:
+                continue
+            mods = data.get("data") if isinstance(data, dict) else None
+            if isinstance(mods, list) and mods:
+                mod = mods[0]
+                break
+        if not isinstance(mod, dict) or not mod.get("id"):
+            return None
+        files = mod.get("latestFiles") if isinstance(mod.get("latestFiles"), list) else []
+        files = [f for f in files if isinstance(f, dict)]
+        if not files:
+            return None
+        latest_file = max(files, key=lambda f: str(f.get("fileDate") or f.get("dateModified") or ""))
+        latest_version = str(latest_file.get("displayName") or latest_file.get("fileName") or "").strip()
+        if not self._version_differs(current, latest_version, entry.get("file", "")):
+            return None
+        url = str(latest_file.get("downloadUrl") or "").strip()
+        if not url and latest_file.get("id"):
+            try:
+                data = self._http_json(
+                    f"https://api.curseforge.com/v1/mods/{mod['id']}/files/{latest_file['id']}/download-url",
+                    headers=headers,
+                    timeout=8.0,
+                )
+                url = str(data.get("data") or "").strip()
+            except Exception:
+                url = ""
+        if not url:
+            return None
+        filename = os.path.basename(urllib.parse.urlparse(url).path) or latest_file.get("fileName") or entry.get("file", "")
+        if not str(filename).lower().endswith(".jar"):
+            filename = latest_file.get("fileName") or entry.get("file", "")
+        return {
+            "kind": entry["kind"],
+            "name": entry["name"],
+            "currentFile": entry["file"],
+            "latestVersion": latest_version or "?",
+            "versionName": latest_version,
+            "downloadUrl": url,
+            "fileName": os.path.basename(str(filename)),
+            "sha1": "",
+            "projectId": f"curseforge:{mod['id']}",
+            "source": "CurseForge",
+        }
+
     def check_addon_updates(self, payload=None, user="panel") -> dict:
         self.refresh_addons()
         hashes = {}
         with self._lock:
             plugins = copy.deepcopy(self._addons.get("plugins") or [])
             mods = copy.deepcopy(self._addons.get("mods") or [])
-        for entry in plugins + mods:
-            if not entry.get("enabled"):
-                continue
+        all_entries = [e for e in plugins + mods if e.get("enabled")]
+        for entry in all_entries:
             full = os.path.join(self.data_dir, entry["kind"], entry["file"])
             if not os.path.isfile(full):
                 continue
@@ -1464,9 +2270,9 @@ class ExtrasManager:
                 sha1 = self._sha1_file(full)
             except OSError:
                 continue
-            hashes[sha1] = {"kind": entry["kind"], "name": entry["name"], "file": entry["file"]}
+            hashes[sha1] = {"kind": entry["kind"], "name": entry["name"], "file": entry["file"], "entry": entry}
         updates = {}
-        error = None
+        source_errors: list[str] = []
         if hashes:
             try:
                 response = self._http_json(
@@ -1497,15 +2303,31 @@ class ExtrasManager:
                         "fileName": primary.get("filename") or current["file"],
                         "sha1": new_sha1,
                         "projectId": version.get("project_id"),
+                        "source": "Modrinth",
                     }
             except Exception as exc:
-                error = f"No se pudo consultar Modrinth: {exc}"
+                source_errors.append(f"Modrinth: {exc}")
+        # Fuentes alternativas para los que no aparecieron en Modrinth.
+        for entry in all_entries:
+            if entry["file"] in updates:
+                continue
+            for lookup in (self._lookup_hangar_update, self._lookup_spiget_update, self._lookup_curseforge_update):
+                try:
+                    found = lookup(entry)
+                except Exception as exc:
+                    source_errors.append(f"{lookup.__name__.replace('_lookup_', '').replace('_update', '').title()}: {exc}")
+                    found = None
+                if found and found.get("downloadUrl"):
+                    updates[entry["file"]] = found
+                    break
+        error = source_errors[0] if source_errors and not updates else None
         with self._lock:
             self._addons["updates"] = updates
             self._addons["checkedAt"] = utc_now_iso()
             self._addons["error"] = error
+            self._addons["sourceErrors"] = source_errors[:5]
         self.audit(user, "addon.checkUpdates", f"{len(updates)} actualización(es)")
-        return {"updates": updates, "error": error}
+        return {"updates": updates, "error": error, "sourceErrors": source_errors[:5]}
 
     def update_addon(self, payload: dict, user="panel") -> dict:
         payload = payload or {}
@@ -1560,6 +2382,165 @@ class ExtrasManager:
         return {"installed": target_name, "version": update.get("latestVersion")}
 
     # ----------------------------------------------------------- server update
+    def _latest_minecraft_release(self) -> str:
+        data = self._http_json("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json", timeout=10.0)
+        latest = ((data or {}).get("latest") or {}).get("release")
+        if not latest:
+            raise RuntimeError("El manifiesto de Mojang no devolvió la última versión.")
+        return str(latest)
+
+    def _check_server_update_for_engine(self, engine: str, env: dict, current_version: str) -> dict:
+        info = {
+            "engine": engine,
+            "currentVersion": current_version,
+            "latestVersion": None,
+            "latestBuild": None,
+            "available": False,
+            "checkedAt": utc_now_iso(),
+            "error": None,
+            "envChanges": {},
+            "source": "",
+        }
+        current_mc_match = re.search(r"(\d+\.\d+(?:\.\d+)?)", current_version)
+        current_mc = current_mc_match.group(1) if current_mc_match else str(env.get("VERSION") or "").strip()
+
+        if engine == "PAPER":
+            info["source"] = "PaperMC API"
+            versions = self._http_json("https://api.papermc.io/v2/projects/paper", timeout=10.0).get("versions") or []
+            target_version = current_mc if current_mc in versions else None
+            if not target_version:
+                target_version = versions[-1] if versions else None
+            if not target_version:
+                raise RuntimeError("La API de Paper no devolvió versiones.")
+            builds = self._http_json(f"https://api.papermc.io/v2/projects/paper/versions/{urllib.parse.quote(target_version)}/builds", timeout=10.0).get("builds") or []
+            if not builds:
+                raise RuntimeError("La API de Paper no devolvió builds.")
+            latest = max(builds, key=lambda b: int(b.get("build") or 0))
+            latest_build = int(latest.get("build") or 0)
+            current_build = 0
+            m_build = re.search(r"-\s*(\d+)(?:-|\b)", current_version)
+            if m_build:
+                current_build = int(m_build.group(1))
+            info["latestVersion"] = target_version
+            info["latestBuild"] = latest_build
+            info["available"] = bool(latest_build > current_build or target_version not in current_version)
+            info["envChanges"] = {"VERSION": target_version}
+            return info
+
+        if engine == "PURPUR":
+            info["source"] = "PurpurMC API"
+            data = self._http_json("https://api.purpurmc.org/v2/purpur", timeout=10.0)
+            versions = data.get("versions") if isinstance(data, dict) else None
+            if not isinstance(versions, list) or not versions:
+                raise RuntimeError("La API de Purpur no devolvió versiones.")
+            target_version = current_mc if current_mc in versions else str(versions[-1])
+            detail = self._http_json(f"https://api.purpurmc.org/v2/purpur/{urllib.parse.quote(target_version)}", timeout=10.0)
+            builds = ((detail or {}).get("builds") or {}) if isinstance(detail, dict) else {}
+            latest_build = str(builds.get("latest") or "").strip()
+            if not latest_build:
+                raise RuntimeError("La API de Purpur no devolvió builds.")
+            current_build = str(env.get("PURPUR_BUILD") or "").strip()
+            info["latestVersion"] = target_version
+            info["latestBuild"] = int(latest_build) if latest_build.isdigit() else latest_build
+            info["available"] = bool(target_version not in current_version or (current_build and current_build != latest_build))
+            info["envChanges"] = {"VERSION": target_version, "PURPUR_BUILD": latest_build}
+            return info
+
+        if engine == "SPIGOT":
+            info["source"] = "SpigotMC"
+            data = self._http_json("https://hub.spigotmc.org/versions/", timeout=10.0)
+            versions = []
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, str):
+                        versions.append(item)
+                    elif isinstance(item, dict) and item.get("name"):
+                        versions.append(str(item["name"]))
+            versions = [v for v in versions if re.match(r"^\d+\.\d+(?:\.\d+)?$", v)]
+            if not versions:
+                raise RuntimeError("SpigotMC no devolvió versiones.")
+            latest_version = versions[-1]
+            info["latestVersion"] = latest_version
+            info["available"] = bool(latest_version not in current_version and str(env.get("VERSION") or "").strip() != latest_version)
+            info["envChanges"] = {"VERSION": latest_version}
+            return info
+
+        if engine in ("VANILLA",):
+            info["source"] = "Mojang"
+            latest_version = self._latest_minecraft_release()
+            info["latestVersion"] = latest_version
+            info["available"] = bool(latest_version not in current_version)
+            info["envChanges"] = {"VERSION": latest_version}
+            return info
+
+        if engine in ("FABRIC", "QUILT"):
+            info["source"] = "Fabric Meta" if engine == "FABRIC" else "Quilt Meta"
+            url = "https://meta.fabricmc.net/v2/versions/game" if engine == "FABRIC" else "https://meta.quiltmc.org/v3/versions/game"
+            data = self._http_json(url, timeout=10.0)
+            entries = data if isinstance(data, list) else []
+            latest_version = ""
+            for item in entries:
+                if isinstance(item, dict) and item.get("version") and (item.get("stable") is True or not latest_version):
+                    latest_version = str(item["version"])
+                    if item.get("stable") is True:
+                        break
+            if not latest_version:
+                latest_version = self._latest_minecraft_release()
+            info["latestVersion"] = latest_version
+            info["available"] = bool(latest_version not in current_version)
+            info["envChanges"] = {"VERSION": latest_version}
+            return info
+
+        if engine == "FORGE":
+            info["source"] = "MinecraftForge"
+            data = self._http_json("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json", timeout=10.0)
+            promos = data.get("promos") if isinstance(data, dict) else None
+            if not isinstance(promos, dict) or not promos:
+                raise RuntimeError("Forge no devolvió promociones.")
+            mc_versions = sorted({key.rsplit("-", 1)[0] for key in promos if key.endswith(("-latest", "-recommended"))}, key=lambda v: [int(x) if x.isdigit() else 0 for x in v.split(".")])
+            if not mc_versions:
+                raise RuntimeError("Forge no devolvió versiones de Minecraft.")
+            latest_mc = mc_versions[-1]
+            forge_version = str(promos.get(f"{latest_mc}-recommended") or promos.get(f"{latest_mc}-latest") or "")
+            if not forge_version:
+                raise RuntimeError("Forge no devolvió versión para la última MC.")
+            info["latestVersion"] = f"{latest_mc}-{forge_version}"
+            info["available"] = bool(forge_version not in current_version and str(env.get("FORGE_VERSION") or "").strip() != forge_version)
+            info["envChanges"] = {"VERSION": latest_mc, "FORGE_VERSION": forge_version}
+            return info
+
+        if engine == "NEOFORGE":
+            info["source"] = "NeoForge Maven"
+            req = urllib.request.Request("https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml", headers={"User-Agent": "bloque-central/panel"})
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                xml = resp.read().decode("utf-8", "replace")
+            latest_match = re.search(r"<latest>([^<]+)</latest>", xml) or re.search(r"<release>([^<]+)</release>", xml)
+            latest_version = latest_match.group(1).strip() if latest_match else ""
+            if not latest_version:
+                versions = re.findall(r"<version>([^<]+)</version>", xml)
+                latest_version = versions[-1] if versions else ""
+            if not latest_version:
+                raise RuntimeError("NeoForge no devolvió versiones.")
+            parts = latest_version.split(".")
+            mc_version = ""
+            if len(parts) >= 2 and parts[0].isdigit():
+                major = parts[0]
+                minor = parts[1]
+                mc_version = f"1.{major}.{minor}" if minor != "0" else f"1.{major}"
+            env_changes = {"NEOFORGE_VERSION": latest_version}
+            if mc_version:
+                env_changes["VERSION"] = mc_version
+            info["latestVersion"] = latest_version
+            info["latestBuild"] = latest_version
+            info["available"] = bool(latest_version not in current_version and str(env.get("NEOFORGE_VERSION") or "").strip() != latest_version)
+            info["envChanges"] = env_changes
+            return info
+
+        raise RuntimeError(
+            f"Actualización automática no disponible para el motor {engine}. "
+            "Soportados: PAPER, PURPUR, SPIGOT, VANILLA, FABRIC, QUILT, FORGE y NEOFORGE."
+        )
+
     def check_server_update(self, payload=None, user="panel") -> dict:
         with self.bridge._state_lock:
             env = dict(self.bridge._primary_env)
@@ -1573,37 +2554,13 @@ class ExtrasManager:
             "available": False,
             "checkedAt": utc_now_iso(),
             "error": None,
+            "envChanges": {},
+            "source": "",
         }
-        if engine not in ("PAPER", "SPIGOT", "PURPUR"):
-            info["error"] = f"La comprobación automática solo está disponible para Paper/Spigot/Purpur (motor actual: {engine})."
-        else:
-            try:
-                project = "paper" if engine == "PAPER" else "spigot"
-                if engine == "PAPER":
-                    versions = self._http_json("https://api.papermc.io/v2/projects/paper", timeout=10.0).get("versions") or []
-                    match = re.search(r"(\d+\.\d+(?:\.\d+)?)", current_version)
-                    target_version = match.group(1) if match else str(env.get("VERSION") or "").strip()
-                    if not target_version or target_version.upper() in ("LATEST", "SNAPSHOT", "RELEASE") or target_version not in versions:
-                        target_version = versions[-1] if versions else None
-                    if not target_version:
-                        raise RuntimeError("La API de Paper no devolvió versiones.")
-                    builds = self._http_json(f"https://api.papermc.io/v2/projects/paper/versions/{urllib.parse.quote(target_version)}/builds", timeout=10.0).get("builds") or []
-                    if not builds:
-                        raise RuntimeError("La API de Paper no devolvió builds.")
-                    latest = max(builds, key=lambda b: int(b.get("build") or 0))
-                    latest_build = int(latest.get("build") or 0)
-                    current_build = 0
-                    m_build = re.search(r"-\s*(\d+)(?:-|\b)", current_version)
-                    if m_build:
-                        current_build = int(m_build.group(1))
-                    info["latestVersion"] = target_version
-                    info["latestBuild"] = latest_build
-                    info["available"] = bool(latest_build > current_build or (target_version and target_version not in current_version))
-                else:
-                    versions = self._http_json("https://hub.spigotmc.org/versions/", timeout=10.0)
-                    info["error"] = "La actualización automática de Spigot no está soportada; usa Paper."
-            except Exception as exc:
-                info["error"] = f"No se pudo consultar la API de Paper: {exc}"
+        try:
+            info = self._check_server_update_for_engine(engine, env, current_version)
+        except Exception as exc:
+            info["error"] = f"No se pudo consultar la actualización de {engine}: {exc}"
         with self._lock:
             self._server_update = info
         self.audit(user, "server.checkUpdate", f"{engine}: {info.get('latestVersion')} build {info.get('latestBuild')}")
@@ -1617,6 +2574,9 @@ class ExtrasManager:
         if not info.get("available") or not info.get("latestVersion"):
             raise _action_error("No hay una actualización disponible. Pulsa primero «Comprobar actualización».", 409)
         target_version = info["latestVersion"]
+        env_changes = info.get("envChanges") or {"VERSION": target_version}
+        if not isinstance(env_changes, dict) or not env_changes:
+            env_changes = {"VERSION": target_version}
         with self._lock:
             self._server_update_op = {"active": True, "step": "Preparando actualización…", "done": False, "error": None, "targetVersion": target_version, "startedAt": utc_now_iso()}
 
@@ -1630,7 +2590,7 @@ class ExtrasManager:
                 with self._lock:
                     if self._server_update_op:
                         self._server_update_op["step"] = f"Recreando contenedor con versión {target_version}…"
-                self._recreate_primary_env({"VERSION": target_version})
+                self._recreate_primary_env(env_changes)
                 with self._lock:
                     if self._server_update_op:
                         self._server_update_op["step"] = "Esperando a que el servidor arranque…"
@@ -1646,7 +2606,7 @@ class ExtrasManager:
                     self._server_update["available"] = False
                     self._server_update["currentVersion"] = target_version
                 bridge._add_action_log("ok", f"Servidor actualizado a {target_version}.")
-                self.audit(user, "server.update", f"VERSION={target_version}")
+                self.audit(user, "server.update", json.dumps(env_changes, ensure_ascii=False))
                 self.notify("Servidor actualizado", f"El servidor se actualizó a la versión {target_version}.", kind="info", notification_id="bloque_central_server_update")
             except Exception as exc:
                 message = str(exc)
@@ -1656,8 +2616,8 @@ class ExtrasManager:
                 bridge._set_last_error("server-update", f"No se pudo actualizar el servidor: {message}", "Actualizar servidor")
 
         threading.Thread(target=worker, name="bc-server-update", daemon=True).start()
-        self.audit(user, "server.update.start", f"VERSION={target_version}")
-        return {"started": True, "targetVersion": target_version}
+        self.audit(user, "server.update.start", json.dumps(env_changes, ensure_ascii=False))
+        return {"started": True, "targetVersion": target_version, "envChanges": env_changes}
 
     def _recreate_primary_env(self, changes: dict) -> None:
         bridge = self.bridge
@@ -2098,6 +3058,9 @@ class ExtrasManager:
             "webhookUrl": "",
             "telegramBotToken": "",
             "telegramChatId": "",
+            "discordBotToken": "",
+            "discordChannelId": "",
+            "curseforgeApiKey": "",
             "chatBridgeToken": secrets.token_urlsafe(18),
             "haSensors": True,
             "notifyJoinLeave": True,
@@ -2150,7 +3113,7 @@ class ExtrasManager:
                 if value and not re.match(r"^https?://", value, re.I):
                     raise _action_error("La URL debe empezar por http:// o https://", 400)
                 settings[key] = value[:500]
-        for key in ("telegramBotToken", "telegramChatId"):
+        for key in ("telegramBotToken", "telegramChatId", "discordBotToken", "discordChannelId", "curseforgeApiKey"):
             if key in payload:
                 settings[key] = str(payload.get(key) or "").strip()[:300]
         for key in ("haSensors", "notifyJoinLeave", "notifyChat", "notifyErrors", "notifyBackups", "idleStopEnabled"):
@@ -2184,6 +3147,7 @@ class ExtrasManager:
     def integrations_state(self) -> dict:
         with self._lock:
             data = copy.deepcopy(self._settings)
+            data["discordGateway"] = copy.deepcopy(self._discord_gateway_state)
         data["haTokenPresent"] = bool(str(os.environ.get("SUPERVISOR_TOKEN") or "").strip())
         data["chatBridgePath"] = "/api/bridge/chat"
         return data
@@ -2232,7 +3196,12 @@ class ExtrasManager:
                 except Exception:
                     pass
             webhook = str(settings.get("webhookUrl") or "").strip()
-            if webhook:
+            dc_token = str(settings.get("discordBotToken") or "").strip()
+            dc_channel = str(settings.get("discordChannelId") or "").strip()
+            sent_discord = False
+            if dc_token and dc_channel:
+                sent_discord = self._discord_send_message(f"**{title}**\n{message}"[:1900], dc_token, dc_channel)
+            if webhook and not sent_discord:
                 try:
                     if "discord.com/api/webhooks" in webhook or "discordapp.com/api/webhooks" in webhook:
                         payload = {"content": f"**{title}**\n{message}"[:1900]}
@@ -2306,13 +3275,18 @@ class ExtrasManager:
         with self._lock:
             settings = copy.deepcopy(self._settings)
         webhook = str(settings.get("webhookUrl") or "").strip()
+        dc_token = str(settings.get("discordBotToken") or "").strip()
+        dc_channel = str(settings.get("discordChannelId") or "").strip()
         tg_token = str(settings.get("telegramBotToken") or "").strip()
         tg_chat = str(settings.get("telegramChatId") or "").strip()
-        if not webhook and not (tg_token and tg_chat):
+        if not webhook and not (dc_token and dc_channel) and not (tg_token and tg_chat):
             return
 
         def worker():
-            if webhook:
+            sent_discord = False
+            if dc_token and dc_channel:
+                sent_discord = self._discord_send_message(text[:1900], dc_token, dc_channel)
+            if webhook and not sent_discord:
                 try:
                     if "discord.com/api/webhooks" in webhook or "discordapp.com/api/webhooks" in webhook:
                         payload = {"content": text[:1900]}
@@ -2332,6 +3306,151 @@ class ExtrasManager:
                     pass
 
         threading.Thread(target=worker, name="bc-chat-fwd", daemon=True).start()
+
+    # ----------------------------------------------------- Discord (bot real)
+    def _discord_send_message(self, text: str, token: str, channel_id: str) -> bool:
+        try:
+            self._post_json(
+                f"https://discord.com/api/v10/channels/{urllib.parse.quote(channel_id)}/messages",
+                {"content": str(text)[:1900]},
+                headers={"Authorization": f"Bot {token}"},
+                timeout=5.0,
+            )
+            return True
+        except Exception:
+            return False
+
+    def _handle_discord_message(self, data: dict, channel_id: str, token: str = "") -> bool:
+        """Procesa un evento MESSAGE_CREATE del gateway y lo reenvía al chat de Minecraft."""
+        if not isinstance(data, dict):
+            return False
+        if str(data.get("channel_id") or "") != str(channel_id):
+            return False
+        author = data.get("author") if isinstance(data.get("author"), dict) else {}
+        if author.get("bot") or author.get("system"):
+            return False
+        content = re.sub(r"\s+", " ", str(data.get("content") or "")).strip()
+        if not content:
+            return False
+        raw_name = str(author.get("global_name") or author.get("username") or "Discord")
+        name = re.sub(r"[^A-Za-z0-9_. -]", "", raw_name)[:24] or "Discord"
+        message = content[:200]
+        output = self.bridge._rcon_safe(f"say [Discord] {name}: {message}")
+        if output is None:
+            return False
+        with self._lock:
+            self._discord_gateway_state["lastEventAt"] = utc_now_iso()
+        self.audit("discord", "chat.inbound", f"{name}: {message}")
+        return True
+
+    def _ensure_discord_gateway(self) -> None:
+        with self._lock:
+            settings = copy.deepcopy(self._settings)
+            thread = self._discord_thread
+            signature = self._discord_signature
+        token = str(settings.get("discordBotToken") or "").strip()
+        channel_id = str(settings.get("discordChannelId") or "").strip()
+        if not token or not channel_id:
+            with self._lock:
+                if self._discord_signature is not None:
+                    self._discord_signature = None
+                    self._discord_gateway_state.update({"connected": False, "connecting": False, "lastError": None, "channelId": "", "user": None})
+            return
+        sig = (token, channel_id)
+        if signature == sig and thread is not None and thread.is_alive():
+            return
+        with self._lock:
+            self._discord_signature = sig
+            self._discord_gateway_state = {
+                "connected": False, "connecting": True, "lastError": None,
+                "channelId": channel_id, "user": None, "lastEventAt": None,
+            }
+            self._discord_thread = threading.Thread(
+                target=self._discord_gateway_loop, args=(token, channel_id),
+                name="bc-discord-gateway", daemon=True,
+            )
+            self._discord_thread.start()
+
+    def _discord_gateway_loop(self, token: str, channel_id: str) -> None:
+        bridge = self.bridge
+        seq = None
+        backoff = 3.0
+        while not bridge._stop_event.is_set():
+            with self._lock:
+                current = copy.deepcopy(self._settings)
+            if str(current.get("discordBotToken") or "").strip() != token or str(current.get("discordChannelId") or "").strip() != channel_id:
+                break
+            ws = None
+            try:
+                ws = _DiscordWS()
+                ws.connect()
+                hello = ws.recv_json(timeout=10.0)
+                if not isinstance(hello, dict) or hello.get("op") != 10:
+                    raise ConnectionError("El gateway de Discord no envió HELLO.")
+                interval = max(5.0, float(((hello.get("d") or {}).get("heartbeat_interval")) or 41250) / 1000.0)
+                ws.send_json({
+                    "op": 2,
+                    "d": {
+                        "token": token,
+                        "intents": (1 << 9) | (1 << 15),
+                        "properties": {"os": "linux", "browser": "bloque-central", "device": "bloque-central"},
+                    },
+                })
+                next_heartbeat = time.time() + interval
+                while not bridge._stop_event.is_set():
+                    with self._lock:
+                        live = copy.deepcopy(self._settings)
+                    if str(live.get("discordBotToken") or "").strip() != token or str(live.get("discordChannelId") or "").strip() != channel_id:
+                        break
+                    wait = max(0.1, min(interval, next_heartbeat - time.time()))
+                    try:
+                        msg = ws.recv_json(timeout=wait)
+                    except (TimeoutError, socket.timeout):
+                        ws.send_json({"op": 1, "d": seq})
+                        next_heartbeat = time.time() + interval
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("s") is not None:
+                        seq = msg.get("s")
+                    op = msg.get("op")
+                    if op == 1:
+                        ws.send_json({"op": 1, "d": seq})
+                        next_heartbeat = time.time() + interval
+                    elif op in (7, 9):
+                        break
+                    elif op == 0:
+                        event = str(msg.get("t") or "")
+                        payload = msg.get("d") if isinstance(msg.get("d"), dict) else {}
+                        if event == "READY":
+                            user = payload.get("user") if isinstance(payload.get("user"), dict) else {}
+                            with self._lock:
+                                self._discord_gateway_state.update({
+                                    "connected": True, "connecting": False, "lastError": None,
+                                    "channelId": channel_id,
+                                    "user": str(user.get("username") or user.get("id") or ""),
+                                })
+                            backoff = 3.0
+                        elif event == "MESSAGE_CREATE":
+                            self._handle_discord_message(payload, channel_id, token)
+                    if time.time() >= next_heartbeat:
+                        ws.send_json({"op": 1, "d": seq})
+                        next_heartbeat = time.time() + interval
+            except Exception as exc:
+                with self._lock:
+                    self._discord_gateway_state.update({
+                        "connected": False, "connecting": False,
+                        "lastError": str(exc)[:200], "channelId": channel_id,
+                    })
+                backoff = min(30.0, backoff * 1.7)
+            finally:
+                if ws is not None:
+                    ws.close()
+                with self._lock:
+                    self._discord_gateway_state["connected"] = False
+                    self._discord_gateway_state["connecting"] = False
+            if bridge._stop_event.wait(backoff):
+                break
 
     def poll_telegram(self, now=None) -> None:
         now = time.time() if now is None else float(now)
@@ -2453,11 +3572,19 @@ class ExtrasManager:
         except Exception:
             pass
         try:
+            self._track_secondary_players(now)
+        except Exception:
+            pass
+        try:
             self.tick_scheduler(now)
         except Exception as exc:
             print(f"[bloque-central] Aviso programador: {exc}", flush=True)
         try:
             self.poll_telegram(now)
+        except Exception:
+            pass
+        try:
+            self._ensure_discord_gateway()
         except Exception:
             pass
         try:
@@ -2569,6 +3696,10 @@ class ExtrasManager:
             return self.delete_addon(payload, user)
         if action == "addon_check_updates":
             return self.check_addon_updates(payload, user)
+        if action == "addon_health":
+            self.refresh_addons()
+            with self._lock:
+                return {"health": copy.deepcopy(self._addons.get("health") or {})}
         if action == "addon_update":
             return self.update_addon(payload, user)
         if action == "server_check_update":

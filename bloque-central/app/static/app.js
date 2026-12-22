@@ -312,10 +312,14 @@
   }
 
   function taskScheduleLabel(task) {
+    const target = task.destinationId
+      ? ` · destino: ${task.destinationId}`
+      : (task.instanceId ? ` · instancia: ${task.instanceId}` : '');
     if (task.type === 'idle_stop') return `Tras ${task.minutes || 30} min sin jugadores`;
-    if (task.time) return `Cada día a las ${task.time}`;
-    if (Number(task.intervalMinutes) > 0) return `Cada ${task.intervalMinutes} min`;
-    return 'Sin horario';
+    if (task.type === 'secondary_idle_stop') return `Tras ${task.minutes || 30} min sin jugadores${target}`;
+    if (task.time) return `Cada día a las ${task.time}${target}`;
+    if (Number(task.intervalMinutes) > 0) return `Cada ${task.intervalMinutes} min${target}`;
+    return `Sin horario${target}`;
   }
 
   const TASK_TYPE_META = {
@@ -325,6 +329,10 @@
     cleanup: 'Limpieza de objetos',
     idle_stop: 'Apagado por inactividad',
     summary: 'Resumen diario/semanal',
+    maintenance: 'Mantenimiento programado (apagado suave)',
+    secondary_start: 'Encender instancia secundaria',
+    secondary_stop: 'Apagar instancia secundaria',
+    secondary_idle_stop: 'Apagar instancia por inactividad',
   };
 
   function renderSparkline(samples, key, { color = '#3b82f6', max = null, height = 56, width = 320, suffix = '' } = {}) {
@@ -3186,7 +3194,17 @@
                   <option value="announce">Anuncio recurrente</option>
                   <option value="cleanup">Limpieza de objetos</option>
                   <option value="summary">Resumen diario/semanal</option>
-                  <option value="idle_stop">Apagado por inactividad</option>
+                  <option value="maintenance">Mantenimiento programado (apagado suave)</option>
+                  <option value="secondary_start">Encender instancia secundaria</option>
+                  <option value="secondary_stop">Apagar instancia secundaria</option>
+                  <option value="secondary_idle_stop">Apagar instancia por inactividad</option>
+                  <option value="idle_stop">Apagado del principal por inactividad</option>
+                </select>
+              </label>
+              <label class="field"><span>Instancia (secundaria o destino de mantenimiento)</span>
+                <select class="input" id="task-instance-input" name="instanceId">
+                  <option value="">— Ninguna —</option>
+                  ${instances.map((i) => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.name || i.worldName || i.id)}</option>`).join('')}
                 </select>
               </label>
               <label class="field"><span>Hora diaria (HH:MM, opcional)</span>
@@ -3221,7 +3239,8 @@
     const stats = e.stats || { samples: [], peaks: {}, alerts: [] };
     const summary = e.summary || stats.summary || {};
     const alerts = e.alerts || [];
-    const addons = e.addons || { plugins: [], mods: [], updates: {} };
+    const addons = e.addons || { plugins: [], mods: [], updates: {}, health: { errors: [], missingDependencies: [] } };
+    const addonHealth = addons.health || { errors: [], missingDependencies: [] };
     const serverUpdate = e.serverUpdate || {};
     const tools = e.tools || {};
     const mapState = e.map || { players: [] };
@@ -3237,11 +3256,13 @@
       const rows = list.length
         ? list.map((item) => {
             const update = (addons.updates || {})[item.file] || Object.values(addons.updates || {}).find((u) => u.kind === kind && (u.name === item.name || u.currentFile === item.file));
+            const meta = item.metadata || {};
+            const missing = item.missingDependencies || [];
             return `
               <div class="data-row">
                 <div class="data-main">
-                  <strong>${escapeHtml(item.name)} ${item.enabled ? '<span class="mini-pill tone-green"><span class="badge-dot"></span> activo</span>' : '<span class="mini-pill">desactivado</span>'} ${update ? `<span class="mini-pill tone-amber">actualización ${escapeHtml(update.latestVersion)}</span>` : ''}</strong>
-                  <small>${escapeHtml(formatBytes(item.sizeBytes))} · ${escapeHtml(formatLogTime(item.modifiedAt) || '')}</small>
+                  <strong>${escapeHtml(item.name)} ${item.enabled ? '<span class="mini-pill tone-green"><span class="badge-dot"></span> activo</span>' : '<span class="mini-pill">desactivado</span>'} ${update ? `<span class="mini-pill tone-amber">actualización ${escapeHtml(update.latestVersion)}${update.source ? ` · ${escapeHtml(update.source)}` : ''}</span>` : ''} ${missing.length ? `<span class="mini-pill tone-red">faltan: ${escapeHtml(missing.join(', '))}</span>` : ''}</strong>
+                  <small>${meta.version ? `v${escapeHtml(String(meta.version))} · ` : ''}${escapeHtml(formatBytes(item.sizeBytes))} · ${escapeHtml(formatLogTime(item.modifiedAt) || '')}</small>
                 </div>
                 <div class="data-actions">
                   ${update ? `<button type="button" class="btn btn-gold btn-sm" data-action="addon-update" data-kind="${kind}" data-name="${escapeHtml(item.name)}">${icon('upload')} Actualizar a ${escapeHtml(update.latestVersion)}</button>` : ''}
@@ -3318,12 +3339,16 @@
               <p class="section-sub">Motor detectado: ${escapeHtml(addons.engine || '—')} · los cambios requieren reiniciar el servidor.</p>
             </div>
             <div class="card-head-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-action="addon-refresh-health">${icon('shield')} Revisar salud</button>
               <button type="button" class="btn btn-ghost btn-sm" data-action="addon-check-updates">${icon('rotate')} Buscar actualizaciones</button>
               <span class="chip">${addons.checkedAt ? `Revisado ${escapeHtml(formatLogTime(addons.checkedAt) || '')}` : 'Sin revisar'}</span>
             </div>
           </div>
           ${addons.error ? `<div class="op-banner is-error">${icon('alert')} <span>${escapeHtml(addons.error)}</span></div>` : ''}
+          ${(addonHealth.missingDependencies || []).length ? `<div class="op-banner is-error">${icon('alert')} <span><strong>Dependencias faltantes:</strong> ${addonHealth.missingDependencies.map((d) => `${escapeHtml(d.name)} → ${escapeHtml((d.missing || []).join(', '))}`).join(' · ')}</span></div>` : ''}
+          ${(addonHealth.errors || []).length ? `<div class="op-banner is-error">${icon('alert')} <div><strong>Errores de carga detectados en la consola:</strong>${addonHealth.errors.slice(0, 5).map((err) => `<div class="health-error-line">${err.name ? `<strong>${escapeHtml(err.name)}:</strong> ` : ''}${escapeHtml(err.message)}</div>`).join('')}</div></div>` : ''}
           <div class="addons-grid">${addonSection('plugins', 'Plugins')}${addonSection('mods', 'Mods')}</div>
+          <p class="section-hint">${icon('info')} Las actualizaciones se buscan en Modrinth, Hangar (plugins), SpigotMC (Spiget) y CurseForge (si configuras su API key en Sistema).</p>
         </section>
 
         <section class="card">
@@ -3339,7 +3364,7 @@
           ${serverUpdate.error ? `<div class="op-banner is-error">${icon('alert')} <span>${escapeHtml(serverUpdate.error)}</span></div>` : ''}
           ${updateOp ? (updateOp.active ? `<div class="op-banner is-active">${icon('loader', 'spin')} <span>${escapeHtml(updateOp.step || 'Actualizando…')}</span></div>` : updateOp.error ? `<div class="op-banner is-error">${icon('alert')} <span>${escapeHtml(updateOp.error)}</span></div>` : updateOp.done ? `<div class="op-banner is-ok">${icon('check')} <span>Servidor actualizado a ${escapeHtml(updateOp.targetVersion || '')}.</span></div>` : '') : ''}
           ${serverUpdateBlock}
-          ${!serverUpdate.available && !serverUpdate.error ? `<p class="section-hint">${icon('info')} Pulsa «Comprobar actualización» para consultar la última build de Paper. La actualización recrea el contenedor conservando variables, puertos y volumen, con backup previo.</p>` : ''}
+          ${!serverUpdate.available && !serverUpdate.error ? `<p class="section-hint">${icon('info')} Pulsa «Comprobar actualización» para consultar la última versión de Paper, Purpur, Spigot, Vanilla, Fabric, Quilt, Forge o NeoForge (según el motor configurado). La actualización crea un backup y recrea el contenedor conservando variables, puertos y volumen.</p>` : ''}
         </section>
 
         <div class="two-col">
@@ -3449,6 +3474,15 @@
               <label class="field"><span>Chat ID de Telegram</span>
                 <input class="input" id="int-tg-chat" type="text" placeholder="-100123456789" value="${escapeHtml(cfg.telegramChatId || '')}" />
               </label>
+              <label class="field"><span>Token del bot de Discord (para leer y escribir)</span>
+                <input class="input" id="int-discord-token" type="password" placeholder="MTIz…" value="${escapeHtml(cfg.discordBotToken || '')}" autocomplete="off" />
+              </label>
+              <label class="field"><span>ID del canal de Discord</span>
+                <input class="input" id="int-discord-channel" type="text" placeholder="123456789012345678" value="${escapeHtml(cfg.discordChannelId || '')}" />
+              </label>
+              <label class="field"><span>API key de CurseForge (opcional, actualizaciones)</span>
+                <input class="input" id="int-curseforge-key" type="password" placeholder="$2a$10$…" value="${escapeHtml(cfg.curseforgeApiKey || '')}" autocomplete="off" />
+              </label>
               <label class="field"><span>URL del mapa (BlueMap/Dynmap)</span>
                 <input class="input" id="int-map-url" type="url" placeholder="http://192.168.1.16:8100" value="${escapeHtml(cfg.mapUrl || '')}" />
               </label>
@@ -3494,6 +3528,7 @@
               </div>
               <p class="section-hint">${icon('info')} Envía un POST JSON a esa URL: <code>{"token":"…","name":"Discord","message":"Hola"}</code> (o GET con <code>?token=…&amp;name=…&amp;message=…</code>). Se ejecuta <code>say [name] mensaje</code> por RCON.</p>
               <button type="button" class="btn btn-ghost btn-sm" data-action="chat-token-regen">${icon('rotate')} Regenerar token</button>
+              <p class="section-hint">${icon('send')} <span><strong>Discord:</strong> ${cfg.discordBotToken && cfg.discordChannelId ? ((cfg.discordGateway && cfg.discordGateway.connected) ? `bot conectado${cfg.discordGateway.user ? ` como ${escapeHtml(cfg.discordGateway.user)}` : ''}; los mensajes del canal se reenvían al juego y el chat del juego se envía al canal.` : ((cfg.discordGateway && cfg.discordGateway.connecting) ? 'conectando al gateway…' : `sin conexión${cfg.discordGateway && cfg.discordGateway.lastError ? ` (${escapeHtml(cfg.discordGateway.lastError)})` : ''}.`)) : 'añade el token del bot y el ID del canal en Integraciones para un puente bidireccional real (activa «Message Content Intent» en el portal de desarrolladores de Discord).'}</span></p>
             </div>
           </section>
 
@@ -6032,8 +6067,23 @@
     const interval = Number($('#task-interval-input', form)?.value || 0);
     const minutes = Number($('#task-minutes-input', form)?.value || 0);
     const message = $('#task-message-input', form)?.value.trim() || '';
+    const targetId = $('#task-instance-input', form)?.value || '';
     const payload = { type, enabled: true, time, intervalMinutes: interval, minutes, message };
     if (type !== 'announce') payload.message = '';
+    if (type === 'maintenance') {
+      if (!targetId) {
+        showToast('Elige la instancia destino para el mantenimiento programado.', 'error');
+        return;
+      }
+      payload.destinationId = targetId;
+      payload.delaySeconds = 5;
+    } else if (type === 'secondary_start' || type === 'secondary_stop' || type === 'secondary_idle_stop') {
+      if (!targetId) {
+        showToast('Elige la instancia secundaria para esta tarea.', 'error');
+        return;
+      }
+      payload.instanceId = targetId;
+    }
     const ok = await performAction(() => api.addScheduledTask(payload), 'Tarea programada añadida');
     if (ok) {
       ['task-time-input', 'task-interval-input', 'task-minutes-input', 'task-message-input'].forEach((id) => { delete ui.drafts[id]; });
@@ -6048,6 +6098,9 @@
       webhookUrl: val('int-webhook'),
       telegramBotToken: val('int-tg-token'),
       telegramChatId: val('int-tg-chat'),
+      discordBotToken: val('int-discord-token'),
+      discordChannelId: val('int-discord-channel'),
+      curseforgeApiKey: val('int-curseforge-key'),
       mapUrl: val('int-map-url'),
       backupRetention: Number(val('int-retention') || 7),
       idleStopMinutes: Number(val('int-idle-minutes') || 30),
@@ -6288,6 +6341,9 @@
         break;
       case 'server-stop':
         confirmStopServer();
+        break;
+      case 'addon-refresh-health':
+        performAction(() => api.refreshAddonHealth(), 'Salud de plugins/mods revisada');
         break;
       case 'addon-check-updates':
         performAction(() => api.checkAddonUpdates(), 'Búsqueda de actualizaciones completada');
