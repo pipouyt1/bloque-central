@@ -3109,6 +3109,7 @@
     const op = backups.op;
     const restoreOp = backups.restoreOp;
     const profileOp = e.profileOp;
+    const autoShutdownAllowed = !(e.integrations && e.integrations.allowAutoShutdown === false);
     const opBanner = (obj, label) => {
       if (!obj) return '';
       if (obj.active) return `<div class="op-banner is-active">${icon('loader', 'spin')} <span><strong>${escapeHtml(label)}:</strong> ${escapeHtml(obj.step || 'En curso…')}</span></div>`;
@@ -3255,6 +3256,7 @@
             </div>
           </form>
           <div class="data-list">${taskRows}</div>
+          ${autoShutdownAllowed ? '' : `<div class="op-banner is-error">${icon('alert')} <span><strong>Apagado automático desactivado:</strong> las tareas que apagan el servidor (inactividad, apagado del principal, vacaciones programadas, secundarias y mantenimiento) no se ejecutarán hasta que lo vuelvas a permitir en <button type="button" class="link-btn" data-action="nav" data-view="system">Sistema</button>.</span></div>`}
         </section>
       </div>`;
   }
@@ -3529,6 +3531,7 @@
               <label class="check-row"><input type="checkbox" id="int-errors" ${cfg.notifyErrors ? 'checked' : ''} /> <span>Avisar errores del panel y de la consola</span></label>
               <label class="check-row"><input type="checkbox" id="int-backups" ${cfg.notifyBackups ? 'checked' : ''} /> <span>Avisar cuando termina un backup</span></label>
               <label class="check-row"><input type="checkbox" id="int-idle-enabled" ${cfg.idleStopEnabled ? 'checked' : ''} /> <span>Apagar el servidor principal tras inactividad</span></label>
+              <label class="check-row"><input type="checkbox" id="int-allow-auto-shutdown" ${cfg.allowAutoShutdown !== false ? 'checked' : ''} /> <span>Permitir apagado automático del servidor (inactividad, horarios, vacaciones y mantenimiento programados)</span></label>
             </div>
             <div class="form-actions">
               <button class="btn btn-primary" type="submit">${icon('save')} Guardar integraciones</button>
@@ -6160,6 +6163,7 @@
       notifyErrors: chk('int-errors'),
       notifyBackups: chk('int-backups'),
       idleStopEnabled: chk('int-idle-enabled'),
+      allowAutoShutdown: chk('int-allow-auto-shutdown'),
     };
     await performAction(() => api.updateIntegrations(payload), 'Integraciones guardadas');
   }

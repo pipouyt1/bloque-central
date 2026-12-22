@@ -1480,11 +1480,17 @@ class ExtrasManager:
         self._run_scheduled_task(snapshot)
         return {"ran": tid}
 
+    def _auto_shutdown_allowed(self) -> bool:
+        with self._lock:
+            return bool(self._settings.get("allowAutoShutdown", True))
+
     def tick_scheduler(self, now=None) -> None:
         now = time.time() if now is None else float(now)
         local = time.localtime(now)
         hhmm = time.strftime("%H:%M", local)
         date_key = time.strftime("%Y-%m-%d", local)
+        allow_auto_shutdown = self._auto_shutdown_allowed()
+        auto_shutdown_types = ("idle_stop", "primary_stop", "vacation_start", "secondary_stop", "secondary_idle_stop", "maintenance")
         with self._lock:
             tasks = copy.deepcopy(self._scheduler.get("tasks") or [])
         changed = False
@@ -1492,6 +1498,8 @@ class ExtrasManager:
             if not task.get("enabled"):
                 continue
             task_type = task.get("type")
+            if not allow_auto_shutdown and task_type in auto_shutdown_types:
+                continue
             run = False
             slot = None
             if task_type == "idle_stop":
@@ -3128,6 +3136,7 @@ class ExtrasManager:
             "notifyChat": True,
             "notifyErrors": True,
             "notifyBackups": True,
+            "allowAutoShutdown": True,
             "mapUrl": "",
             "backupRetention": BACKUP_RETENTION_DEFAULT,
             "idleStopEnabled": False,
@@ -3180,7 +3189,7 @@ class ExtrasManager:
         for key in ("telegramBotToken", "telegramChatId", "discordBotToken", "discordChannelId", "curseforgeApiKey"):
             if key in payload:
                 settings[key] = str(payload.get(key) or "").strip()[:300]
-        for key in ("haSensors", "notifyJoinLeave", "notifyChat", "notifyErrors", "notifyBackups", "idleStopEnabled"):
+        for key in ("haSensors", "notifyJoinLeave", "notifyChat", "notifyErrors", "notifyBackups", "idleStopEnabled", "allowAutoShutdown"):
             if key in payload:
                 settings[key] = bool(payload.get(key))
         if "backupRetention" in payload:
@@ -3670,9 +3679,10 @@ class ExtrasManager:
     def _idle_stop_setting_tick(self, now: float) -> None:
         with self._lock:
             enabled = bool(self._settings.get("idleStopEnabled"))
+            allow_auto_shutdown = bool(self._settings.get("allowAutoShutdown", True))
             minutes = int(self._settings.get("idleStopMinutes") or 30)
             idle_since = self._idle_since
-        if not enabled or idle_since is None:
+        if not enabled or not allow_auto_shutdown or idle_since is None:
             return
         try:
             state = self.bridge.get_state().get("server", {}).get("state")
