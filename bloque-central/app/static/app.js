@@ -3305,6 +3305,8 @@
             <div class="chart-card"><h4>${icon('server')} RAM usada (GB)</h4>${renderSparkline(samples, 'ramUsed', { color: '#3b82f6', suffix: ' GB' })}</div>
             <div class="chart-card"><h4>${icon('users')} Jugadores</h4>${renderSparkline(samples, 'players', { color: '#22c55e', suffix: '' })}</div>
             <div class="chart-card"><h4>${icon('activity')} TPS</h4>${renderSparkline(samples, 'tps', { color: '#8b5cf6', max: 20, suffix: '' })}</div>
+            <div class="chart-card"><h4>${icon('hard-drive')} Disco libre (GB)</h4>${renderSparkline(samples, 'diskFreeGb', { color: '#14b8a6', suffix: ' GB' })}</div>
+            <div class="chart-card"><h4>${icon('server')} Swap usada (GB)</h4>${renderSparkline(samples, 'swapUsedGb', { color: '#ef4444', suffix: ' GB' })}</div>
           </div>
           <div class="alert-list">${alertRows}</div>
         </section>
