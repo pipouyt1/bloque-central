@@ -26,6 +26,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import sys
 import threading
 import time
@@ -40,7 +41,13 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
-APP_VERSION = "0.18.5"
+try:
+    from features import ExtrasManager
+except Exception as _features_import_error:  # pragma: no cover - defensivo
+    ExtrasManager = None
+    print(f"[bloque-central] Aviso: no se pudo cargar features.py: {_features_import_error}", flush=True)
+
+APP_VERSION = "0.19.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -1017,6 +1024,8 @@ class AuthManager:
         self._iterations = AUTH_PBKDF2_ITERATIONS
         self.generated_password = None
         self.source = "disabled"
+        self._totp_secret = None
+        self._totp_pending = None
         if not self.enabled:
             return
         configured = options.get("panel_password")
@@ -1027,6 +1036,98 @@ class AuthManager:
         else:
             self._load_or_generate_password()
             self.source = "generated"
+        self._load_totp()
+
+    # ------------------------------- 2FA (TOTP) ----------------------------
+    def _totp_path(self) -> str:
+        return os.path.join(self._data_dir, WORLDS_STATE_SUBDIR, "auth_totp.json")
+
+    def _load_totp(self) -> None:
+        try:
+            with open(self._totp_path(), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict) and data.get("enabled") and isinstance(data.get("secret"), str) and len(data["secret"]) >= 16:
+                self._totp_secret = data["secret"]
+        except Exception:
+            self._totp_secret = None
+
+    def _save_totp(self) -> None:
+        path = self._totp_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            payload = {"version": 1, "enabled": bool(self._totp_secret), "secret": self._totp_secret or "", "updatedAt": utc_now_iso()}
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except OSError as exc:
+            print(f"[bloque-central] Aviso guardando 2FA: {exc}", flush=True)
+
+    @property
+    def totp_enabled(self) -> bool:
+        return bool(self._totp_secret)
+
+    @staticmethod
+    def _new_totp_secret() -> str:
+        return base64.b32encode(os.urandom(20)).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _totp_code_for(secret: str, counter: int) -> str:
+        padded = secret.upper() + "=" * ((8 - len(secret) % 8) % 8)
+        key = base64.b32decode(padded)
+        digest = hmac.new(key, struct.pack(">Q", int(counter)), hashlib.sha1).digest()
+        offset = digest[-1] & 0x0F
+        value = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1000000
+        return f"{value:06d}"
+
+    def _verify_totp_with(self, secret: str | None, code, now: float | None = None, window: int = 1) -> bool:
+        if not secret:
+            return False
+        text = re.sub(r"\s+", "", str(code or ""))
+        if not re.match(r"^\d{6}$", text):
+            return False
+        now = time.time() if now is None else float(now)
+        counter = int(now // 30)
+        for delta in range(-window, window + 1):
+            if hmac.compare_digest(text, self._totp_code_for(secret, counter + delta)):
+                return True
+        return False
+
+    def verify_totp(self, code, now: float | None = None) -> bool:
+        return self._verify_totp_with(self._totp_secret, code, now=now)
+
+    def setup_totp(self) -> dict:
+        if self.totp_enabled:
+            raise ValueError("La verificación en dos pasos ya está activada.")
+        secret = self._new_totp_secret()
+        self._totp_pending = secret
+        label = quote(f"Bloque Central:{self.username}")
+        uri = f"otpauth://totp/{label}?secret={secret}&issuer=Bloque%20Central&algorithm=SHA1&digits=6&period=30"
+        return {"secret": secret, "uri": uri, "issuer": "Bloque Central", "account": self.username}
+
+    def enable_totp(self, code) -> bool:
+        if not self._totp_pending:
+            raise ValueError("Primero genera un código QR/secreto nuevo.")
+        if not self._verify_totp_with(self._totp_pending, code):
+            raise ValueError("Código de verificación incorrecto. Revisa la hora de tu dispositivo e inténtalo de nuevo.")
+        self._totp_secret = self._totp_pending
+        self._totp_pending = None
+        self._save_totp()
+        return True
+
+    def disable_totp(self, code) -> bool:
+        if not self.totp_enabled:
+            return True
+        if not self.verify_totp(code):
+            raise ValueError("Código 2FA incorrecto.")
+        self._totp_secret = None
+        self._totp_pending = None
+        self._save_totp()
+        return True
 
     def _state_path(self) -> str:
         return os.path.join(self._data_dir, WORLDS_STATE_SUBDIR, AUTH_STATE_FILENAME)
@@ -2304,6 +2405,8 @@ class MinecraftBridge:
             self._load_swap_meta()
         except Exception as exc:
             print(f"[bloque-central] Aviso leyendo configuración de swap: {exc}", flush=True)
+        # Funciones extra (playtime, backups, programador, estadísticas, etc.)
+        self.extras = ExtrasManager(self) if ExtrasManager is not None else None
 
     # ----------------------------- estado ---------------------------------
     def _compose_state_locked(self) -> dict:
@@ -2350,6 +2453,7 @@ class MinecraftBridge:
             "watchdog": self._compose_watchdog_state_locked(),
             "logs": [dict(item) for item in logs],
             "meta": meta,
+            "extras": self.extras.compose_state() if self.extras is not None else {},
         }
 
     def get_state(self) -> dict:
@@ -2439,6 +2543,7 @@ class MinecraftBridge:
         except DockerError:
             return
         entries = parse_docker_log_lines(raw)
+        new_entries = []
         with self._state_lock:
             for entry in entries:
                 key = f"{entry['ts']}|{entry['text']}"
@@ -2447,10 +2552,17 @@ class MinecraftBridge:
                 self._seen_log_keys.add(key)
                 self._seen_log_order.append(key)
                 self._log_ring.append(entry)
+                new_entries.append(entry)
             while len(self._seen_log_order) > 6000:
                 old = self._seen_log_order.popleft()
                 self._seen_log_keys.discard(old)
             self._log_initialized = True
+        extras = getattr(self, "extras", None)
+        if extras is not None and new_entries:
+            try:
+                extras.process_log_entries(new_entries, initial=initial)
+            except Exception as exc:  # pragma: no cover - defensivo
+                print(f"[bloque-central] Aviso procesando logs para integraciones: {exc}", flush=True)
 
     def _refresh_files(self) -> None:
         self._files_ts = time.time()
@@ -2788,6 +2900,19 @@ class MinecraftBridge:
             )
         return total_changed
 
+    def _backup_datapack_target(self, target: str, label: str) -> None:
+        try:
+            backups = os.path.join(self.data_dir, "bloque-central", "datapack-backups")
+            os.makedirs(backups, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            dest = os.path.join(backups, f"{stamp}-{label}-{os.path.basename(target)}")
+            if os.path.isdir(target):
+                shutil.copytree(target, dest)
+            elif os.path.isfile(target):
+                shutil.copy2(target, dest)
+        except OSError:
+            pass
+
     def _remove_path(self, path: str) -> None:
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path)
@@ -2935,6 +3060,11 @@ class MinecraftBridge:
                     self._apply_restart_override_locked()
                     self._apply_world_override_locked()
                     self._apply_profile_override_locked()
+                if self.extras is not None:
+                    try:
+                        self.extras.observe_online([], now)
+                    except Exception:
+                        pass
                 self._refresh_logs_safe()
                 return
 
@@ -2983,6 +3113,11 @@ class MinecraftBridge:
                         ]
                         if max_players > 0:
                             self._server_cache["maxPlayers"] = max_players
+                    if self.extras is not None:
+                        try:
+                            self.extras.observe_online(names, now_ts)
+                        except Exception:
+                            pass
 
             if rcon_ok:
                 # TPS cada 4 s (Paper) y hora/dificultad cada 10 s: suficiente para
@@ -3828,6 +3963,13 @@ class MinecraftBridge:
                     raise RuntimeError("El servidor no se detuvo a tiempo.")
             self._add_action_log("info", "Servidor detenido.")
             self.refresh_state()
+
+            # Copia de seguridad automática antes de tocar los mundos.
+            extras = getattr(self, "extras", None)
+            if extras is not None:
+                pre_name = extras._auto_backup("pre-world")
+                if pre_name:
+                    self._add_action_log("info", f"Copia previa automática creada: {pre_name}.")
 
             # Paso 1: mover el mundo activo al almacén de mundos.
             step = 1
@@ -5510,6 +5652,12 @@ class MinecraftBridge:
             entry.update(extra)
         with self._state_lock:
             self._last_error = entry
+        extras = getattr(self, "extras", None)
+        if extras is not None:
+            try:
+                extras.on_error(entry["operation"], entry["message"])
+            except Exception:
+                pass
         return entry
 
     def dismiss_last_error(self) -> dict:
@@ -5810,6 +5958,8 @@ class MinecraftBridge:
         dest = os.path.join(datapacks_dir, filename)
         if os.path.exists(dest) and not overwrite:
             raise ActionError(f"Ya existe un datapack llamado «{filename}». Bórralo primero o usa otro nombre.", 409)
+        if os.path.exists(dest):
+            self._backup_datapack_target(dest, "pre-overwrite")
         try:
             os.makedirs(datapacks_dir, exist_ok=True)
             tmp = dest + ".tmp"
@@ -5856,6 +6006,7 @@ class MinecraftBridge:
         target = os.path.join(datapacks_dir, name)
         if not os.path.exists(target):
             raise ActionError("El datapack no existe.", 404)
+        self._backup_datapack_target(target, "pre-delete")
         try:
             self._remove_path(target)
         except OSError as exc:
@@ -8336,6 +8487,8 @@ class MinecraftBridge:
         threading.Thread(target=self._stats_loop, name="mc-stats", daemon=True).start()
         threading.Thread(target=self._playit_loop, name="playit-monitor", daemon=True).start()
         threading.Thread(target=self._watchdog_loop, name="ram-watchdog", daemon=True).start()
+        if self.extras is not None:
+            threading.Thread(target=self.extras.extras_loop, name="bc-extras", daemon=True).start()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -8441,6 +8594,46 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _send_text_download(self, filename: str, text: str) -> None:
+        body = text.encode("utf-8", "replace")
+        safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', filename or "archivo.txt")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_file_download(self, path: str, filename: str, content_type: str = "application/octet-stream") -> None:
+        try:
+            size = os.path.getsize(path)
+            handle = open(path, "rb")
+        except OSError:
+            self._send_json(404, {"ok": False, "error": "Archivo no encontrado."})
+            return
+        safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', filename or "archivo")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command != "HEAD":
+                with handle:
+                    shutil.copyfileobj(handle, self.wfile, 256 * 1024)
+            else:
+                handle.close()
+        except (BrokenPipeError, ConnectionResetError):
+            try:
+                handle.close()
+            except Exception:
+                pass
 
     def _send_resourcepack_file(self, path: str) -> None:
         """Sirve el resource pack activo en /resourcepack/<token>/<archivo> sin pedir login."""
@@ -8567,7 +8760,28 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         }
         if auth_enabled and authenticated:
             payload["authUser"] = auth.username
+        if auth_enabled:
+            payload["totpEnabled"] = bool(auth and auth.totp_enabled)
         return payload
+
+    def _handle_bridge_chat_get(self) -> None:
+        extras = self.bridge.extras
+        if extras is None:
+            self._send_json(503, {"ok": False, "error": "Funciones extra no disponibles."})
+            return
+        query = urllib.parse.parse_qs(urlparse(self.path).query)
+        payload = {
+            "token": (query.get("token") or [""])[0],
+            "name": (query.get("name") or ["Externo"])[0],
+            "message": (query.get("message") or [""])[0],
+        }
+        try:
+            result = extras.inbound_chat(payload)
+            self._send_json(200, {"ok": True, "result": result})
+        except ActionError as exc:
+            self._send_json(exc.status, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"ok": False, "error": str(exc)})
 
     def _handle_login(self) -> None:
         auth = self.auth
@@ -8598,13 +8812,26 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             password = ""
         if not auth.verify(username, password):
             auth.record_failure(ip)
+            if self.bridge.extras is not None:
+                self.bridge.extras.audit(ip, "auth.login.failed", f"usuario={username[:32]}")
             self._send_json(
                 401,
-                {"ok": False, "error": "Usuario o contraseña incorrectos.", "authRequired": True},
+                {"ok": False, "error": "Usuario o contraseña incorrectos.", "authRequired": True, "totpEnabled": bool(auth.totp_enabled)},
+            )
+            return
+        if auth.totp_enabled and not auth.verify_totp(payload.get("totp")):
+            auth.record_failure(ip)
+            if self.bridge.extras is not None:
+                self.bridge.extras.audit(ip, "auth.login.totp_failed", f"usuario={username[:32]}")
+            self._send_json(
+                401,
+                {"ok": False, "error": "Código de verificación en dos pasos incorrecto o faltante.", "authRequired": True, "totpRequired": True, "totpEnabled": True},
             )
             return
         auth.record_success(ip)
         token = auth.create_session()
+        if self.bridge.extras is not None:
+            self.bridge.extras.audit(auth.username, "auth.login", f"ip={ip}")
         headers = [("Set-Cookie", auth.cookie_header(token, secure=self._is_https_request()))]
         self._send_json(
             200,
@@ -8617,11 +8844,51 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             headers,
         )
 
+    def _handle_totp_request(self, path: str) -> None:
+        auth = self.auth
+        if not auth or not auth.enabled:
+            self._send_json(400, {"ok": False, "error": "El inicio de sesión está desactivado."})
+            return
+        try:
+            payload = self._read_json_body()
+            user = self._authenticated_user() or "panel"
+            if path == "/api/auth/totp/setup":
+                setup = auth.setup_totp()
+                if self.bridge.extras is not None:
+                    self.bridge.extras.audit(user, "auth.totp.setup", "Secreto 2FA generado")
+                self._send_json(200, {"ok": True, "result": setup})
+                return
+            if path == "/api/auth/totp/enable":
+                auth.enable_totp(payload.get("code"))
+                if self.bridge.extras is not None:
+                    self.bridge.extras.audit(user, "auth.totp.enable", "2FA activado")
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                return
+            if path == "/api/auth/totp/disable":
+                auth.disable_totp(payload.get("code"))
+                if self.bridge.extras is not None:
+                    self.bridge.extras.audit(user, "auth.totp.disable", "2FA desactivado")
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                return
+            self._send_json(404, {"ok": False, "error": "No encontrado."})
+        except ActionError as exc:
+            self._send_json(exc.status, {"ok": False, "error": str(exc)})
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:  # pragma: no cover - defensivo
+            self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+
     def _handle_logout(self) -> None:
         auth = self.auth
+        user = self._authenticated_user() or (auth.username if auth else "panel")
         token = self._cookie_token()
         if auth and token:
             auth.destroy_session(token)
+        if self.bridge.extras is not None:
+            try:
+                self.bridge.extras.audit(user, "auth.logout", "")
+            except Exception:
+                pass
         headers = []
         if auth:
             headers.append(("Set-Cookie", auth.clear_cookie_header(secure=self._is_https_request())))
@@ -8636,6 +8903,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self._send_json(200, self._health_payload())
             return
+        if path == "/api/bridge/chat":
+            self._handle_bridge_chat_get()
+            return
         if path == "/api/state":
             if not self._require_auth():
                 return
@@ -8649,6 +8919,33 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             self._send_server_icon()
+            return
+        if path == "/api/logs/download":
+            if not self._require_auth():
+                return
+            extras = self.bridge.extras
+            text = extras.logs_text() if extras is not None else ""
+            if not text:
+                try:
+                    text = strip_ansi(self.bridge.docker.logs(self.bridge.container, tail=3000) or "")
+                except Exception:
+                    text = ""
+            self._send_text_download("bloque-central-consola.txt", text)
+            return
+        if path == "/api/backups/download":
+            if not self._require_auth():
+                return
+            query = urllib.parse.parse_qs(urlparse(self.path).query)
+            name = str((query.get("name") or [""])[0]).strip()
+            extras = self.bridge.extras
+            if extras is None or not name or os.path.basename(name) != name or not name.startswith("backup-") or not name.endswith(".zip"):
+                self._send_json(400, {"ok": False, "error": "Backup inválido."})
+                return
+            full = extras._backup_zip_path(name)
+            if not os.path.isfile(full):
+                self._send_json(404, {"ok": False, "error": "El backup no existe."})
+                return
+            self._send_file_download(full, name, "application/zip")
             return
 
         if path in ("", "/"):
@@ -8685,9 +8982,49 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             self._read_json_body_safe()
             self._handle_logout()
             return
+        if path == "/api/bridge/chat":
+            try:
+                payload = self._read_json_body(max_bytes=16384)
+                extras = self.bridge.extras
+                if extras is None:
+                    raise ActionError("Funciones extra no disponibles.", 503)
+                result = extras.inbound_chat(payload)
+                self._send_json(200, {"ok": True, "result": result})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
 
         if not self._require_auth():
             return
+
+        if path.startswith("/api/auth/totp/"):
+            self._handle_totp_request(path)
+            return
+
+        if path.startswith("/api/extras/"):
+            action = path[len("/api/extras/"):].strip().lower()
+            try:
+                extras = self.bridge.extras
+                if extras is None:
+                    raise ActionError("Funciones extra no disponibles.", 503)
+                max_bytes = 320 * 1024 * 1024 if action == "addon_upload" else 2 * 1024 * 1024
+                payload = self._read_json_body(max_bytes=max_bytes)
+                payload["_user"] = self._authenticated_user() or "panel"
+                result = extras.handle_action(action, payload)
+                self._send_json(200, {"ok": True, "state": self.bridge.get_state(), "result": result})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
+        if self.bridge.extras is not None and not path.startswith("/api/auth/"):
+            try:
+                self.bridge.extras.audit(self._authenticated_user() or "panel", "panel.action", path)
+            except Exception:
+                pass
 
         if path == "/api/restart":
             try:
@@ -8950,6 +9287,12 @@ def main() -> None:
         bridge._sync_global_datapacks()
         bridge.ensure_swap_on_start()
         bridge._apply_no_connection_throttle_primary()
+        if bridge.extras is not None:
+            try:
+                bridge.extras.sample_stats(force=True)
+                bridge.extras.push_ha_sensors(force=True)
+            except Exception:
+                pass
         if ownership_fixed:
             bridge._add_action_log(
                 "info",

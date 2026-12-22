@@ -285,6 +285,97 @@
         meta: { demo: true, softOp: null, lastError: null },
       };
       this.state.swap = clone(this._swap);
+      this._configDemo = {
+        'server.properties': 'motd=A Minecraft Server\nwhite-list=false\nlevel-name=world\ndifficulty=easy\nmax-players=20\n',
+        'bukkit.yml': 'settings:\n  connection-throttle: -1\n',
+        'spigot.yml': 'settings:\n  connection-throttle: -1\n',
+        'whitelist.json': '[]\n',
+        'ops.json': '[{"name": "crispetas", "level": 4}]\n',
+        'banned-players.json': '[]\n',
+        'banned-ips.json': '[]\n',
+        'usercache.json': '[]\n',
+        'eula.txt': 'eula=true\n',
+      };
+      this.state.extras = this._makeExtras();
+    }
+
+    _makeExtras() {
+      const now = Date.now();
+      const ago = (sec) => new Date(now - sec * 1000).toISOString();
+      const items = [
+        { name: 'crispetas', online: true, totalSeconds: 452340, trackedSeconds: 452340, vanillaSeconds: 449000, sessionSeconds: 5792, sessions: 84, todaySeconds: 5400, weekSeconds: 32000, lastSeen: ago(5), lastJoined: ago(5792), firstJoined: ago(86400 * 90), source: 'panel', rank: 1, stats: { deaths: 12, mobKills: 340, playerKills: 2, walkKm: 120.4, mined: 15400, jumps: 900 } },
+        { name: 'AlexCraft', online: true, totalSeconds: 218400, trackedSeconds: 218400, vanillaSeconds: 215000, sessionSeconds: 2880, sessions: 41, todaySeconds: 3600, weekSeconds: 14500, lastSeen: ago(4), lastJoined: ago(2880), firstJoined: ago(86400 * 60), source: 'panel', rank: 2, stats: { deaths: 27, mobKills: 180, playerKills: 0, walkKm: 64.2, mined: 7200, jumps: 410 } },
+        { name: 'LunaMine', online: true, totalSeconds: 98760, trackedSeconds: 98760, vanillaSeconds: 96000, sessionSeconds: 1320, sessions: 19, todaySeconds: 1800, weekSeconds: 6100, lastSeen: ago(3), lastJoined: ago(1320), firstJoined: ago(86400 * 20), source: 'panel', rank: 3, stats: { deaths: 5, mobKills: 60, playerKills: 0, walkKm: 18.5, mined: 2400, jumps: 120 } },
+        { name: 'MinerPro', online: false, totalSeconds: 43800, trackedSeconds: 43800, vanillaSeconds: 43000, sessionSeconds: 0, sessions: 8, todaySeconds: 0, weekSeconds: 2400, lastSeen: ago(86400 * 2), lastJoined: ago(86400 * 3), firstJoined: ago(86400 * 30), source: 'panel', rank: 4, stats: { deaths: 9, mobKills: 44, playerKills: 0, walkKm: 9.1, mined: 5100, jumps: 90 } },
+      ];
+      const samples = [];
+      for (let i = 59; i >= 0; i -= 1) {
+        samples.push({
+          ts: ago(i * 120),
+          online: true,
+          state: 'online',
+          players: 2 + Math.round(Math.sin(i / 6) * 1 + 1),
+          cpu: Math.round(12 + Math.sin(i / 5) * 8 + (i % 3) * 2),
+          ramUsed: Number((2.4 + Math.sin(i / 9) * 0.5).toFixed(2)),
+          tps: Number((19.4 + Math.sin(i / 8) * 0.5).toFixed(2)),
+          diskFreeGb: 42.5,
+          diskTotalGb: 128,
+          ramAvailableGb: 6.9,
+          ramTotalGb: 11.53,
+          swapUsedGb: 0.2,
+        });
+      }
+      const tasks = [
+        { id: 'demo1', type: 'backup', enabled: true, time: '04:00', intervalMinutes: 0, message: '', minutes: 0, lastRun: null, lastRunSlot: null },
+        { id: 'demo2', type: 'restart', enabled: false, time: '06:00', intervalMinutes: 0, message: '', minutes: 0, lastRun: null, lastRunSlot: null },
+        { id: 'demo3', type: 'announce', enabled: true, time: '', intervalMinutes: 120, message: '¡Disfruta del servidor!', minutes: 0, lastRun: ago(3600), lastRunSlot: null },
+      ];
+      return {
+        playtime: { items, events: [
+          { ts: ago(5792), name: 'crispetas', type: 'join' },
+          { ts: ago(2880), name: 'AlexCraft', type: 'join' },
+          { ts: ago(1320), name: 'LunaMine', type: 'join' },
+        ], trackedPlayers: items.length, onlinePlayers: 3, totalSeconds: items.reduce((a, b) => a + b.totalSeconds, 0), updatedAt: ago(5) },
+        backups: {
+          items: [
+            { name: 'backup-20261221-040000-programado.zip', label: 'programado', sizeBytes: 182 * 1024 * 1024, createdAt: ago(3600 * 5), createdTs: (now - 3600 * 5000) / 1000 },
+            { name: 'backup-20261220-040000-programado.zip', label: 'programado', sizeBytes: 176 * 1024 * 1024, createdAt: ago(3600 * 29), createdTs: (now - 3600 * 29000) / 1000 },
+          ],
+          count: 2, totalBytes: 358 * 1024 * 1024, retention: 7, dir: 'bloque-central/backups', op: null, restoreOp: null,
+        },
+        scheduler: { tasks },
+        stats: { samples, peaks: { players: 4, cpu: 24, ramUsed: 2.9 }, alerts: [], summary: {} },
+        alerts: [],
+        moderation: { banned: [], updatedAt: ago(10) },
+        addons: {
+          plugins: [
+            { name: 'Chunky', file: 'Chunky-1.4.0.jar', kind: 'plugins', enabled: true, sizeBytes: 4200000, modifiedAt: ago(86400 * 4) },
+            { name: 'Spark', file: 'spark-1.10.0.jar', kind: 'plugins', enabled: true, sizeBytes: 1800000, modifiedAt: ago(86400 * 6) },
+          ],
+          mods: [],
+          updates: {},
+          checkedAt: null,
+          error: null,
+          engine: 'PAPER',
+        },
+        serverUpdate: { available: false, checkedAt: null, error: null, currentVersion: 'Paper 26.3', latestVersion: null, latestBuild: null, engine: 'PAPER', op: null },
+        profiles: [
+          { id: 'principal', name: 'Servidor principal', sizeBytes: 24 * 1024 * 1024, createdAt: ago(86400 * 2), files: ['plugins/', 'config/', 'server.properties'] },
+        ],
+        profileOp: null,
+        map: { mapUrl: '', players: [
+          { name: 'crispetas', x: 128.4, y: 64.0, z: -320.2, dimension: 'minecraft:overworld' },
+          { name: 'AlexCraft', x: -40.2, y: 72.0, z: 210.8, dimension: 'minecraft:overworld' },
+        ], updatedAt: ago(30) },
+        tools: { chunky: true, spark: true, bluemap: false, dynmap: false, lastOutput: null },
+        configFiles: Object.keys(this._configDemo || {}).map((name) => ({ name, sizeBytes: (this._configDemo[name] || '').length, modifiedAt: ago(86400) })),
+        integrations: { webhookUrl: '', telegramBotToken: '', telegramChatId: '', chatBridgeToken: 'demo-chat-token', haSensors: true, notifyJoinLeave: true, notifyChat: true, notifyErrors: true, notifyBackups: true, mapUrl: '', backupRetention: 7, idleStopEnabled: false, idleStopMinutes: 30, haTokenPresent: false, chatBridgePath: '/api/bridge/chat' },
+        audit: [
+          { ts: ago(600), user: 'admin', action: 'backup.create', detail: 'backup-20261221-040000-programado.zip' },
+          { ts: ago(3600), user: 'admin', action: 'panel.action', detail: '/api/restart' },
+        ],
+        summary: { topPlayer: { name: 'crispetas', totalSeconds: 452340 }, trackedPlayers: 4, totalPlaytimeHours: 225.9, weekPlaytimeHours: 15.4, peakPlayers: 4, backupsCount: 2, lastBackup: 'backup-20261221-040000-programado.zip', alerts: 0, updatedAt: ago(5) },
+      };
     }
 
     /** Devuelve una copia del estado actual. */
@@ -1829,6 +1920,248 @@
         return { ok: false, error: message };
       }
     }
+    /* ------------------------- funciones extra (demo) ---------------------- */
+    async backupNow(label = 'manual') {
+      await delay(250);
+      const e = this.state.extras;
+      const name = `backup-20261222-000000-${label}.zip`;
+      const item = { name, label, sizeBytes: 185 * 1024 * 1024, createdAt: new Date().toISOString(), createdTs: Date.now() / 1000 };
+      e.backups.items.unshift(item);
+      e.backups.count = e.backups.items.length;
+      e.backups.totalBytes = e.backups.items.reduce((a, b) => a + b.sizeBytes, 0);
+      e.summary.backupsCount = e.backups.count;
+      e.summary.lastBackup = name;
+      e.backups.op = { active: false, done: true, step: 'Completado', error: null, name, label, finishedAt: new Date().toISOString() };
+      this._log('ok', `Backup «${name}» creado (demo).`);
+      this._emit();
+      return { result: { name } };
+    }
+
+    async deleteBackup(name) {
+      const e = this.state.extras;
+      e.backups.items = e.backups.items.filter((b) => b.name !== name);
+      e.backups.count = e.backups.items.length;
+      e.backups.totalBytes = e.backups.items.reduce((a, b) => a + b.sizeBytes, 0);
+      this._emit();
+      return { result: { deleted: name } };
+    }
+
+    async restoreBackup(name) {
+      const e = this.state.extras;
+      e.backups.restoreOp = { active: false, done: true, step: 'Completado', error: null, name, finishedAt: new Date().toISOString() };
+      this._log('ok', `Backup «${name}» restaurado (demo).`);
+      this._emit();
+      return { result: { started: true, name } };
+    }
+
+    async addScheduledTask(payload) {
+      const task = {
+        id: `demo${Date.now().toString(36)}`,
+        type: payload.type,
+        enabled: payload.enabled !== false,
+        time: payload.time || '',
+        intervalMinutes: Number(payload.intervalMinutes || 0),
+        message: payload.message || '',
+        minutes: Number(payload.minutes || 0),
+        lastRun: null,
+        lastRunSlot: null,
+      };
+      this.state.extras.scheduler.tasks.push(task);
+      this._emit();
+      return { result: { task } };
+    }
+
+    async updateScheduledTask(id, payload) {
+      const task = this.state.extras.scheduler.tasks.find((t) => t.id === id);
+      if (task) Object.assign(task, payload, { id });
+      this._emit();
+      return { result: { task } };
+    }
+
+    async deleteScheduledTask(id) {
+      this.state.extras.scheduler.tasks = this.state.extras.scheduler.tasks.filter((t) => t.id !== id);
+      this._emit();
+      return { result: { deleted: id } };
+    }
+
+    async runScheduledTask(id) {
+      const task = this.state.extras.scheduler.tasks.find((t) => t.id === id);
+      if (task) task.lastRun = new Date().toISOString();
+      this._log('info', `Tarea programada ejecutada (demo): ${task ? task.type : id}.`);
+      this._emit();
+      return { result: { ran: id } };
+    }
+
+    async moderatePlayer(payload) {
+      const { action, name, reason = '', duration = '', message = '' } = payload || {};
+      if (!name) throw new Error('Escribe un nombre de jugador.');
+      if (action === 'ban' || action === 'tempban') {
+        const banned = this.state.extras.moderation.banned;
+        if (!banned.some((b) => b.name.toLowerCase() === name.toLowerCase())) {
+          banned.push({ name, reason: reason || 'Baneado por el administrador', created: new Date().toISOString(), expires: action === 'tempban' ? new Date(Date.now() + 86400000).toISOString() : 'forever', source: 'panel' });
+        }
+      } else if (action === 'pardon') {
+        this.state.extras.moderation.banned = this.state.extras.moderation.banned.filter((b) => b.name.toLowerCase() !== name.toLowerCase());
+      }
+      if (action === 'kick') {
+        this.state.players = this.state.players.filter((p) => p.name.toLowerCase() !== name.toLowerCase());
+      }
+      this._log('info', `Jugador ${name}: ${action} (demo)${message ? ': ' + message : ''}.`);
+      this._emit();
+      return { result: { output: 'ok (demo)', action, name } };
+    }
+
+    async uploadAddon(payload) {
+      const kind = payload.kind === 'mods' ? 'mods' : 'plugins';
+      const entry = { name: payload.filename, file: payload.filename, kind, enabled: true, sizeBytes: Math.round((payload.dataBase64 || '').length * 0.75), modifiedAt: new Date().toISOString() };
+      this.state.extras.addons[kind].push(entry);
+      this._emit();
+      return { result: { filename: payload.filename, kind } };
+    }
+
+    async toggleAddon(kind, name) {
+      const list = this.state.extras.addons[kind] || [];
+      const item = list.find((x) => x.name === name || x.file === name);
+      if (item) {
+        item.enabled = !item.enabled;
+        item.file = item.enabled ? item.name : `${item.name}.disabled`;
+      }
+      this._emit();
+      return { result: { file: item ? item.file : name } };
+    }
+
+    async deleteAddon(kind, name) {
+      this.state.extras.addons[kind] = (this.state.extras.addons[kind] || []).filter((x) => x.name !== name && x.file !== name);
+      this._emit();
+      return { result: { deleted: name } };
+    }
+
+    async checkAddonUpdates() {
+      await delay(300);
+      this.state.extras.addons.checkedAt = new Date().toISOString();
+      this.state.extras.addons.updates = {};
+      this._emit();
+      return { result: { updates: {}, error: null } };
+    }
+
+    async updateAddon(kind, name) {
+      this._emit();
+      return { result: { installed: name, version: 'demo' } };
+    }
+
+    async checkServerUpdate() {
+      await delay(300);
+      this.state.extras.serverUpdate = { ...this.state.extras.serverUpdate, checkedAt: new Date().toISOString(), available: false, error: null };
+      this._emit();
+      return { result: this.state.extras.serverUpdate };
+    }
+
+    async applyServerUpdate() {
+      this.state.extras.serverUpdate.op = { active: false, done: true, step: 'Completado', error: null };
+      this._emit();
+      return { result: { started: true } };
+    }
+
+    async saveProfile(name) {
+      const id = String(name || 'perfil').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'perfil';
+      const item = { id, name, sizeBytes: 12 * 1024 * 1024, createdAt: new Date().toISOString(), files: ['plugins/', 'config/', 'server.properties'] };
+      this.state.extras.profiles.unshift(item);
+      this._emit();
+      return { result: item };
+    }
+
+    async deleteProfile(id) {
+      this.state.extras.profiles = this.state.extras.profiles.filter((p) => p.id !== id);
+      this._emit();
+      return { result: { deleted: id } };
+    }
+
+    async applyProfile(id, target) {
+      this.state.extras.profileOp = { active: false, done: true, step: 'Completado', error: null, profileId: id, target, finishedAt: new Date().toISOString() };
+      this._log('ok', `Perfil ${id} aplicado a ${target} (demo).`);
+      this._emit();
+      return { result: { started: true } };
+    }
+
+    async refreshMap() {
+      this.state.extras.map.updatedAt = new Date().toISOString();
+      this._emit();
+      return { result: this.state.extras.map };
+    }
+
+    async runTool(tool, payload = {}) {
+      await delay(250);
+      const output = tool === 'pregen_start' ? `Chunky iniciado con radio ${payload.radius || 1000} (demo).`
+        : tool === 'cleanup_items' ? 'Objetos del suelo eliminados (demo).'
+        : tool.startsWith('lag_') ? 'Spark: informe de salud OK (demo).' : 'Comando ejecutado (demo).';
+      this.state.extras.tools.lastOutput = { tool, output, at: new Date().toISOString() };
+      this._log('info', output);
+      this._emit();
+      return { result: { tool, output } };
+    }
+
+    async readConfigFile(name) {
+      const content = (this._configDemo && this._configDemo[name]) || '';
+      return { result: { name, content, sizeBytes: content.length } };
+    }
+
+    async writeConfigFile(name, content) {
+      this._configDemo = this._configDemo || {};
+      this._configDemo[name] = content;
+      const f = this.state.extras.configFiles.find((x) => x.name === name);
+      if (f) { f.sizeBytes = content.length; f.modifiedAt = new Date().toISOString(); }
+      this._emit();
+      return { result: { name, sizeBytes: content.length } };
+    }
+
+    async updateIntegrations(payload) {
+      const cur = this.state.extras.integrations;
+      Object.assign(cur, payload || {});
+      if (payload && payload.regenerateChatToken) cur.chatBridgeToken = 'demo-' + Math.random().toString(36).slice(2, 12);
+      this.state.extras.map.mapUrl = cur.mapUrl || '';
+      this._emit();
+      return { result: cur };
+    }
+
+    async dismissAlert(id) {
+      this.state.extras.alerts = this.state.extras.alerts.filter((a) => a.id !== id);
+      this._emit();
+      return { result: { dismissed: id } };
+    }
+
+    async startServer() {
+      if (this.state.server.state !== 'online') {
+        this.state.server.state = 'online';
+        this.state.server.uptimeSeconds = 1;
+        this.state.players = [
+          { name: 'crispetas', ping: 18, sessionSeconds: 0 },
+          { name: 'AlexCraft', ping: 34, sessionSeconds: 0 },
+        ];
+        this._log('ok', 'Servidor iniciado desde el panel (demo).');
+        this._emit();
+      }
+      return { result: { started: true } };
+    }
+
+    async stopServer(reason = '') {
+      this.state.server.state = 'offline';
+      this.state.server.uptimeSeconds = 0;
+      this.state.players = [];
+      this._log('info', `Servidor detenido (demo)${reason ? ': ' + reason : ''}.`);
+      this._emit();
+      return { result: { stopped: true } };
+    }
+
+    async resetPlaytime() {
+      this.state.extras.playtime.items = [];
+      this.state.extras.playtime.events = [];
+      this._emit();
+      return { result: { ok: true } };
+    }
+
+    async totpSetup() { return { ok: true, result: { secret: 'JBSWY3DPEHPK3PXP', uri: 'otpauth://totp/Bloque%20Central:admin?secret=JBSWY3DPEHPK3PXP&issuer=Bloque%20Central' } }; }
+    async totpEnable() { this._emit(); return { ok: true }; }
+    async totpDisable() { this._emit(); return { ok: true }; }
   }
 
   window.MockMinecraftApi = MockMinecraftApi;

@@ -1,5 +1,5 @@
 name: "Bloque Central (Minecraft)"
-version: "0.18.5"
+version: "0.19.0"
 slug: "bloque_central"
 description: "Panel HTML para ver y controlar tu servidor de Minecraft (RCON + Docker)."
 url: "https://github.com/pipouyt1/bloque-central/tree/main/bloque-central"
@@ -20,6 +20,7 @@ panel_admin: true
 # Necesario para leer/controlar el contenedor mc-server.
 # En la página del add-on hay que desactivar el "Modo protección" (Protección).
 docker_api: true
+homeassistant_api: true
 
 # Acceso a /share para gestionar varios mundos (mover carpetas de mundo
 # aunque el contenedor mc-server esté detenido).

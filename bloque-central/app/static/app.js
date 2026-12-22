@@ -19,10 +19,13 @@
      ------------------------------------------------------------------------ */
   const VIEW_META = {
     overview: { title: 'Resumen', subtitle: 'Vista general de tu servidor' },
-    players: { title: 'Jugadores', subtitle: 'Permisos, administradores y lista blanca' },
+    players: { title: 'Jugadores', subtitle: 'Permisos, ranking, tiempo jugado y sanciones' },
     world: { title: 'Mundo', subtitle: 'Hora, clima y dificultad en tiempo real' },
     worlds: { title: 'Mundos', subtitle: 'Crea, guarda y alterna entre tus mundos' },
     instances: { title: 'Instancias', subtitle: 'Servidores secundarios, RAM y watchdog' },
+    backups: { title: 'Backups', subtitle: 'Copias de seguridad, perfiles y tareas programadas' },
+    tools: { title: 'Herramientas', subtitle: 'Estadísticas, plugins/mods, mapa, archivos y rendimiento' },
+    system: { title: 'Sistema', subtitle: 'Integraciones, notificaciones, seguridad y auditoría' },
     playit: { title: 'Playit', subtitle: 'Estado del agente y de los túneles de playit.gg' },
     console: { title: 'Consola', subtitle: 'Salida del servidor y comandos permitidos' },
   };
@@ -205,6 +208,7 @@
     modal: null,
     authEnabled: false,
     authUser: '',
+    totpEnabled: false,
     lastErrorId: null,
     swapAlertActive: false,
   };
@@ -279,6 +283,74 @@
 
   function pad2(n) {
     return String(n).padStart(2, '0');
+  }
+
+  function formatBytes(bytes) {
+    const value = Number(bytes);
+    if (!Number.isFinite(value) || value <= 0) return '—';
+    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GB`;
+    if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+    if (value >= 1024) return `${(value / 1024).toFixed(0)} KB`;
+    return `${value} B`;
+  }
+
+  function formatPlaytime(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    if (hours >= 24) {
+      const days = Math.floor(hours / 24);
+      return `${days}d ${hours % 24}h ${minutes}m`;
+    }
+    if (hours > 0) return `${hours}h ${minutes}m`;
+    if (minutes > 0) return `${minutes}m ${total % 60}s`;
+    return `${total % 60}s`;
+  }
+
+  function extrasOf(s) {
+    return (s && s.extras) || {};
+  }
+
+  function taskScheduleLabel(task) {
+    if (task.type === 'idle_stop') return `Tras ${task.minutes || 30} min sin jugadores`;
+    if (task.time) return `Cada día a las ${task.time}`;
+    if (Number(task.intervalMinutes) > 0) return `Cada ${task.intervalMinutes} min`;
+    return 'Sin horario';
+  }
+
+  const TASK_TYPE_META = {
+    backup: 'Backup',
+    restart: 'Reinicio',
+    announce: 'Anuncio',
+    cleanup: 'Limpieza de objetos',
+    idle_stop: 'Apagado por inactividad',
+    summary: 'Resumen diario/semanal',
+  };
+
+  function renderSparkline(samples, key, { color = '#3b82f6', max = null, height = 56, width = 320, suffix = '' } = {}) {
+    const values = (samples || []).map((s) => (typeof s[key] === 'number' ? s[key] : null));
+    const present = values.filter((v) => v !== null);
+    if (present.length < 2) {
+      return `<div class="spark-empty">Recopilando datos…</div>`;
+    }
+    const top = max !== null ? max : Math.max(...present, 1);
+    const bottom = Math.min(0, ...present);
+    const span = Math.max(1, top - bottom);
+    const points = [];
+    values.forEach((v, index) => {
+      if (v === null) return;
+      const x = (index / Math.max(1, values.length - 1)) * width;
+      const y = height - ((v - bottom) / span) * (height - 6) - 3;
+      points.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    });
+    const last = present[present.length - 1];
+    return `
+      <div class="spark-wrap">
+        <svg class="spark" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="Gráfica">
+          <polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${points.join(' ')}"></polyline>
+        </svg>
+        <span class="spark-value">${escapeHtml(String(Math.round(last * 10) / 10))}${escapeHtml(suffix)}</span>
+      </div>`;
   }
 
   function formatLogTime(iso) {
@@ -1854,6 +1926,50 @@
       ? 'Lista blanca activada: solo entran los nombres de la lista.'
       : 'Lista blanca desactivada: cualquiera puede entrar.';
 
+    const extras = extrasOf(s);
+    const playtime = extras.playtime || { items: [], events: [] };
+    const banned = (extras.moderation && extras.moderation.banned) || [];
+    const bannedNames = new Set(banned.map((b) => String(b.name || '').toLowerCase()));
+    const playtimeItems = (playtime.items || []).slice(0, 20);
+    const leaderboardMarkup = playtimeItems.length
+      ? playtimeItems.map((item) => {
+          const stats = item.stats || null;
+          const isBanned = bannedNames.has(String(item.name || '').toLowerCase());
+          const statsText = stats
+            ? `${stats.deaths} muertes · ${stats.mobKills} mobs · ${stats.mined} bloques minados`
+            : 'Sin estadísticas de mundo';
+          return `
+            <div class="lb-row${item.online ? ' is-online' : ''}">
+              <span class="lb-rank rank-${Math.min(item.rank || 0, 4)}">${item.rank === 1 ? icon('crown') : `#${item.rank}`}</span>
+              ${playerAvatar(item.name, 'avatar sm')}
+              <div class="lb-main">
+                <span class="player-name">${escapeHtml(item.name)} ${item.online ? '<span class="mini-pill tone-green"><span class="badge-dot"></span> en línea</span>' : ''} ${isBanned ? '<span class="badge badge-op">BANEADO</span>' : ''}</span>
+                <span class="op-sub">${escapeHtml(statsText)}</span>
+              </div>
+              <div class="lb-metrics">
+                <div><strong>${formatPlaytime(item.totalSeconds)}</strong><small>total</small></div>
+                <div><strong>${formatPlaytime(item.todaySeconds || 0)}</strong><small>hoy</small></div>
+                <div><strong>${formatPlaytime(item.weekSeconds || 0)}</strong><small>7 días</small></div>
+                <div><strong>${item.online ? formatPlaytime(item.sessionSeconds || 0) : `${item.sessions || 0}`}</strong><small>${item.online ? 'sesión actual' : 'sesiones'}</small></div>
+              </div>
+              <div class="lb-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-action="player-msg" data-player="${escapeHtml(item.name)}" ${disabled}>${icon('send')} Mensaje</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-action="player-moderate" data-player="${escapeHtml(item.name)}" ${disabled}>${icon('shield')} Sancionar</button>
+                ${isBanned ? `<button type="button" class="btn btn-ghost btn-sm" data-action="player-pardon" data-player="${escapeHtml(item.name)}" ${disabled}>${icon('check')} Perdonar</button>` : ''}
+              </div>
+            </div>`;
+        }).join('')
+      : emptyState('crown', 'Todavía no hay tiempo jugado', 'El panel registrará automáticamente cuánto juega cada persona en cuanto entre al servidor.');
+
+    const events = (playtime.events || []).slice(-12).reverse();
+    const eventsMarkup = events.length
+      ? events.map((ev) => `<div class="event-row"><span class="event-dot ${ev.type === 'join' ? 'is-join' : 'is-leave'}"></span><span><strong>${escapeHtml(ev.name)}</strong> ${ev.type === 'join' ? 'entró' : `salió${ev.seconds ? ` (${formatPlaytime(ev.seconds)})` : ''}`}</span><small>${escapeHtml(formatLogTime(ev.ts) || '')}</small></div>`).join('')
+      : `<div class="empty-inline">${icon('clock')}<span>Sin conexiones registradas todavía.</span></div>`;
+
+    const bannedMarkup = banned.length
+      ? banned.map((b) => `<div class="event-row"><span class="event-dot is-leave"></span><span><strong>${escapeHtml(b.name)}</strong> · ${escapeHtml(b.reason || 'Sin motivo')}${b.expires && b.expires !== 'forever' ? ` · hasta ${escapeHtml(String(b.expires).slice(0, 16).replace('T', ' '))}` : ''}</span><button type="button" class="btn btn-ghost btn-sm" data-action="player-pardon" data-player="${escapeHtml(b.name)}" ${disabled}>${icon('check')} Perdonar</button></div>`).join('')
+      : `<div class="empty-inline">${icon('shield')}<span>No hay jugadores baneados.</span></div>`;
+
     return `
       <div class="players-layout">
         <section class="card">
@@ -1921,6 +2037,41 @@
             </form>
           </section>
         </div>
+      </div>
+
+      <section class="card leaderboard-card">
+        <div class="card-head">
+          <div>
+            <h3 class="section-title">${icon('crown')} Ranking de tiempo jugado <span class="count-pill">${playtimeItems.length}</span></h3>
+            <p class="section-sub">Tiempo total histórico por jugador (incluye datos de Minecraft y el registro del panel) · hoy y últimos 7 días.</p>
+          </div>
+          <div class="card-head-actions">
+            <span class="chip">${icon('activity')} Total: ${formatPlaytime(playtime.totalSeconds || 0)}</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="playtime-reset">${icon('rotate')} Reiniciar contadores</button>
+          </div>
+        </div>
+        <div class="lb-list">${leaderboardMarkup}</div>
+      </section>
+
+      <div class="two-col">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('clock')} Historial de conexiones</h3>
+              <p class="section-sub">Últimas entradas y salidas detectadas.</p>
+            </div>
+          </div>
+          <div class="event-list">${eventsMarkup}</div>
+        </section>
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('shield')} Sanciones y baneados <span class="count-pill">${banned.length}</span></h3>
+              <p class="section-sub">Kick, ban, tempban y mensajes privados por RCON.</p>
+            </div>
+          </div>
+          <div class="event-list">${bannedMarkup}</div>
+        </section>
       </div>`;
   }
 
@@ -2863,9 +3014,16 @@
      ------------------------------------------------------------------------ */
   function renderConsole(s) {
     const online = s.server.state === 'online';
-    const logs = s.logs.length
-      ? s.logs.map(renderLogLine).join('')
-      : `<div class="log-line"><span class="log-text">La consola está vacía.</span></div>`;
+    const filterText = String(ui.drafts['console-filter'] || '').trim().toLowerCase();
+    const levelFilter = String(ui.drafts['console-level'] || 'all');
+    const filtered = (s.logs || []).filter((log) => {
+      if (levelFilter !== 'all' && String(log.level || '') !== levelFilter) return false;
+      if (filterText && !String(log.text || '').toLowerCase().includes(filterText)) return false;
+      return true;
+    });
+    const logs = filtered.length
+      ? filtered.map(renderLogLine).join('')
+      : `<div class="log-line"><span class="log-text">${(s.logs || []).length ? 'Ninguna línea coincide con el filtro.' : 'La consola está vacía.'}</span></div>`;
 
     const quickCommands = ['list', 'tps', 'save-all'];
 
@@ -2877,6 +3035,14 @@
             <span class="console-title">${icon('terminal')} ${escapeHtml(s.server.name)} — consola en vivo</span>
           </div>
           <span class="mini-pill tone-${online ? 'easy' : 'hard'}"><span class="badge-dot"></span> ${online ? 'RCON conectado' : 'Sin conexión'}</span>
+        </div>
+        <div class="console-tools">
+          <input class="input input-sm" id="console-filter" data-draft type="search" placeholder="Buscar en la consola…" value="${escapeHtml(ui.drafts['console-filter'] || '')}" aria-label="Filtrar consola" />
+          <select class="input input-sm" id="console-level" data-draft aria-label="Filtrar por nivel">
+            <option value="all"${levelFilter === 'all' ? ' selected' : ''}>Todos los niveles</option>
+            ${['info', 'join', 'chat', 'rcon', 'warn', 'error', 'ok'].map((lvl) => `<option value="${lvl}"${levelFilter === lvl ? ' selected' : ''}>${lvl.toUpperCase()}</option>`).join('')}
+          </select>
+          <a class="btn btn-ghost btn-sm" href="api/logs/download" download>${icon('save')} Descargar logs</a>
         </div>
 
         <div class="console-body" id="console-scroll" role="log" aria-label="Salida de la consola del servidor" aria-live="polite" tabindex="0">${logs}</div>
@@ -2899,12 +3065,480 @@
       </p>`;
   }
 
+  /* ------------------------------------------------------------------------
+     Vista: Backups, perfiles y tareas programadas
+     ------------------------------------------------------------------------ */
+  function renderBackups(s) {
+    const e = extrasOf(s);
+    const backups = e.backups || { items: [] };
+    const tasks = (e.scheduler && e.scheduler.tasks) || [];
+    const profiles = e.profiles || [];
+    const instances = (s.instances && s.instances.items) || [];
+    const op = backups.op;
+    const restoreOp = backups.restoreOp;
+    const profileOp = e.profileOp;
+    const opBanner = (obj, label) => {
+      if (!obj) return '';
+      if (obj.active) return `<div class="op-banner is-active">${icon('loader', 'spin')} <span><strong>${escapeHtml(label)}:</strong> ${escapeHtml(obj.step || 'En curso…')}</span></div>`;
+      if (obj.error) return `<div class="op-banner is-error">${icon('alert')} <span><strong>${escapeHtml(label)} falló:</strong> ${escapeHtml(obj.error)}</span></div>`;
+      if (obj.done) return `<div class="op-banner is-ok">${icon('check')} <span><strong>${escapeHtml(label)}:</strong> ${escapeHtml(obj.step || 'Completado')}${obj.name ? ` (${escapeHtml(obj.name)})` : ''}</span></div>`;
+      return '';
+    };
+    const backupRows = (backups.items || []).length
+      ? backups.items.map((b) => `
+          <div class="data-row">
+            <div class="data-main">
+              <strong>${escapeHtml(b.name)}</strong>
+              <small>${escapeHtml(formatLogTime(b.createdAt) || b.createdAt || '')} · ${escapeHtml(formatBytes(b.sizeBytes))} · ${escapeHtml(b.label || 'manual')}</small>
+            </div>
+            <div class="data-actions">
+              <a class="btn btn-ghost btn-sm" href="api/backups/download?name=${encodeURIComponent(b.name)}" download>${icon('save')} Descargar</a>
+              <button type="button" class="btn btn-warn btn-sm" data-action="backup-restore" data-name="${escapeHtml(b.name)}" ${op && op.active ? 'disabled' : ''}>${icon('rotate')} Restaurar</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="backup-delete" data-name="${escapeHtml(b.name)}">${icon('trash')} Borrar</button>
+            </div>
+          </div>`).join('')
+      : emptyState('hard-drive', 'Todavía no hay backups', 'Crea uno manualmente o programa un backup automático en Tareas programadas.');
+
+    const profileRows = profiles.length
+      ? profiles.map((p) => {
+          const targets = [`<option value="primary">Servidor principal</option>`].concat(instances.map((i) => `<option value="${escapeHtml(i.id)}">Instancia: ${escapeHtml(i.name || i.worldName || i.id)}</option>`)).join('');
+          return `
+            <div class="data-row">
+              <div class="data-main">
+                <strong>${escapeHtml(p.name)}</strong>
+                <small>${escapeHtml(formatLogTime(p.createdAt) || '')} · ${escapeHtml(formatBytes(p.sizeBytes))}</small>
+              </div>
+              <div class="data-actions">
+                <select class="input input-sm" data-profile-target="${escapeHtml(p.id)}" aria-label="Destino del perfil">${targets}</select>
+                <button type="button" class="btn btn-primary btn-sm" data-action="profile-apply" data-id="${escapeHtml(p.id)}">${icon('upload')} Aplicar</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-action="profile-delete" data-id="${escapeHtml(p.id)}">${icon('trash')}</button>
+              </div>
+            </div>`;
+        }).join('')
+      : `<div class="empty-inline">${icon('layers')}<span>Guarda un perfil para reutilizar tus mods, plugins y configuración en otra instancia.</span></div>`;
+
+    const taskRows = tasks.length
+      ? tasks.map((t) => `
+          <div class="data-row">
+            <div class="data-main">
+              <strong>${escapeHtml(TASK_TYPE_META[t.type] || t.type)} ${t.enabled ? '<span class="mini-pill tone-green"><span class="badge-dot"></span> activa</span>' : '<span class="mini-pill">pausada</span>'}</strong>
+              <small>${escapeHtml(taskScheduleLabel(t))}${t.message ? ` · “${escapeHtml(t.message)}”` : ''}${t.lastRun ? ` · última vez ${escapeHtml(formatLogTime(t.lastRun) || '')}` : ''}</small>
+            </div>
+            <div class="data-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-action="scheduler-toggle" data-id="${escapeHtml(t.id)}" data-enabled="${t.enabled ? 'false' : 'true'}">${icon(t.enabled ? 'clock' : 'zap')} ${t.enabled ? 'Pausar' : 'Activar'}</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="scheduler-run" data-id="${escapeHtml(t.id)}">${icon('zap')} Ejecutar ahora</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="scheduler-delete" data-id="${escapeHtml(t.id)}">${icon('trash')}</button>
+            </div>
+          </div>`).join('')
+      : `<div class="empty-inline">${icon('timer')}<span>No hay tareas programadas. Añade un reinicio diario, un backup automático o un anuncio recurrente.</span></div>`;
+
+    return `
+      <div class="stack">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('hard-drive')} Copias de seguridad <span class="count-pill">${backups.count || 0}</span></h3>
+              <p class="section-sub">Se guardan en <code>${escapeHtml(backups.dir || 'bloque-central/backups')}</code> · retención: ${backups.retention || 7} backups · total ${formatBytes(backups.totalBytes)}.</p>
+            </div>
+            <div class="card-head-actions">
+              <button type="button" class="btn btn-primary" data-action="backup-now" ${op && op.active ? 'disabled' : ''}>${icon('save')} Crear backup ahora</button>
+            </div>
+          </div>
+          ${opBanner(op, 'Backup')}
+          ${opBanner(restoreOp, 'Restauración')}
+          <div class="data-list">${backupRows}</div>
+          <p class="section-hint">${icon('info')} El backup incluye mundos activos y guardados, configuración, mods, plugins, datapacks y resource pack. Restaurar detiene el servidor, crea una copia previa automática y lo vuelve a iniciar.</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('layers')} Perfiles de configuración</h3>
+              <p class="section-sub">Guarda mods, plugins, config, server.properties, bukkit.yml y spigot.yml para aplicarlos a otra instancia.</p>
+            </div>
+          </div>
+          ${opBanner(profileOp, 'Perfil')}
+          <form class="inline-form" data-form="profile-save-form" autocomplete="off">
+            <label class="form-label" for="profile-name-input">Nombre del perfil</label>
+            <div class="input-group">
+              <span class="input-wrap"><span class="input-icon">${icon('layers')}</span>
+                <input class="input" id="profile-name-input" data-draft type="text" maxlength="48" placeholder="Ej. Servidor con mods" value="${escapeHtml(ui.drafts['profile-name-input'] || '')}" />
+              </span>
+              <button class="btn btn-gold" type="submit">${icon('save')} Guardar perfil actual</button>
+            </div>
+          </form>
+          <div class="data-list">${profileRows}</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('timer')} Tareas programadas <span class="count-pill">${tasks.length}</span></h3>
+              <p class="section-sub">Reinicios diarios, backups automáticos, anuncios recurrentes, limpieza de objetos y apagado por inactividad.</p>
+            </div>
+          </div>
+          <form class="task-form" data-form="scheduler-add-form" autocomplete="off">
+            <div class="form-grid">
+              <label class="field"><span>Tipo</span>
+                <select class="input" id="task-type-input" name="type">
+                  <option value="backup">Backup</option>
+                  <option value="restart">Reinicio diario</option>
+                  <option value="announce">Anuncio recurrente</option>
+                  <option value="cleanup">Limpieza de objetos</option>
+                  <option value="summary">Resumen diario/semanal</option>
+                  <option value="idle_stop">Apagado por inactividad</option>
+                </select>
+              </label>
+              <label class="field"><span>Hora diaria (HH:MM, opcional)</span>
+                <input class="input" id="task-time-input" name="time" type="time" value="" />
+              </label>
+              <label class="field"><span>O cada X minutos (opcional)</span>
+                <input class="input" id="task-interval-input" name="intervalMinutes" type="number" min="0" max="10080" placeholder="Ej. 120" value="" />
+              </label>
+              <label class="field"><span>Minutos sin jugadores (apagado)</span>
+                <input class="input" id="task-minutes-input" name="minutes" type="number" min="1" max="1440" placeholder="Ej. 30" value="" />
+              </label>
+              <label class="field field-wide"><span>Mensaje (solo anuncios)</span>
+                <input class="input" id="task-message-input" name="message" type="text" maxlength="256" placeholder="Ej. ¡Disfruta del servidor!" value="" />
+              </label>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn-primary" type="submit">${icon('plus')} Añadir tarea</button>
+              <span class="form-hint">Indica una hora diaria o un intervalo en minutos según el tipo.</span>
+            </div>
+          </form>
+          <div class="data-list">${taskRows}</div>
+        </section>
+      </div>`;
+  }
+
+  /* ------------------------------------------------------------------------
+     Vista: Herramientas (estadísticas, plugins/mods, servidor, mapa, archivos)
+     ------------------------------------------------------------------------ */
+  function renderTools(s) {
+    const e = extrasOf(s);
+    const online = s.server.state === 'online';
+    const stats = e.stats || { samples: [], peaks: {}, alerts: [] };
+    const summary = e.summary || stats.summary || {};
+    const alerts = e.alerts || [];
+    const addons = e.addons || { plugins: [], mods: [], updates: {} };
+    const serverUpdate = e.serverUpdate || {};
+    const tools = e.tools || {};
+    const mapState = e.map || { players: [] };
+    const configFiles = e.configFiles || [];
+    const configDraft = ui.drafts['config-editor'] || '';
+    const samples = stats.samples || [];
+    const alertRows = alerts.length
+      ? alerts.map((a) => `<div class="alert-row tone-${a.level === 'error' ? 'red' : 'amber'}">${icon('alert')}<div><strong>${escapeHtml(a.title || a.id)}</strong><span>${escapeHtml(a.message || '')}</span></div><button type="button" class="icon-btn subtle" data-action="alert-dismiss" data-id="${escapeHtml(a.id)}" title="Descartar">${icon('x')}</button></div>`).join('')
+      : `<div class="empty-inline">${icon('check')}<span>Sin alertas activas.</span></div>`;
+
+    const addonSection = (kind, label) => {
+      const list = addons[kind] || [];
+      const rows = list.length
+        ? list.map((item) => {
+            const update = (addons.updates || {})[item.file] || Object.values(addons.updates || {}).find((u) => u.kind === kind && (u.name === item.name || u.currentFile === item.file));
+            return `
+              <div class="data-row">
+                <div class="data-main">
+                  <strong>${escapeHtml(item.name)} ${item.enabled ? '<span class="mini-pill tone-green"><span class="badge-dot"></span> activo</span>' : '<span class="mini-pill">desactivado</span>'} ${update ? `<span class="mini-pill tone-amber">actualización ${escapeHtml(update.latestVersion)}</span>` : ''}</strong>
+                  <small>${escapeHtml(formatBytes(item.sizeBytes))} · ${escapeHtml(formatLogTime(item.modifiedAt) || '')}</small>
+                </div>
+                <div class="data-actions">
+                  ${update ? `<button type="button" class="btn btn-gold btn-sm" data-action="addon-update" data-kind="${kind}" data-name="${escapeHtml(item.name)}">${icon('upload')} Actualizar a ${escapeHtml(update.latestVersion)}</button>` : ''}
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="addon-toggle" data-kind="${kind}" data-name="${escapeHtml(item.name)}">${icon(item.enabled ? 'clock' : 'zap')} ${item.enabled ? 'Desactivar' : 'Activar'}</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="addon-delete" data-kind="${kind}" data-name="${escapeHtml(item.name)}">${icon('trash')}</button>
+                </div>
+              </div>`;
+          }).join('')
+        : `<div class="empty-inline">${icon('hard-drive')}<span>No hay ${label.toLowerCase()} instalados.</span></div>`;
+      return `
+        <div class="addon-col">
+          <div class="addon-head">
+            <h4>${escapeHtml(label)} <span class="count-pill">${list.length}</span></h4>
+            <label class="btn btn-ghost btn-sm upload-btn">${icon('upload')} Subir .jar<input type="file" accept=".jar" data-addon-upload="${kind}" hidden /></label>
+          </div>
+          <div class="data-list">${rows}</div>
+        </div>`;
+    };
+
+    const mapPlayers = mapState.players || [];
+    const mapRows = mapPlayers.length
+      ? mapPlayers.map((p) => `<div class="data-row"><div class="data-main"><strong>${escapeHtml(p.name)}</strong><small>${escapeHtml(p.dimension || '')}</small></div><code class="coord">X ${p.x} · Y ${p.y} · Z ${p.z}</code></div>`).join('')
+      : `<div class="empty-inline">${icon('globe')}<span>${mapState.updatedAt ? 'No se encontraron posiciones de jugadores en línea.' : 'Pulsa «Actualizar posiciones» para consultar a los jugadores conectados.'}</span></div>`;
+
+    const mapUrl = mapState.mapUrl || (e.integrations && e.integrations.mapUrl) || '';
+    const mapBlock = mapUrl
+      ? `<div class="map-embed"><iframe src="${escapeHtml(mapUrl)}" title="Mapa del servidor" loading="lazy"></iframe></div><p class="section-hint">${icon('info')} Si el mapa no se incrusta (algunos plugins lo bloquean), <a href="${escapeHtml(mapUrl)}" target="_blank" rel="noopener">ábrelo en una pestaña nueva</a>.</p>`
+      : `<p class="section-hint">${icon('info')} Configura la URL de BlueMap/Dynmap en <button type="button" class="link-btn" data-action="nav" data-view="system">Sistema</button> para verlo aquí incrustado.</p>`;
+
+    const updateOp = serverUpdate.op;
+    const serverUpdateBlock = serverUpdate.available
+      ? `<div class="op-banner is-ok">${icon('upload')} <span>Hay una actualización disponible: <strong>${escapeHtml(serverUpdate.latestVersion || '')}</strong>${serverUpdate.latestBuild ? ` (build ${escapeHtml(String(serverUpdate.latestBuild))})` : ''}. Se creará un backup antes de recrear el contenedor.</span><button type="button" class="btn btn-gold btn-sm" data-action="server-update-apply">${icon('upload')} Actualizar servidor</button></div>`
+      : '';
+    const lastOut = tools.lastOutput;
+    const lastOutBlock = lastOut
+      ? `<pre class="tool-output">${escapeHtml(`[${lastOut.tool}] ${lastOut.at || ''}\n${lastOut.output || ''}`)}</pre>`
+      : '';
+
+    return `
+      <div class="stack">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('activity')} Estadísticas y resumen</h3>
+              <p class="section-sub">Muestreo cada ~25 s · ${samples.length} puntos recientes · pico de jugadores: ${summary.peakPlayers || stats.peaks?.players || 0}.</p>
+            </div>
+            <div class="card-head-actions">
+              ${online
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-action="server-stop">${icon('power')} Detener servidor</button>`
+                : `<button type="button" class="btn btn-primary btn-sm" data-action="server-start">${icon('zap')} Iniciar servidor</button>`}
+            </div>
+          </div>
+          <div class="summary-grid">
+            <div class="summary-card"><span>Top jugador</span><strong>${escapeHtml((summary.topPlayer && summary.topPlayer.name) || '—')}</strong><small>${summary.topPlayer ? formatPlaytime(summary.topPlayer.totalSeconds) : 'Sin datos'}</small></div>
+            <div class="summary-card"><span>Tiempo total</span><strong>${summary.totalPlaytimeHours !== undefined ? `${summary.totalPlaytimeHours} h` : '—'}</strong><small>${summary.weekPlaytimeHours !== undefined ? `${summary.weekPlaytimeHours} h esta semana` : ''}</small></div>
+            <div class="summary-card"><span>Backups</span><strong>${summary.backupsCount !== undefined ? summary.backupsCount : 0}</strong><small>${summary.lastBackup ? escapeHtml(summary.lastBackup) : 'Sin backups'}</small></div>
+            <div class="summary-card"><span>Alertas activas</span><strong>${alerts.length}</strong><small>TPS, RAM, disco, errores</small></div>
+          </div>
+          <div class="charts-grid">
+            <div class="chart-card"><h4>${icon('zap')} CPU (%)</h4>${renderSparkline(samples, 'cpu', { color: '#f59e0b', max: 100, suffix: '%' })}</div>
+            <div class="chart-card"><h4>${icon('server')} RAM usada (GB)</h4>${renderSparkline(samples, 'ramUsed', { color: '#3b82f6', suffix: ' GB' })}</div>
+            <div class="chart-card"><h4>${icon('users')} Jugadores</h4>${renderSparkline(samples, 'players', { color: '#22c55e', suffix: '' })}</div>
+            <div class="chart-card"><h4>${icon('activity')} TPS</h4>${renderSparkline(samples, 'tps', { color: '#8b5cf6', max: 20, suffix: '' })}</div>
+          </div>
+          <div class="alert-list">${alertRows}</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('hard-drive')} Plugins y mods</h3>
+              <p class="section-sub">Motor detectado: ${escapeHtml(addons.engine || '—')} · los cambios requieren reiniciar el servidor.</p>
+            </div>
+            <div class="card-head-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-action="addon-check-updates">${icon('rotate')} Buscar actualizaciones</button>
+              <span class="chip">${addons.checkedAt ? `Revisado ${escapeHtml(formatLogTime(addons.checkedAt) || '')}` : 'Sin revisar'}</span>
+            </div>
+          </div>
+          ${addons.error ? `<div class="op-banner is-error">${icon('alert')} <span>${escapeHtml(addons.error)}</span></div>` : ''}
+          <div class="addons-grid">${addonSection('plugins', 'Plugins')}${addonSection('mods', 'Mods')}</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('rotate')} Actualizador del servidor</h3>
+              <p class="section-sub">Versión actual: <strong>${escapeHtml(serverUpdate.currentVersion || s.server.version || '—')}</strong> · motor ${escapeHtml(serverUpdate.engine || '—')}.</p>
+            </div>
+            <div class="card-head-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-action="server-update-check">${icon('rotate')} Comprobar actualización</button>
+            </div>
+          </div>
+          ${serverUpdate.error ? `<div class="op-banner is-error">${icon('alert')} <span>${escapeHtml(serverUpdate.error)}</span></div>` : ''}
+          ${updateOp ? (updateOp.active ? `<div class="op-banner is-active">${icon('loader', 'spin')} <span>${escapeHtml(updateOp.step || 'Actualizando…')}</span></div>` : updateOp.error ? `<div class="op-banner is-error">${icon('alert')} <span>${escapeHtml(updateOp.error)}</span></div>` : updateOp.done ? `<div class="op-banner is-ok">${icon('check')} <span>Servidor actualizado a ${escapeHtml(updateOp.targetVersion || '')}.</span></div>` : '') : ''}
+          ${serverUpdateBlock}
+          ${!serverUpdate.available && !serverUpdate.error ? `<p class="section-hint">${icon('info')} Pulsa «Comprobar actualización» para consultar la última build de Paper. La actualización recrea el contenedor conservando variables, puertos y volumen, con backup previo.</p>` : ''}
+        </section>
+
+        <div class="two-col">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="section-title">${icon('globe')} Mapa y posiciones</h3>
+                <p class="section-sub">BlueMap/Dynmap: ${tools.bluemap ? 'BlueMap detectado' : tools.dynmap ? 'Dynmap detectado' : 'no detectado'} · última consulta: ${escapeHtml(formatLogTime(mapState.updatedAt) || '—')}.</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="map-refresh" ${online ? '' : 'disabled'}>${icon('rotate')} Actualizar posiciones</button>
+            </div>
+            ${mapBlock}
+            <div class="data-list">${mapRows}</div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="section-title">${icon('sliders')} Rendimiento y limpieza</h3>
+                <p class="section-sub">Chunky: ${tools.chunky ? 'instalado' : 'no instalado'} · Spark: ${tools.spark ? 'instalado' : 'no instalado'}.</p>
+              </div>
+            </div>
+            <div class="tool-grid">
+              <div class="tool-box">
+                <h4>${icon('layers')} Pre-generar chunks (Chunky)</h4>
+                <div class="input-group">
+                  <input class="input input-sm" id="chunky-radius-input" data-draft type="number" min="16" max="30000" placeholder="Radio (bloques)" value="${escapeHtml(ui.drafts['chunky-radius-input'] || '1000')}" ${tools.chunky && online ? '' : 'disabled'} />
+                  <button type="button" class="btn btn-primary btn-sm" data-action="tool-pregen-start" ${tools.chunky && online ? '' : 'disabled'}>${icon('zap')} Iniciar</button>
+                </div>
+                <div class="tool-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="tool-pregen-status" ${tools.chunky && online ? '' : 'disabled'}>Estado</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="tool-pregen-pause" ${tools.chunky && online ? '' : 'disabled'}>Pausar</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="tool-pregen-cancel" ${tools.chunky && online ? '' : 'disabled'}>Cancelar</button>
+                </div>
+                ${!tools.chunky ? `<p class="section-hint">Sube el plugin Chunky en Plugins y reinicia el servidor para usar esta función.</p>` : ''}
+              </div>
+              <div class="tool-box">
+                <h4>${icon('activity')} Análisis de lag (Spark)</h4>
+                <div class="tool-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="tool-lag-health" ${tools.spark && online ? '' : 'disabled'}>${icon('activity')} Salud</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="tool-lag-start" ${tools.spark && online ? '' : 'disabled'}>${icon('zap')} Iniciar perfilado</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="tool-lag-stop" ${tools.spark && online ? '' : 'disabled'}>Detener</button>
+                </div>
+                ${!tools.spark ? `<p class="section-hint">Sube el plugin Spark en Plugins y reinicia el servidor para analizar el lag.</p>` : ''}
+              </div>
+              <div class="tool-box">
+                <h4>${icon('trash')} Limpieza</h4>
+                <div class="tool-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="tool-cleanup-items" ${online ? '' : 'disabled'}>${icon('trash')} Eliminar objetos del suelo</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-action="tool-save-all" ${online ? '' : 'disabled'}>${icon('save')} Guardar mundo</button>
+                </div>
+              </div>
+            </div>
+            ${lastOutBlock}
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('pencil')} Explorador y editor de archivos</h3>
+              <p class="section-sub">Edita la configuración del servidor con validación y copia previa automática. Se aplica al reiniciar.</p>
+            </div>
+          </div>
+          <div class="config-toolbar">
+            <select class="input" id="config-file-select" data-draft aria-label="Archivo de configuración">
+              ${configFiles.map((f) => `<option value="${escapeHtml(f.name)}"${(ui.drafts['config-file-select'] || 'server.properties') === f.name ? ' selected' : ''}>${escapeHtml(f.name)}${f.sizeBytes !== null && f.sizeBytes !== undefined ? ` (${formatBytes(f.sizeBytes)})` : ' (no existe)'}</option>`).join('')}
+            </select>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="config-load">${icon('eye')} Cargar</button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="config-save">${icon('save')} Guardar archivo</button>
+          </div>
+          <textarea class="config-editor" id="config-editor" data-draft spellcheck="false" rows="14" placeholder="Selecciona un archivo y pulsa Cargar…">${escapeHtml(configDraft)}</textarea>
+        </section>
+      </div>`;
+  }
+
+  /* ------------------------------------------------------------------------
+     Vista: Sistema (integraciones, 2FA, auditoría)
+     ------------------------------------------------------------------------ */
+  function renderSystem(s) {
+    const e = extrasOf(s);
+    const cfg = e.integrations || {};
+    const audit = e.audit || [];
+    const totpEnabled = Boolean((api && api.totpEnabled) || ui.totpEnabled);
+    const bridgeUrl = `${window.location.origin}${window.location.pathname.replace(/\/[^/]*$/, '/')}api/bridge/chat`;
+    const auditRows = audit.length
+      ? audit.map((a) => `<div class="data-row"><div class="data-main"><strong>${escapeHtml(a.action || '')}</strong><small>${escapeHtml(a.detail || '')}</small></div><div class="data-meta"><span>${escapeHtml(a.user || '')}</span><small>${escapeHtml(formatLogTime(a.ts) || '')}</small></div></div>`).join('')
+      : `<div class="empty-inline">${icon('shield')}<span>Sin actividad registrada todavía.</span></div>`;
+
+    return `
+      <div class="stack">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('wifi')} Integraciones y notificaciones</h3>
+              <p class="section-sub">Home Assistant, Discord/webhook, Telegram y sensores. Los avisos se envían en segundo plano.</p>
+            </div>
+          </div>
+          <form class="settings-form" data-form="integrations-form" autocomplete="off">
+            <div class="form-grid">
+              <label class="field field-wide"><span>Webhook (Discord o genérico)</span>
+                <input class="input" id="int-webhook" type="url" placeholder="https://discord.com/api/webhooks/…" value="${escapeHtml(cfg.webhookUrl || '')}" />
+              </label>
+              <label class="field"><span>Token del bot de Telegram</span>
+                <input class="input" id="int-tg-token" type="password" placeholder="123456:ABC…" value="${escapeHtml(cfg.telegramBotToken || '')}" autocomplete="off" />
+              </label>
+              <label class="field"><span>Chat ID de Telegram</span>
+                <input class="input" id="int-tg-chat" type="text" placeholder="-100123456789" value="${escapeHtml(cfg.telegramChatId || '')}" />
+              </label>
+              <label class="field"><span>URL del mapa (BlueMap/Dynmap)</span>
+                <input class="input" id="int-map-url" type="url" placeholder="http://192.168.1.16:8100" value="${escapeHtml(cfg.mapUrl || '')}" />
+              </label>
+              <label class="field"><span>Retención de backups</span>
+                <input class="input" id="int-retention" type="number" min="1" max="60" value="${escapeHtml(String(cfg.backupRetention || 7))}" />
+              </label>
+              <label class="field"><span>Minutos sin jugadores para apagar</span>
+                <input class="input" id="int-idle-minutes" type="number" min="1" max="1440" value="${escapeHtml(String(cfg.idleStopMinutes || 30))}" />
+              </label>
+            </div>
+            <div class="check-grid">
+              <label class="check-row"><input type="checkbox" id="int-ha" ${cfg.haSensors ? 'checked' : ''} /> <span>Sensores en Home Assistant${cfg.haTokenPresent ? '' : ' (requiere homeassistant_api)'}</span></label>
+              <label class="check-row"><input type="checkbox" id="int-join" ${cfg.notifyJoinLeave ? 'checked' : ''} /> <span>Avisar entradas y salidas de jugadores</span></label>
+              <label class="check-row"><input type="checkbox" id="int-chat" ${cfg.notifyChat ? 'checked' : ''} /> <span>Reenviar chat del juego a webhook/Telegram</span></label>
+              <label class="check-row"><input type="checkbox" id="int-errors" ${cfg.notifyErrors ? 'checked' : ''} /> <span>Avisar errores del panel y de la consola</span></label>
+              <label class="check-row"><input type="checkbox" id="int-backups" ${cfg.notifyBackups ? 'checked' : ''} /> <span>Avisar cuando termina un backup</span></label>
+              <label class="check-row"><input type="checkbox" id="int-idle-enabled" ${cfg.idleStopEnabled ? 'checked' : ''} /> <span>Apagar el servidor principal tras inactividad</span></label>
+            </div>
+            <div class="form-actions">
+              <button class="btn btn-primary" type="submit">${icon('save')} Guardar integraciones</button>
+            </div>
+          </form>
+        </section>
+
+        <div class="two-col">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="section-title">${icon('send')} Puente de chat entrante</h3>
+                <p class="section-sub">Permite que un bot externo (Discord, Telegram u otro) escriba en el chat del juego.</p>
+              </div>
+            </div>
+            <div class="bridge-box">
+              <label class="form-label">URL del puente</label>
+              <div class="input-group">
+                <input class="input input-sm" id="chat-bridge-url" type="text" readonly value="${escapeHtml(bridgeUrl)}" />
+                <button type="button" class="btn btn-ghost btn-sm" data-action="copy-text" data-copy="${escapeHtml(bridgeUrl)}">${icon('copy')} Copiar</button>
+              </div>
+              <label class="form-label">Token</label>
+              <div class="input-group">
+                <input class="input input-sm" id="chat-bridge-token" type="text" readonly value="${escapeHtml(cfg.chatBridgeToken || '')}" />
+                <button type="button" class="btn btn-ghost btn-sm" data-action="copy-text" data-copy="${escapeHtml(cfg.chatBridgeToken || '')}">${icon('copy')} Copiar</button>
+              </div>
+              <p class="section-hint">${icon('info')} Envía un POST JSON a esa URL: <code>{"token":"…","name":"Discord","message":"Hola"}</code> (o GET con <code>?token=…&amp;name=…&amp;message=…</code>). Se ejecuta <code>say [name] mensaje</code> por RCON.</p>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="chat-token-regen">${icon('rotate')} Regenerar token</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="section-title">${icon('shield')} Seguridad del panel</h3>
+                <p class="section-sub">Inicio de sesión con límite de intentos y sesiones en memoria · verificación en dos pasos (TOTP).</p>
+              </div>
+              <span class="mini-pill tone-${totpEnabled ? 'green' : 'amber'}"><span class="badge-dot"></span> 2FA ${totpEnabled ? 'activado' : 'desactivado'}</span>
+            </div>
+            ${ui.authEnabled ? (totpEnabled
+              ? `<form class="inline-form" data-form="totp-disable-form" autocomplete="off">
+                  <label class="form-label" for="totp-disable-code">Desactivar 2FA (código actual de 6 dígitos)</label>
+                  <div class="input-group">
+                    <input class="input" id="totp-disable-code" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+                    <button class="btn btn-warn" type="submit">${icon('shield')} Desactivar 2FA</button>
+                  </div>
+                </form>`
+              : `<div class="tool-actions">
+                  <button type="button" class="btn btn-primary" data-action="totp-setup">${icon('key')} Activar verificación en dos pasos</button>
+                </div>
+                <p class="section-hint">${icon('info')} Se te mostrará un secreto y una URL <code>otpauth://</code> para añadir a Google Authenticator, Aegis, Authy o similar. Al iniciar sesión se pedirá el código de 6 dígitos.</p>`) : `<p class="section-hint">${icon('info')} El inicio de sesión del panel está desactivado en la configuración del add-on.</p>`}
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('eye')} Registro de auditoría</h3>
+              <p class="section-sub">Últimas acciones realizadas desde el panel y eventos relevantes (se guardan en <code>bloque-central/audit.log</code>).</p>
+            </div>
+          </div>
+          <div class="data-list audit-list">${auditRows}</div>
+        </section>
+      </div>`;
+  }
+
   const RENDERERS = {
     overview: renderOverview,
     players: renderPlayers,
     world: renderWorld,
     worlds: renderWorlds,
     instances: renderInstances,
+    backups: renderBackups,
+    tools: renderTools,
+    system: renderSystem,
     playit: renderPlayit,
     console: renderConsole,
   };
@@ -3244,6 +3878,10 @@
               <input class="input" id="auth-password" name="password" type="password" autocomplete="current-password" placeholder="Tu contraseña" required />
               <button type="button" class="icon-btn subtle auth-eye" id="auth-toggle-password" aria-label="Mostrar contraseña" title="Mostrar contraseña">${icon('eye')}</button>
             </div>
+            <div id="auth-totp-wrap" ${api && api.totpEnabled ? '' : 'hidden'}>
+              <label class="form-label" for="auth-totp">Código de verificación (2FA)</label>
+              <input class="input" id="auth-totp" name="totp" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="123456" />
+            </div>
             <p class="auth-error" id="auth-error" role="alert" hidden></p>
             <button type="submit" class="btn btn-primary auth-submit" id="auth-submit">${icon('log-in')} Entrar</button>
           </form>
@@ -3254,6 +3892,8 @@
     const form = $('#auth-form', root);
     const usernameInput = $('#auth-username', root);
     const passwordInput = $('#auth-password', root);
+    const totpWrap = $('#auth-totp-wrap', root);
+    const totpInput = $('#auth-totp', root);
     const error = $('#auth-error', root);
     const submitBtn = $('#auth-submit', root);
     const toggleBtn = $('#auth-toggle-password', root);
@@ -3291,9 +3931,18 @@
       const original = submitBtn.innerHTML;
       submitBtn.innerHTML = `${icon('loader', 'spin')} Entrando…`;
       try {
-        await api.login(username, password);
+        const totpCode = totpInput ? totpInput.value.trim() : '';
+        if (totpWrap && !totpWrap.hidden && !totpCode) {
+          showError('Escribe el código de 6 dígitos de tu app de autenticación.');
+          totpInput.focus();
+          submitBtn.innerHTML = original;
+          submitBtn.disabled = false;
+          return;
+        }
+        await api.login(username, password, totpCode);
         ui.authEnabled = Boolean(api.authEnabled);
         ui.authUser = api.authUser || username;
+        ui.totpEnabled = Boolean(api.totpEnabled);
         hideAuthScreen();
         if (!panelStarted) startPanel(api);
         else if (ui.state) {
@@ -3303,9 +3952,15 @@
         }
         showToast('Sesión iniciada', 'success');
       } catch (err) {
+        if (err && (err.totpRequired || (err.data && err.data.totpRequired))) {
+          if (totpWrap) totpWrap.hidden = false;
+          ui.totpEnabled = true;
+          api.totpEnabled = true;
+          if (totpInput) { totpInput.value = ''; totpInput.focus(); }
+        }
         showError(err && err.message ? err.message : 'No se pudo iniciar sesión. Inténtalo de nuevo.');
         passwordInput.value = '';
-        passwordInput.focus();
+        if (!(err && (err.totpRequired || (err.data && err.data.totpRequired))) && passwordInput) passwordInput.focus();
         submitBtn.innerHTML = original;
         submitBtn.disabled = false;
       }
@@ -5075,6 +5730,382 @@
   }
 
   /* ------------------------------------------------------------------------
+     Acciones y modales de las funciones extra
+     ------------------------------------------------------------------------ */
+  function openPlayerMessageModal(name) {
+    const safeName = escapeHtml(name);
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-sm" role="dialog" aria-modal="true">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon('send')}</div>
+          <h3>Mensaje privado a ${safeName}</h3>
+          <p>Se enviará con <code>tell ${safeName} …</code> por RCON.</p>
+          <form id="player-msg-form" autocomplete="off">
+            <label class="form-label" for="player-msg-text">Mensaje</label>
+            <textarea class="input" id="player-msg-text" rows="3" maxlength="256" placeholder="Escribe el mensaje…"></textarea>
+            <p class="form-error" id="player-msg-error" role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-primary">${icon('send')} Enviar</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+    const root = openModal(html);
+    const form = $('#player-msg-form', root);
+    const input = $('#player-msg-text', root);
+    const errEl = $('#player-msg-error', root);
+    if (input) input.focus();
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const message = input.value.trim();
+      if (!message) {
+        errEl.textContent = 'Escribe un mensaje.';
+        errEl.hidden = false;
+        input.focus();
+        return;
+      }
+      closeModal();
+      await performAction(() => api.moderatePlayer({ action: 'msg', name, message }), `Mensaje enviado a ${name}`);
+    });
+  }
+
+  function openPlayerModerateModal(name) {
+    const safeName = escapeHtml(name);
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-sm" role="dialog" aria-modal="true">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-danger">${icon('shield')}</div>
+          <h3>Sancionar a ${safeName}</h3>
+          <form id="player-mod-form" autocomplete="off">
+            <label class="form-label" for="player-mod-action">Acción</label>
+            <select class="input" id="player-mod-action">
+              <option value="kick">Expulsar (kick)</option>
+              <option value="ban">Ban permanente</option>
+              <option value="tempban">Ban temporal (tempban)</option>
+            </select>
+            <div id="player-mod-duration-wrap" hidden>
+              <label class="form-label" for="player-mod-duration">Duración (ej. 30m, 2h, 7d)</label>
+              <input class="input" id="player-mod-duration" type="text" maxlength="12" placeholder="2h" />
+            </div>
+            <label class="form-label" for="player-mod-reason">Motivo</label>
+            <input class="input" id="player-mod-reason" type="text" maxlength="120" placeholder="Motivo de la sanción" />
+            <p class="form-error" id="player-mod-error" role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-danger-solid">${icon('shield')} Aplicar</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+    const root = openModal(html);
+    const form = $('#player-mod-form', root);
+    const actionSel = $('#player-mod-action', root);
+    const durWrap = $('#player-mod-duration-wrap', root);
+    const durInput = $('#player-mod-duration', root);
+    const reasonInput = $('#player-mod-reason', root);
+    const errEl = $('#player-mod-error', root);
+    const sync = () => { if (durWrap) durWrap.hidden = actionSel.value !== 'tempban'; };
+    actionSel.addEventListener('change', sync);
+    sync();
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const action = actionSel.value;
+      const duration = durInput.value.trim();
+      if (action === 'tempban' && !/^\d+[smhdw]$/i.test(duration)) {
+        errEl.textContent = 'Duración inválida. Usa por ejemplo 30m, 2h o 7d.';
+        errEl.hidden = false;
+        durInput.focus();
+        return;
+      }
+      const payload = { action, name, reason: reasonInput.value.trim(), duration };
+      closeModal();
+      await performAction(() => api.moderatePlayer(payload), `Acción «${action}» aplicada a ${name}`);
+    });
+  }
+
+  function confirmPardon(name) {
+    openConfirm({
+      tone: 'green', iconName: 'check', title: `¿Perdonar a ${escapeHtml(name)}?`,
+      message: `Se ejecutará <code>pardon ${escapeHtml(name)}</code> y podrá volver a entrar si la lista blanca lo permite.`,
+      confirmText: 'Sí, perdonar',
+      onConfirm: () => performAction(() => api.moderatePlayer({ action: 'pardon', name }), `${name} ha sido perdonado`),
+    });
+  }
+
+  function confirmDeleteBackup(name) {
+    openConfirm({
+      tone: 'danger', iconName: 'trash', title: '¿Borrar este backup?',
+      message: `Se eliminará <code>${escapeHtml(name)}</code> de forma permanente.`,
+      confirmText: 'Sí, borrar',
+      onConfirm: () => performAction(() => api.deleteBackup(name), 'Backup borrado'),
+    });
+  }
+
+  function confirmRestoreBackup(name) {
+    openConfirm({
+      tone: 'warn', iconName: 'rotate', title: '¿Restaurar este backup?',
+      message: `Se detendrá el servidor, se creará una copia previa automática y se restaurará <code>${escapeHtml(name)}</code> (mundos, configuración, mods/plugins). Después el servidor se reiniciará.`,
+      confirmText: 'Sí, restaurar',
+      onConfirm: () => performAction(() => api.restoreBackup(name), 'Restauración iniciada'),
+    });
+  }
+
+  function confirmDeleteProfile(id) {
+    openConfirm({
+      tone: 'danger', iconName: 'trash', title: '¿Borrar este perfil?',
+      message: `Se eliminará el perfil <code>${escapeHtml(id)}</code>. No afecta al servidor actual.`,
+      confirmText: 'Sí, borrar',
+      onConfirm: () => performAction(() => api.deleteProfile(id), 'Perfil borrado'),
+    });
+  }
+
+  function confirmDeleteTask(id) {
+    openConfirm({
+      tone: 'danger', iconName: 'trash', title: '¿Borrar esta tarea programada?',
+      message: 'Dejará de ejecutarse automáticamente.',
+      confirmText: 'Sí, borrar',
+      onConfirm: () => performAction(() => api.deleteScheduledTask(id), 'Tarea borrada'),
+    });
+  }
+
+  function confirmDeleteAddon(kind, name) {
+    openConfirm({
+      tone: 'danger', iconName: 'trash', title: `¿Borrar ${escapeHtml(name)}?`,
+      message: `Se eliminará de la carpeta <code>${escapeHtml(kind)}</code>. Reinicia el servidor para aplicar el cambio.`,
+      confirmText: 'Sí, borrar',
+      onConfirm: () => performAction(() => api.deleteAddon(kind, name), 'Archivo eliminado'),
+    });
+  }
+
+  function confirmCleanupItems() {
+    openConfirm({
+      tone: 'warn', iconName: 'trash', title: '¿Eliminar objetos del suelo?',
+      message: 'Se ejecutará <code>kill @e[type=item]</code> por RCON: desaparecerán los objetos tirados en el suelo. Los jugadores, mobs y bloques no se tocan.',
+      confirmText: 'Sí, limpiar',
+      onConfirm: () => performAction(() => api.runTool('cleanup_items'), 'Limpieza ejecutada'),
+    });
+  }
+
+  function confirmStopServer() {
+    openConfirm({
+      tone: 'danger', iconName: 'power', title: '¿Detener el servidor?',
+      message: 'Se guardará el mundo y se detendrá <code>mc-server</code>. No se reiniciará solo; podrás iniciarlo de nuevo desde Herramientas.',
+      confirmText: 'Sí, detener',
+      onConfirm: () => performAction(() => api.stopServer('detención manual desde el panel'), 'Servidor detenido'),
+    });
+  }
+
+  function confirmResetPlaytime() {
+    openConfirm({
+      tone: 'danger', iconName: 'rotate', title: '¿Reiniciar los contadores de tiempo jugado?',
+      message: 'Se pondrán a cero las horas registradas por el panel. Las estadísticas históricas de Minecraft seguirán mostrándose como respaldo.',
+      confirmText: 'Sí, reiniciar',
+      onConfirm: () => performAction(() => api.resetPlaytime(), 'Contadores reiniciados'),
+    });
+  }
+
+  function confirmApplyProfile(id, target) {
+    const targetLabel = target === 'primary' ? 'el servidor principal' : `la instancia ${target}`;
+    openConfirm({
+      tone: 'warn', iconName: 'layers', title: '¿Aplicar perfil?',
+      message: `Se reemplazarán mods, plugins, config y server.properties de ${escapeHtml(targetLabel)} con el perfil <code>${escapeHtml(id)}</code>. Se hará un backup previo y el servidor se reiniciará.`,
+      confirmText: 'Sí, aplicar',
+      onConfirm: () => performAction(() => api.applyProfile(id, target), 'Aplicación de perfil iniciada'),
+    });
+  }
+
+  function confirmAddonUpdate(kind, name) {
+    openConfirm({
+      tone: 'gold', iconName: 'upload', title: `¿Actualizar ${escapeHtml(name)}?`,
+      message: 'Se descargará la última versión desde Modrinth, se guardará una copia del archivo actual en <code>bloque-central/addon-backups</code> y se reemplazará. Reinicia el servidor para aplicarla.',
+      confirmText: 'Sí, actualizar',
+      onConfirm: () => performAction(() => api.updateAddon(kind, name), 'Actualización instalada'),
+    });
+  }
+
+  function confirmServerUpdate() {
+    openConfirm({
+      tone: 'warn', iconName: 'rotate', title: '¿Actualizar el servidor?',
+      message: 'Se creará un backup previo, se recreará el contenedor con la nueva versión y se esperará a que RCON responda. Si falla, podrás restaurar el backup <code>pre-server-update</code>.',
+      confirmText: 'Sí, actualizar',
+      onConfirm: () => performAction(() => api.applyServerUpdate(), 'Actualización iniciada'),
+    });
+  }
+
+  async function openTotpSetupModal() {
+    try {
+      const data = await api.totpSetup();
+      const setup = (data && data.result) || data || {};
+      const html = `
+        <div class="modal-backdrop">
+          <div class="modal modal-sm" role="dialog" aria-modal="true">
+            <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+            <div class="modal-icon tone-gold">${icon('key')}</div>
+            <h3>Activar verificación en dos pasos</h3>
+            <p>Añade este secreto a tu app de autenticación (Google Authenticator, Aegis, Authy…) o usa la URL <code>otpauth://</code>.</p>
+            <div class="totp-secret"><span>Secreto</span><code>${escapeHtml(setup.secret || '')}</code></div>
+            <div class="totp-secret"><span>URI</span><code class="break">${escapeHtml(setup.uri || '')}</code></div>
+            <form id="totp-enable-form" autocomplete="off">
+              <label class="form-label" for="totp-enable-code">Código de 6 dígitos que muestra la app</label>
+              <input class="input" id="totp-enable-code" type="text" inputmode="numeric" maxlength="6" placeholder="123456" required />
+              <p class="form-error" id="totp-enable-error" role="alert" hidden></p>
+              <div class="modal-actions">
+                <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+                <button type="submit" class="btn btn-primary">${icon('shield')} Activar 2FA</button>
+              </div>
+            </form>
+          </div>
+        </div>`;
+      const root = openModal(html);
+      const form = $('#totp-enable-form', root);
+      const input = $('#totp-enable-code', root);
+      const errEl = $('#totp-enable-error', root);
+      if (input) input.focus();
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const code = input.value.trim();
+        if (!/^\d{6}$/.test(code)) {
+          errEl.textContent = 'Escribe el código de 6 dígitos.';
+          errEl.hidden = false;
+          return;
+        }
+        try {
+          await api.totpEnable(code);
+          if (api) api.totpEnabled = true;
+          ui.totpEnabled = true;
+          closeModal();
+          showToast('Verificación en dos pasos activada', 'success');
+          renderActiveView();
+        } catch (err) {
+          errEl.textContent = err && err.message ? err.message : 'Código incorrecto.';
+          errEl.hidden = false;
+        }
+      });
+    } catch (err) {
+      showToast(err && err.message ? err.message : 'No se pudo iniciar la configuración de 2FA.', 'error');
+    }
+  }
+
+  function uploadAddonFile(input) {
+    const kind = input.dataset.addonUpload;
+    const file = input.files && input.files[0];
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.jar')) {
+      showToast('Selecciona un archivo .jar', 'error');
+      input.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const result = String(reader.result || '');
+      const base64 = result.includes(',') ? result.split(',', 2)[1] : result;
+      await performAction(() => api.uploadAddon({ kind, filename: file.name, dataBase64: base64 }), 'Archivo subido. Reinicia el servidor para aplicarlo.');
+      input.value = '';
+    };
+    reader.onerror = () => {
+      showToast('No se pudo leer el archivo.', 'error');
+      input.value = '';
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function submitProfileSaveForm(form) {
+    const input = $('#profile-name-input', form);
+    const name = input ? input.value.trim() : '';
+    if (!name) {
+      showToast('Escribe un nombre para el perfil.', 'error');
+      if (input) input.focus();
+      return;
+    }
+    delete ui.drafts['profile-name-input'];
+    performAction(() => api.saveProfile(name), 'Perfil guardado');
+  }
+
+  async function submitSchedulerAddForm(form) {
+    const type = $('#task-type-input', form)?.value || 'backup';
+    const time = $('#task-time-input', form)?.value || '';
+    const interval = Number($('#task-interval-input', form)?.value || 0);
+    const minutes = Number($('#task-minutes-input', form)?.value || 0);
+    const message = $('#task-message-input', form)?.value.trim() || '';
+    const payload = { type, enabled: true, time, intervalMinutes: interval, minutes, message };
+    if (type !== 'announce') payload.message = '';
+    const ok = await performAction(() => api.addScheduledTask(payload), 'Tarea programada añadida');
+    if (ok) {
+      ['task-time-input', 'task-interval-input', 'task-minutes-input', 'task-message-input'].forEach((id) => { delete ui.drafts[id]; });
+      form.reset();
+    }
+  }
+
+  async function submitIntegrationsForm(form) {
+    const val = (id) => { const el = $(`#${id}`, form); return el ? el.value.trim() : ''; };
+    const chk = (id) => { const el = $(`#${id}`, form); return el ? Boolean(el.checked) : false; };
+    const payload = {
+      webhookUrl: val('int-webhook'),
+      telegramBotToken: val('int-tg-token'),
+      telegramChatId: val('int-tg-chat'),
+      mapUrl: val('int-map-url'),
+      backupRetention: Number(val('int-retention') || 7),
+      idleStopMinutes: Number(val('int-idle-minutes') || 30),
+      haSensors: chk('int-ha'),
+      notifyJoinLeave: chk('int-join'),
+      notifyChat: chk('int-chat'),
+      notifyErrors: chk('int-errors'),
+      notifyBackups: chk('int-backups'),
+      idleStopEnabled: chk('int-idle-enabled'),
+    };
+    await performAction(() => api.updateIntegrations(payload), 'Integraciones guardadas');
+  }
+
+  async function submitTotpDisableForm(form) {
+    const input = $('#totp-disable-code', form);
+    const code = input ? input.value.trim() : '';
+    if (!/^\d{6}$/.test(code)) {
+      showToast('Escribe el código actual de 6 dígitos.', 'error');
+      if (input) input.focus();
+      return;
+    }
+    try {
+      await api.totpDisable(code);
+      if (api) api.totpEnabled = false;
+      ui.totpEnabled = false;
+      showToast('Verificación en dos pasos desactivada', 'success');
+      renderActiveView();
+    } catch (err) {
+      showToast(err && err.message ? err.message : 'Código incorrecto.', 'error');
+    }
+  }
+
+  async function loadConfigFile() {
+    const select = $('#config-file-select');
+    const name = select ? select.value : 'server.properties';
+    ui.drafts['config-file-select'] = name;
+    const ok = await performAction(async () => {
+      const data = await api.readConfigFile(name);
+      const result = (data && data.result) || data || {};
+      ui.drafts['config-editor'] = result.content || '';
+      return true;
+    }, null);
+    if (ok) {
+      showToast(`Archivo ${name} cargado`, 'success');
+      renderActiveView();
+    }
+  }
+
+  async function saveConfigFile() {
+    const select = $('#config-file-select');
+    const name = select ? select.value : 'server.properties';
+    const editor = $('#config-editor');
+    const content = editor ? editor.value : (ui.drafts['config-editor'] || '');
+    await performAction(async () => {
+      await api.writeConfigFile(name, content);
+      return true;
+    }, `Archivo ${name} guardado (se guardó copia previa)`);
+  }
+
+  /* ------------------------------------------------------------------------
      Eventos globales
      ------------------------------------------------------------------------ */
   function handleClick(event) {
@@ -5208,6 +6239,121 @@
       case 'cmd-chip':
         executeConsole(target.dataset.cmd);
         break;
+      case 'player-msg':
+        openPlayerMessageModal(target.dataset.player);
+        break;
+      case 'player-moderate':
+        openPlayerModerateModal(target.dataset.player);
+        break;
+      case 'player-pardon':
+        confirmPardon(target.dataset.player);
+        break;
+      case 'playtime-reset':
+        confirmResetPlaytime();
+        break;
+      case 'backup-now':
+        performAction(() => api.backupNow('manual'), 'Backup iniciado');
+        break;
+      case 'backup-delete':
+        confirmDeleteBackup(target.dataset.name);
+        break;
+      case 'backup-restore':
+        confirmRestoreBackup(target.dataset.name);
+        break;
+      case 'profile-apply': {
+        const id = target.dataset.id;
+        const sel = document.querySelector(`[data-profile-target="${CSS.escape(id)}"]`);
+        confirmApplyProfile(id, sel ? sel.value : 'primary');
+        break;
+      }
+      case 'profile-delete':
+        confirmDeleteProfile(target.dataset.id);
+        break;
+      case 'scheduler-toggle':
+        performAction(() => api.updateScheduledTask(target.dataset.id, { enabled: target.dataset.enabled === 'true' }), target.dataset.enabled === 'true' ? 'Tarea activada' : 'Tarea pausada');
+        break;
+      case 'scheduler-run':
+        performAction(() => api.runScheduledTask(target.dataset.id), 'Tarea ejecutada');
+        break;
+      case 'scheduler-delete':
+        confirmDeleteTask(target.dataset.id);
+        break;
+      case 'alert-dismiss':
+        performAction(() => api.dismissAlert(target.dataset.id), null);
+        break;
+      case 'server-start':
+        performAction(() => api.startServer(), 'Servidor iniciado');
+        break;
+      case 'server-stop':
+        confirmStopServer();
+        break;
+      case 'addon-check-updates':
+        performAction(() => api.checkAddonUpdates(), 'Búsqueda de actualizaciones completada');
+        break;
+      case 'addon-toggle':
+        performAction(() => api.toggleAddon(target.dataset.kind, target.dataset.name), 'Estado cambiado (reinicia el servidor)');
+        break;
+      case 'addon-delete':
+        confirmDeleteAddon(target.dataset.kind, target.dataset.name);
+        break;
+      case 'addon-update':
+        confirmAddonUpdate(target.dataset.kind, target.dataset.name);
+        break;
+      case 'server-update-check':
+        performAction(() => api.checkServerUpdate(), 'Comprobación completada');
+        break;
+      case 'server-update-apply':
+        confirmServerUpdate();
+        break;
+      case 'map-refresh':
+        performAction(() => api.refreshMap(), 'Posiciones actualizadas');
+        break;
+      case 'tool-pregen-start': {
+        const radius = Number((document.querySelector('#chunky-radius-input') || {}).value || 1000);
+        performAction(() => api.runTool('pregen_start', { radius }), 'Pre-generación iniciada');
+        break;
+      }
+      case 'tool-pregen-status':
+        performAction(() => api.runTool('pregen_status'), 'Estado consultado');
+        break;
+      case 'tool-pregen-pause':
+        performAction(() => api.runTool('pregen_pause'), 'Pre-generación pausada');
+        break;
+      case 'tool-pregen-cancel':
+        performAction(() => api.runTool('pregen_cancel'), 'Pre-generación cancelada');
+        break;
+      case 'tool-lag-health':
+        performAction(() => api.runTool('lag_health'), 'Informe de Spark recibido');
+        break;
+      case 'tool-lag-start':
+        performAction(() => api.runTool('lag_start'), 'Perfilado de Spark iniciado');
+        break;
+      case 'tool-lag-stop':
+        performAction(() => api.runTool('lag_stop'), 'Perfilado de Spark detenido');
+        break;
+      case 'tool-cleanup-items':
+        confirmCleanupItems();
+        break;
+      case 'tool-save-all':
+        performAction(() => api.runTool('save_all'), 'Mundo guardado');
+        break;
+      case 'config-load':
+        loadConfigFile();
+        break;
+      case 'config-save':
+        saveConfigFile();
+        break;
+      case 'totp-setup':
+        openTotpSetupModal();
+        break;
+      case 'chat-token-regen':
+        openConfirm({
+          tone: 'warn', iconName: 'rotate', title: '¿Regenerar el token del puente de chat?',
+          message: 'El token anterior dejará de funcionar; tendrás que actualizarlo en tu bot externo.',
+          confirmText: 'Sí, regenerar',
+          onConfirm: () => performAction(() => api.updateIntegrations({ regenerateChatToken: true }), 'Token regenerado'),
+        });
+        break;
       default:
         break;
     }
@@ -5234,6 +6380,18 @@
       case 'swap-create-form':
         submitSwapCreateForm(form);
         break;
+      case 'profile-save-form':
+        submitProfileSaveForm(form);
+        break;
+      case 'scheduler-add-form':
+        submitSchedulerAddForm(form);
+        break;
+      case 'integrations-form':
+        submitIntegrationsForm(form);
+        break;
+      case 'totp-disable-form':
+        submitTotpDisableForm(form);
+        break;
       default:
         break;
     }
@@ -5246,6 +6404,20 @@
       ui.drafts[target.id] = target.value;
       const form = target.closest('form');
       if (form) clearFormError(form);
+      if (target.id === 'console-filter') renderActiveView();
+    }
+  }
+
+  function handleChange(event) {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (target.id === 'console-level') {
+      ui.drafts['console-level'] = target.value;
+      renderActiveView();
+      return;
+    }
+    if (target.matches && target.matches('[data-addon-upload]')) {
+      uploadAddonFile(target);
     }
   }
 
@@ -5293,6 +6465,7 @@
     panelStarted = true;
     setAppHidden(false);
     window.mcApi = apiInstance; // útil para depurar desde la consola del navegador
+    ui.totpEnabled = Boolean(apiInstance.totpEnabled);
 
     apiInstance.subscribe((state) => {
       if (!state) return;
@@ -5332,6 +6505,7 @@
     document.addEventListener('click', handleClick);
     document.addEventListener('submit', handleSubmit);
     document.addEventListener('input', handleInput);
+    document.addEventListener('change', handleChange);
     document.addEventListener('keydown', handleKeydown);
 
     const params = new URLSearchParams(window.location.search);

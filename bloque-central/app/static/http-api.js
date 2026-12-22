@@ -105,6 +105,7 @@
       this.authEnabled = false;
       this.authenticated = false;
       this.authUser = '';
+      this.totpEnabled = false;
       this.pendingAuth = false;
       this._authLostNotified = false;
       this.onAuthLost = null;
@@ -149,6 +150,12 @@
         const message = data && data.error ? data.error : `Error HTTP ${response.status}`;
         const error = new Error(message);
         error.status = response.status;
+        error.data = data || null;
+        error.totpRequired = Boolean(data && data.totpRequired);
+        error.retryAfterSeconds = data && data.retryAfterSeconds ? data.retryAfterSeconds : null;
+        if (response.status === 401 && data && data.totpRequired) {
+          this.totpEnabled = true;
+        }
         if (
           response.status === 401 && data && data.authRequired
           && path !== 'auth/login' && path !== 'health'
@@ -170,6 +177,7 @@
         this.authEnabled = Boolean(health.authEnabled);
         this.authenticated = Boolean(health.authenticated);
         this.authUser = health.authUser || '';
+        this.totpEnabled = Boolean(health.totpEnabled);
         this.pendingAuth = Boolean(health.authRequired);
       }
       return health;
@@ -196,12 +204,13 @@
       }
     }
 
-    async login(username, password) {
+    async login(username, password, totp = '') {
       const data = await this._request('auth/login', {
         method: 'POST',
         body: JSON.stringify({
           username: String(username ?? ''),
           password: String(password ?? ''),
+          totp: String(totp ?? ''),
         }),
       });
       if (data && data.ok) {
@@ -404,6 +413,35 @@
           lastAction: watchdog.lastAction ? `${watchdog.lastAction.at}|${watchdog.lastAction.type}|${watchdog.lastAction.instanceId}|${watchdog.lastAction.availableBeforeGb}` : null,
         },
         logs: (s.logs || []).map((l) => `${l.ts}|${l.level}|${l.text}`),
+        extras: (() => {
+          const e = s.extras || {};
+          const pt = e.playtime || {};
+          const backups = e.backups || {};
+          const stats = e.stats || {};
+          return {
+            playtime: (pt.items || []).map((i) => `${i.name}|${i.online}|${i.sessions}|${Math.floor((i.totalSeconds - i.sessionSeconds) / 60)}|${i.rank}`),
+            events: (pt.events || []).slice(-5).map((ev) => `${ev.ts}|${ev.name}|${ev.type}`),
+            backupOp: backups.op ? `${backups.op.active}|${backups.op.done}|${backups.op.step}|${backups.op.error || ''}|${backups.op.name || ''}` : null,
+            restoreOp: backups.restoreOp ? `${backups.restoreOp.active}|${backups.restoreOp.done}|${backups.restoreOp.step}|${backups.restoreOp.error || ''}` : null,
+            backups: (backups.items || []).map((b) => `${b.name}|${b.sizeBytes}|${b.createdAt}`),
+            tasks: (e.scheduler && e.scheduler.tasks || []).map((t) => `${t.id}|${t.type}|${t.enabled}|${t.time}|${t.intervalMinutes}|${t.message || ''}|${t.minutes || ''}|${t.lastRun || ''}`),
+            alerts: (e.alerts || []).map((a) => `${a.id}|${a.level}|${a.message}`),
+            addons: ['plugins', 'mods'].map((k) => (e.addons && e.addons[k] || []).map((x) => `${x.kind}|${x.file}|${x.enabled}|${x.sizeBytes}`).join(',')).join('||'),
+            addonUpdates: Object.keys((e.addons && e.addons.updates) || {}).sort().map((k) => `${k}|${e.addons.updates[k].latestVersion}`),
+            addonsCheckedAt: (e.addons && e.addons.checkedAt) || null,
+            serverUpdate: e.serverUpdate ? `${e.serverUpdate.available}|${e.serverUpdate.latestVersion}|${e.serverUpdate.latestBuild}|${e.serverUpdate.error || ''}|${e.serverUpdate.op ? e.serverUpdate.op.active + '|' + e.serverUpdate.op.done + '|' + (e.serverUpdate.op.error || '') : ''}` : null,
+            profiles: (e.profiles || []).map((p) => `${p.id}|${p.name}|${p.sizeBytes}|${p.createdAt}`),
+            profileOp: e.profileOp ? `${e.profileOp.active}|${e.profileOp.done}|${e.profileOp.step}|${e.profileOp.error || ''}` : null,
+            moderation: (e.moderation && e.moderation.banned || []).map((b) => `${b.name}|${b.reason}|${b.expires || ''}`),
+            tools: e.tools ? `${e.tools.chunky}|${e.tools.spark}|${e.tools.bluemap}|${e.tools.dynmap}|${e.tools.lastOutput ? e.tools.lastOutput.at + '|' + e.tools.lastOutput.tool : ''}` : null,
+            map: e.map ? `${e.map.mapUrl}|${e.map.updatedAt}|${(e.map.players || []).map((p) => p.name + ':' + p.x + ',' + p.y + ',' + p.z).join(';')}` : null,
+            integrations: JSON.stringify(e.integrations || {}),
+            audit: (e.audit || []).slice(0, 3).map((a) => `${a.ts}|${a.action}`),
+            stats: `${(stats.samples || []).length}|${stats.samples && stats.samples.length ? stats.samples[stats.samples.length - 1].ts : ''}|${JSON.stringify(stats.summary || {})}`,
+            summary: JSON.stringify(e.summary || {}),
+            configFiles: (e.configFiles || []).map((f) => `${f.name}|${f.sizeBytes}|${f.modifiedAt}`),
+          };
+        })(),
         meta: {
           demo: meta.demo,
           container: meta.container || '',
@@ -932,6 +970,60 @@
       }
 
       throw new Error('El reinicio tardó demasiado. Revisa la consola del servidor.');
+    }
+
+    async _extras(action, payload = {}) {
+      const data = await this._request(`extras/${action}`, {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      });
+      if (data && data.state) this._applyState(data.state, true);
+      return data || {};
+    }
+
+    async backupNow(label = 'manual') { return this._extras('backup_start', { label }); }
+    async deleteBackup(name) { return this._extras('backup_delete', { name }); }
+    async restoreBackup(name) { return this._extras('backup_restore', { name }); }
+    async addScheduledTask(payload) { return this._extras('scheduler_add', payload); }
+    async updateScheduledTask(id, payload) { return this._extras('scheduler_update', { id, ...payload }); }
+    async deleteScheduledTask(id) { return this._extras('scheduler_delete', { id }); }
+    async runScheduledTask(id) { return this._extras('scheduler_run', { id }); }
+    async moderatePlayer(payload) { return this._extras('player_moderate', payload); }
+    async uploadAddon(payload) { return this._extras('addon_upload', payload); }
+    async toggleAddon(kind, name) { return this._extras('addon_toggle', { kind, name }); }
+    async deleteAddon(kind, name) { return this._extras('addon_delete', { kind, name }); }
+    async checkAddonUpdates() { return this._extras('addon_check_updates', {}); }
+    async updateAddon(kind, name) { return this._extras('addon_update', { kind, name }); }
+    async checkServerUpdate() { return this._extras('server_check_update', {}); }
+    async applyServerUpdate() { return this._extras('server_apply_update', {}); }
+    async saveProfile(name) { return this._extras('profile_save', { name }); }
+    async deleteProfile(id) { return this._extras('profile_delete', { id }); }
+    async applyProfile(id, target) { return this._extras('profile_apply', { id, target }); }
+    async refreshMap() { return this._extras('map_refresh', {}); }
+    async runTool(tool, payload = {}) { return this._extras('tool_run', { tool, ...payload }); }
+    async readConfigFile(name) { return this._extras('config_read', { name }); }
+    async writeConfigFile(name, content) { return this._extras('config_write', { name, content }); }
+    async updateIntegrations(payload) { return this._extras('integrations_update', payload); }
+    async dismissAlert(id) { return this._extras('alert_dismiss', { id }); }
+    async startServer() { return this._extras('server_start', {}); }
+    async stopServer(reason = '') { return this._extras('server_stop', { reason }); }
+    async resetPlaytime() { return this._extras('playtime_reset', { confirm: true }); }
+
+    async totpSetup() {
+      const data = await this._request('auth/totp/setup', { method: 'POST', body: '{}' });
+      return data || {};
+    }
+
+    async totpEnable(code) {
+      const data = await this._request('auth/totp/enable', { method: 'POST', body: JSON.stringify({ code }) });
+      if (data && data.state) this._applyState(data.state, true);
+      return data || {};
+    }
+
+    async totpDisable(code) {
+      const data = await this._request('auth/totp/disable', { method: 'POST', body: JSON.stringify({ code }) });
+      if (data && data.state) this._applyState(data.state, true);
+      return data || {};
     }
   }
 
