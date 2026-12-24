@@ -1967,6 +1967,9 @@
         instanceId: payload.instanceId || '',
         destinationId: payload.destinationId || '',
         delaySeconds: Number(payload.delaySeconds || 5),
+        times: Array.isArray(payload.times) ? payload.times : [],
+        bossbarText: payload.bossbarText || '',
+        bossbarColor: payload.bossbarColor || 'yellow',
         lastRun: null,
         lastRunSlot: null,
       };

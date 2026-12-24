@@ -324,7 +324,10 @@
       : (task.instanceId ? ` · instancia: ${task.instanceId}` : '');
     if (task.type === 'idle_stop') return `Tras ${task.minutes || 30} min sin jugadores`;
     if (task.type === 'secondary_idle_stop') return `Tras ${task.minutes || 30} min sin jugadores${target}`;
-    if (task.time) return `Cada día a las ${task.time}${target}`;
+    const times = [];
+    if (task.time) times.push(task.time);
+    (task.times || []).forEach((t) => { if (t && !times.includes(t)) times.push(t); });
+    if (times.length) return `Cada día a las ${times.join(', ')}${target}`;
     if (Number(task.intervalMinutes) > 0) return `Cada ${task.intervalMinutes} min${target}`;
     return `Sin horario${target}`;
   }
@@ -337,6 +340,7 @@
     idle_stop: 'Apagado por inactividad',
     summary: 'Resumen diario/semanal',
     maintenance: 'Mantenimiento programado (apagado suave)',
+    soft_shutdown: 'Apagado Suave programado',
     secondary_start: 'Encender instancia secundaria',
     secondary_stop: 'Apagar instancia secundaria',
     secondary_idle_stop: 'Apagar instancia por inactividad',
@@ -3227,6 +3231,7 @@
                   <option value="cleanup">Limpieza de objetos</option>
                   <option value="summary">Resumen diario/semanal</option>
                   <option value="maintenance">Mantenimiento programado (apagado suave)</option>
+                  <option value="soft_shutdown">Apagado Suave programado</option>
                   <option value="secondary_start">Encender instancia secundaria</option>
                   <option value="secondary_stop">Apagar instancia secundaria</option>
                   <option value="secondary_idle_stop">Apagar instancia por inactividad</option>
@@ -3247,6 +3252,9 @@
               <label class="field"><span>Hora diaria (HH:MM, opcional)</span>
                 <input class="input" id="task-time-input" name="time" type="time" value="" />
               </label>
+              <label class="field"><span>Horas extra (HH:MM separadas por comas)</span>
+                <input class="input" id="task-times-input" name="times" type="text" placeholder="Ej. 22:00, 02:00" value="" />
+              </label>
               <label class="field"><span>O cada X minutos (opcional)</span>
                 <input class="input" id="task-interval-input" name="intervalMinutes" type="number" min="0" max="10080" placeholder="Ej. 120" value="" />
               </label>
@@ -3255,6 +3263,17 @@
               </label>
               <label class="field field-wide"><span>Mensaje (solo anuncios o modo vacaciones)</span>
                 <input class="input" id="task-message-input" name="message" type="text" maxlength="256" placeholder="Ej. ¡Disfruta del servidor!" value="" />
+              </label>
+              <label class="field"><span>Texto de la barra de jefe (Apagado Suave)</span>
+                <input class="input" id="task-bossbar-text-input" type="text" maxlength="200" placeholder="Opcional" value="" />
+              </label>
+              <label class="field"><span>Color de la barra de jefe</span>
+                <select class="input" id="task-bossbar-color-input">
+                  ${BOSSBAR_COLORS.map((c) => `<option value="${c.value}">${c.label}</option>`).join('')}
+                </select>
+              </label>
+              <label class="field"><span>Retardo del Apagado Suave (segundos)</span>
+                <input class="input" id="task-delay-input" type="number" min="0" max="300" placeholder="5" value="" />
               </label>
             </div>
             <div class="form-actions">
@@ -6134,19 +6153,26 @@
   async function submitSchedulerAddForm(form) {
     const type = $('#task-type-input', form)?.value || 'backup';
     const time = $('#task-time-input', form)?.value || '';
+    const rawTimes = $('#task-times-input', form)?.value.trim() || '';
+    const times = rawTimes ? rawTimes.split(/[,\s]+/).map((v) => v.trim()).filter(Boolean) : [];
     const interval = Number($('#task-interval-input', form)?.value || 0);
     const minutes = Number($('#task-minutes-input', form)?.value || 0);
     const message = $('#task-message-input', form)?.value.trim() || '';
     const targetId = $('#task-instance-input', form)?.value || '';
-    const payload = { type, enabled: true, time, intervalMinutes: interval, minutes, message };
+    const bossbarText = $('#task-bossbar-text-input', form)?.value.trim() || '';
+    const bossbarColor = $('#task-bossbar-color-input', form)?.value || 'yellow';
+    const delayRaw = $('#task-delay-input', form)?.value;
+    const payload = { type, enabled: true, time, times, intervalMinutes: interval, minutes, message };
     if (type !== 'announce' && type !== 'vacation_start') payload.message = '';
-    if (type === 'maintenance') {
+    if (type === 'maintenance' || type === 'soft_shutdown') {
       if (!targetId) {
-        showToast('Elige la instancia destino para el mantenimiento programado.', 'error');
+        showToast('Elige la instancia destino para el Apagado Suave programado.', 'error');
         return;
       }
       payload.destinationId = targetId;
-      payload.delaySeconds = 5;
+      payload.bossbarText = bossbarText;
+      payload.bossbarColor = bossbarColor;
+      payload.delaySeconds = delayRaw === '' || delayRaw === null || delayRaw === undefined ? 5 : Number(delayRaw);
     } else if (type === 'secondary_start' || type === 'secondary_stop' || type === 'secondary_idle_stop') {
       if (!targetId) {
         showToast('Elige la instancia secundaria para esta tarea.', 'error');
@@ -6156,7 +6182,7 @@
     }
     const ok = await performAction(() => api.addScheduledTask(payload), 'Tarea programada añadida');
     if (ok) {
-      ['task-time-input', 'task-interval-input', 'task-minutes-input', 'task-message-input'].forEach((id) => { delete ui.drafts[id]; });
+      ['task-time-input', 'task-interval-input', 'task-minutes-input', 'task-message-input', 'task-times-input', 'task-bossbar-text-input', 'task-delay-input'].forEach((id) => { delete ui.drafts[id]; });
       form.reset();
     }
   }

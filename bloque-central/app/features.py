@@ -144,6 +144,19 @@ MC_CHAT_COLORS = {
     "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold",
     "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white",
 }
+BOSSBAR_COLOR_NAMES = {"yellow", "green", "blue", "red", "purple", "pink", "white"}
+
+
+def normalize_bossbar_color_option(value, default: str = "yellow") -> str:
+    text = str(value if value is not None else "").strip().lower()
+    if not text:
+        return default
+    if text not in BOSSBAR_COLOR_NAMES:
+        raise _action_error(
+            "Color de barra inválido. Usa yellow, green, blue, red, purple, pink o white.",
+            400,
+        )
+    return text
 
 
 def normalize_chat_color(value, default: str = "white") -> str:
@@ -1324,7 +1337,7 @@ class ExtrasManager:
         task_type = str(payload.get("type", base.get("type") or "")).strip().lower()
         allowed_types = (
             "backup", "restart", "announce", "cleanup", "idle_stop", "summary",
-            "maintenance", "secondary_start", "secondary_stop", "secondary_idle_stop",
+            "maintenance", "soft_shutdown", "secondary_start", "secondary_stop", "secondary_idle_stop",
             "primary_start", "primary_stop", "vacation_start", "whitelist_on", "whitelist_off",
         )
         if task_type not in allowed_types:
@@ -1351,6 +1364,27 @@ class ExtrasManager:
             base["intervalMinutes"] = interval
         else:
             base.setdefault("intervalMinutes", 0)
+        if "times" in payload:
+            raw_times = payload.get("times")
+            if isinstance(raw_times, str):
+                raw_list = re.split(r"[,\s]+", raw_times.strip())
+            elif isinstance(raw_times, (list, tuple)):
+                raw_list = [str(item).strip() for item in raw_times]
+            else:
+                raw_list = []
+            cleaned_times: list[str] = []
+            for item in raw_list:
+                if not item:
+                    continue
+                if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", item):
+                    raise _action_error("Hora inválida en «Horas»: usa HH:MM separadas por comas (ej. 22:00, 02:00).", 400)
+                if item not in cleaned_times:
+                    cleaned_times.append(item)
+            if len(cleaned_times) > 16:
+                raise _action_error("Puedes programar como máximo 16 horas por tarea.", 400)
+            base["times"] = cleaned_times
+        else:
+            base.setdefault("times", [])
         if task_type == "announce":
             message = str(payload.get("message", base.get("message") or "")).strip()
             if "message" in payload or not message:
@@ -1369,12 +1403,12 @@ class ExtrasManager:
             base["minutes"] = minutes
             base.setdefault("intervalMinutes", 0)
             base.setdefault("time", "")
-        if task_type == "maintenance":
+        if task_type in ("maintenance", "soft_shutdown"):
             dest = str(payload.get("destinationId", base.get("destinationId") or "")).strip()
             if not dest:
-                raise _action_error("Elige la instancia destino para el mantenimiento programado.", 400)
+                raise _action_error("Elige la instancia destino para el Apagado Suave programado.", 400)
             if not self._instance_exists(dest):
-                raise _action_error("La instancia destino del mantenimiento no existe.", 404)
+                raise _action_error("La instancia destino del Apagado Suave no existe.", 404)
             base["destinationId"] = dest
             if "delaySeconds" in payload:
                 try:
@@ -1386,6 +1420,14 @@ class ExtrasManager:
                 base["delaySeconds"] = delay
             else:
                 base.setdefault("delaySeconds", 5)
+            if "bossbarText" in payload:
+                base["bossbarText"] = re.sub(r"[\r\n]+", " ", str(payload.get("bossbarText") or "")).strip()[:200]
+            else:
+                base.setdefault("bossbarText", "")
+            if "bossbarColor" in payload:
+                base["bossbarColor"] = normalize_bossbar_color_option(payload.get("bossbarColor"), "yellow")
+            else:
+                base.setdefault("bossbarColor", "yellow")
         elif task_type in ("secondary_start", "secondary_stop", "secondary_idle_stop"):
             iid = str(payload.get("instanceId", base.get("instanceId") or "")).strip()
             if not iid:
@@ -1393,12 +1435,13 @@ class ExtrasManager:
             if not self._instance_exists(iid):
                 raise _action_error("La instancia secundaria no existe.", 404)
             base["instanceId"] = iid
+        has_schedule = bool(base.get("time")) or bool(base.get("times")) or int(base.get("intervalMinutes") or 0) > 0
         if task_type in (
-            "backup", "restart", "announce", "summary", "maintenance", "secondary_start", "secondary_stop",
+            "backup", "restart", "announce", "summary", "maintenance", "soft_shutdown", "secondary_start", "secondary_stop",
             "primary_start", "primary_stop", "vacation_start", "whitelist_on", "whitelist_off",
-        ) and not base.get("time") and not int(base.get("intervalMinutes") or 0):
+        ) and not has_schedule:
             raise _action_error("Indica una hora (HH:MM) o un intervalo en minutos.", 400)
-        if task_type == "cleanup" and not int(base.get("intervalMinutes") or 0) and not base.get("time"):
+        if task_type == "cleanup" and not has_schedule:
             raise _action_error("Indica una hora (HH:MM) o un intervalo en minutos para la limpieza.", 400)
         base.setdefault("lastRun", None)
         base.setdefault("lastRunSlot", None)
@@ -1463,11 +1506,19 @@ class ExtrasManager:
                 self.bridge._add_action_log("info", "Limpieza programada: objetos del suelo eliminados y mundo guardado.")
         elif task_type == "idle_stop":
             self.stop_primary_server(reason=f"sin jugadores durante {task.get('minutes')} min")
-        elif task_type == "maintenance":
+        elif task_type in ("maintenance", "soft_shutdown"):
             dest = str(task.get("destinationId") or "")
             delay = task.get("delaySeconds")
-            self.bridge.start_soft_shutdown(dest, None, None, None, None, delay)
-            self.bridge._add_action_log("info", f"Mantenimiento programado iniciado: apagado suave hacia «{self._instance_label(dest)}».")
+            bossbar_text = task.get("bossbarText") or None
+            bossbar_color = task.get("bossbarColor") or None
+            self.bridge.start_soft_shutdown(dest, bossbar_text, bossbar_color, None, None, delay)
+            self.bridge._add_action_log("info", f"Apagado Suave programado iniciado hacia «{self._instance_label(dest)}».")
+            self.notify(
+                "Apagado Suave programado",
+                f"El servidor principal entra en Apagado Suave hacia «{self._instance_label(dest)}».",
+                kind="info",
+                notification_id="bloque_central_soft_shutdown",
+            )
         elif task_type == "secondary_start":
             iid = str(task.get("instanceId") or "")
             self.bridge.start_secondary(iid, force=False)
@@ -1532,7 +1583,7 @@ class ExtrasManager:
         hhmm = time.strftime("%H:%M", local)
         date_key = time.strftime("%Y-%m-%d", local)
         allow_auto_shutdown = self._auto_shutdown_allowed()
-        auto_shutdown_types = ("idle_stop", "primary_stop", "vacation_start", "secondary_stop", "secondary_idle_stop", "maintenance")
+        auto_shutdown_types = ("idle_stop", "primary_stop", "vacation_start", "secondary_stop", "secondary_idle_stop", "maintenance", "soft_shutdown")
         with self._lock:
             tasks = copy.deepcopy(self._scheduler.get("tasks") or [])
         changed = False
@@ -1565,15 +1616,22 @@ class ExtrasManager:
                     slot = f"idle2-{iid}-{date_key}-{int(idle_since // 60)}"
                     if task.get("lastRunSlot") != slot:
                         run = True
-            elif task.get("time") and task.get("time") == hhmm:
-                slot = f"{date_key} {hhmm}"
-                if task.get("lastRunSlot") != slot:
-                    run = True
-            elif int(task.get("intervalMinutes") or 0) > 0:
-                last = epoch_from_iso(task.get("lastRun"))
-                if now - last >= int(task["intervalMinutes"]) * 60:
-                    slot = f"interval-{int(now // 60)}"
-                    run = True
+            else:
+                task_times: list[str] = []
+                if task.get("time"):
+                    task_times.append(str(task["time"]))
+                for t in task.get("times") or []:
+                    if t and str(t) not in task_times:
+                        task_times.append(str(t))
+                if task_times and hhmm in task_times:
+                    slot = f"{date_key} {hhmm}"
+                    if task.get("lastRunSlot") != slot:
+                        run = True
+                elif int(task.get("intervalMinutes") or 0) > 0:
+                    last = epoch_from_iso(task.get("lastRun"))
+                    if now - last >= int(task["intervalMinutes"]) * 60:
+                        slot = f"interval-{int(now // 60)}"
+                        run = True
             if not run:
                 continue
             with self._lock:

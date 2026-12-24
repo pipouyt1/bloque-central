@@ -136,6 +136,10 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
 
+## Apagado Suave programado por horas (v0.23.0)
+
+- Tarea `soft_shutdown`: una o varias horas diarias o intervalo, instancia destino, texto/color de barra de jefe y retardo; ejecuta el Apagado Suave con transferencia y pasarela de mantenimiento. Respeta el interruptor maestro de apagado automático.
+
 ## Anuncios y puente sin `[Rcon]` con `tellraw` (v0.22.0)
 
 - Anuncios del panel, anuncios programados, `say` de la consola y mensajes entrantes del puente (URL `/api/bridge/chat`, Discord y Telegram) usan `tellraw @a`, sin el prefijo `[Rcon]`.
