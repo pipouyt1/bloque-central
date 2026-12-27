@@ -48,7 +48,7 @@ except Exception as _features_import_error:  # pragma: no cover - defensivo
     build_tellraw_command = None
     print(f"[bloque-central] Aviso: no se pudo cargar features.py: {_features_import_error}", flush=True)
 
-APP_VERSION = "0.24.0"
+APP_VERSION = "0.25.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -62,6 +62,7 @@ DEFAULT_OPTIONS = {
     "panel_auth_enabled": True,
     "panel_username": "admin",
     "panel_password": "",
+    "public_status_enabled": True,
 }
 # Puerto del host donde se publica el panel (mapeado en config.yaml) para que
 # playit-agent (que corre en la red del host) pueda apuntar un túnel HTTPS aquí.
@@ -157,6 +158,8 @@ EXTRAS_ACTION_PERMISSIONS = {
     "server_stop": "server.control",
     "vacation_enable": "server.control",
     "vacation_disable": "server.control",
+    "public_announcement_add": "content.manage",
+    "public_announcement_delete": "content.manage",
 }
 # Rutas POST fijas y su permiso ("view" = cualquier sesión válida).
 POST_ROUTE_PERMISSIONS = {
@@ -1062,6 +1065,7 @@ def load_options() -> dict:
         "BLOQUE_PANEL_AUTH_ENABLED": "panel_auth_enabled",
         "BLOQUE_PANEL_USERNAME": "panel_username",
         "BLOQUE_PANEL_PASSWORD": "panel_password",
+        "BLOQUE_PUBLIC_STATUS_ENABLED": "public_status_enabled",
     }
     for env_key, option_key in env_overrides.items():
         value = os.environ.get(env_key)
@@ -1102,6 +1106,7 @@ def load_options() -> dict:
     panel_auth_enabled = _as_bool(options.get("panel_auth_enabled"), True)
     panel_username = str(options.get("panel_username") or "admin").strip()[:64] or "admin"
     panel_password = str(options.get("panel_password") or "")
+    public_status_enabled = _as_bool(options.get("public_status_enabled"), True)
     return {
         "container_name": container,
         "server_address": address,
@@ -1115,6 +1120,7 @@ def load_options() -> dict:
         "panel_auth_enabled": panel_auth_enabled,
         "panel_username": panel_username,
         "panel_password": panel_password,
+        "public_status_enabled": public_status_enabled,
     }
 
 
@@ -1827,6 +1833,155 @@ def filter_state_for_role(state: dict, permissions) -> dict:
                     if key in integrations:
                         integrations[key] = ""
     return state
+
+
+def build_public_status(state: dict, announcements=None) -> dict:
+    """Resumen seguro para la página pública (/status), sin datos sensibles.
+
+    Solo incluye estado del servidor, métricas básicas, mundo activo, nombres
+    de jugadores conectados, instancias y anuncios públicos. Nunca logs, rutas,
+    tokens, configuración, auditoría ni información de administración.
+    """
+    state = state if isinstance(state, dict) else {}
+    server = state.get("server") if isinstance(state.get("server"), dict) else {}
+    world_state = state.get("world") if isinstance(state.get("world"), dict) else {}
+    worlds_state = state.get("worlds") if isinstance(state.get("worlds"), dict) else {}
+    instances_state = state.get("instances") if isinstance(state.get("instances"), dict) else {}
+    ram_state = state.get("ram") if isinstance(state.get("ram"), dict) else {}
+
+    raw_state = str(server.get("state") or "offline").strip().lower() or "offline"
+    online = raw_state == "online"
+
+    motd = re.sub(r"§[0-9A-FK-ORa-fk-orx]", "", str(server.get("motd") or "")).strip()[:200]
+    address = str(server.get("address") or "").strip()[:120]
+    version = str(server.get("version") or "").strip()[:80]
+
+    try:
+        max_players = int(server.get("maxPlayers") or 20)
+    except (TypeError, ValueError):
+        max_players = 20
+    if max_players <= 0:
+        max_players = 20
+
+    players = []
+    raw_players = state.get("players") if isinstance(state.get("players"), list) else []
+    if online:
+        for item in raw_players[:200]:
+            name = item.get("name") if isinstance(item, dict) else item
+            name = str(name or "").strip()[:32]
+            if name and name not in players:
+                players.append(name)
+
+    uptime_seconds = 0
+    if online:
+        try:
+            uptime_seconds = max(0, int(server.get("uptimeSeconds") or 0))
+        except (TypeError, ValueError):
+            uptime_seconds = 0
+
+    ram_percent = None
+    cpu_percent = None
+    if online:
+        memory = server.get("memory")
+        ram_used = server.get("ramUsed")
+        if isinstance(memory, (int, float)) and memory > 0 and isinstance(ram_used, (int, float)):
+            ram_percent = round(max(0.0, min(100.0, float(ram_used) / float(memory) * 100.0)), 1)
+        elif ram_state.get("ok") and ram_state.get("totalGb") and ram_state.get("usedGb") is not None:
+            try:
+                ram_percent = round(max(0.0, min(100.0, float(ram_state["usedGb"]) / float(ram_state["totalGb"]) * 100.0)), 1)
+            except (TypeError, ValueError, ZeroDivisionError):
+                ram_percent = None
+        if server.get("cpu") is not None:
+            try:
+                cpu_percent = round(max(0.0, min(100.0, float(server.get("cpu")))), 1)
+            except (TypeError, ValueError):
+                cpu_percent = None
+
+    world_name = str(world_state.get("name") or "").strip()
+    active_id = worlds_state.get("activeId")
+    for item in worlds_state.get("items") or []:
+        if isinstance(item, dict) and item.get("id") == active_id:
+            world_name = str(item.get("name") or world_name).strip()
+            break
+    if not world_name:
+        world_name = str(worlds_state.get("levelName") or "world").strip() or "world"
+
+    primary = instances_state.get("primary") if isinstance(instances_state.get("primary"), dict) else {}
+    instances = [
+        {
+            "name": str(primary.get("name") or server.get("name") or "Servidor principal")[:64],
+            "role": "principal",
+            "online": bool(online),
+            "world": str(primary.get("worldName") or world_name)[:64],
+        }
+    ]
+    secondary_running = 0
+    for item in instances_state.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        running = bool(item.get("running"))
+        if running:
+            secondary_running += 1
+        instances.append({
+            "name": str(item.get("name") or item.get("worldName") or item.get("id") or "Instancia")[:64],
+            "role": "secundaria",
+            "online": running,
+            "world": str(item.get("worldName") or "")[:64],
+        })
+
+    clean_announcements = []
+    if isinstance(announcements, list):
+        for item in announcements[:30]:
+            if not isinstance(item, dict):
+                continue
+            body = str(item.get("body") or "").strip()
+            if not body:
+                continue
+            clean_announcements.append({
+                "id": str(item.get("id") or "")[:40],
+                "title": str(item.get("title") or "").strip()[:80],
+                "body": body[:800],
+                "createdAt": item.get("createdAt") or item.get("created_at"),
+            })
+
+    raw_icon = str(server.get("iconUrl") or "").strip()
+    icon_path = None
+    if raw_icon:
+        version_part = raw_icon.split("v=", 1)[1] if "v=" in raw_icon else ""
+        version_part = re.sub(r"[^A-Za-z0-9_.-]", "", version_part)[:64]
+        icon_path = "api/public/icon" + (f"?v={version_part}" if version_part else "")
+
+    return {
+        "updatedAt": utc_now_iso(),
+        "server": {
+            "online": online,
+            "state": raw_state,
+            "motd": motd,
+            "address": address,
+            "version": version,
+            "maxPlayers": max_players,
+            "iconPath": icon_path,
+        },
+        "metrics": {
+            "uptimeSeconds": uptime_seconds,
+            "ramPercent": ram_percent,
+            "cpuPercent": cpu_percent,
+            "playersOnline": len(players),
+            "playersMax": max_players,
+            "instancesOnline": (1 if online else 0) + secondary_running,
+            "instancesTotal": 1 + max(0, len(instances) - 1),
+        },
+        "world": {
+            "name": world_name[:64],
+            "difficulty": str(world_state.get("difficulty") or "")[:20],
+            "weather": str(world_state.get("weather") or "")[:20],
+            "time": str(world_state.get("time") or "")[:20],
+            "clock": str(world_state.get("clock") or "")[:10],
+        },
+        "players": players,
+        "instances": instances[:41],
+        "announcements": clean_announcements,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2786,6 +2941,7 @@ class MinecraftBridge:
         self.watchdog_enabled = bool(options.get("watchdog_enabled", True))
         self.ha_reserve_gb = float(options.get("ha_reserve_gb", 2.0))
         self.watchdog_critical_gb = float(options.get("watchdog_critical_gb", 1.0))
+        self.public_status_enabled = bool(options.get("public_status_enabled", True))
         self._instances_items: list[dict] = []
         self._instances_settings = {"primaryMemoryGb": None}
         self._instances_runtime: dict[str, dict] = {}
@@ -9583,6 +9739,35 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             headers.append(("Set-Cookie", auth.clear_cookie_header(secure=self._is_https_request())))
         self._send_json(200, {"ok": True}, headers)
 
+    # ------------------------------------------------------- página pública
+    def _public_status_enabled(self) -> bool:
+        return bool(getattr(self.bridge, "public_status_enabled", True))
+
+    def _public_announcements(self) -> list:
+        extras = self.bridge.extras
+        if extras is None or not hasattr(extras, "public_announcements_state"):
+            return []
+        try:
+            return extras.public_announcements_state()
+        except Exception:
+            return []
+
+    def _handle_public_status(self) -> None:
+        if not self._public_status_enabled():
+            self._send_json(404, {"ok": False, "error": "La página pública está desactivada."})
+            return
+        try:
+            status = build_public_status(self.bridge.get_state(), self._public_announcements())
+            self._send_json(200, {"ok": True, "status": status})
+        except Exception as exc:  # pragma: no cover - defensivo
+            self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+
+    def _handle_public_page(self) -> None:
+        if not self._public_status_enabled():
+            self._send_json(404, {"ok": False, "error": "La página pública está desactivada."})
+            return
+        self._send_static("public.html")
+
     # -------------------------------------------------------------------- GET
     def do_GET(self):
         path = _normalize_request_path(self.path)
@@ -9594,6 +9779,18 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/bridge/chat":
             self._handle_bridge_chat_get()
+            return
+        if path == "/api/public/status":
+            self._handle_public_status()
+            return
+        if path == "/api/public/icon":
+            if not self._public_status_enabled():
+                self._send_json(404, {"ok": False, "error": "La página pública está desactivada."})
+                return
+            self._send_server_icon()
+            return
+        if path in ("/status", "/status/", "/estado", "/estado/", "/public", "/public/"):
+            self._handle_public_page()
             return
         if path == "/api/state":
             if not self._require_auth():
@@ -9654,6 +9851,18 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/health":
             self._send_json(200, self._health_payload())
+            return
+        if path == "/api/public/status":
+            self._handle_public_status()
+            return
+        if path == "/api/public/icon":
+            if not self._public_status_enabled():
+                self._send_json(404, {"ok": False, "error": "La página pública está desactivada."})
+                return
+            self._send_server_icon()
+            return
+        if path in ("/status", "/status/", "/estado", "/estado/", "/public", "/public/"):
+            self._handle_public_page()
             return
         if path == "/api/server-icon":
             if not self._require_auth():

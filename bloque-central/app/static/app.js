@@ -303,6 +303,7 @@
     'addon-update': 'system.manage', 'server-update-apply': 'system.manage', 'profile-apply': 'system.manage',
     'profile-delete': 'system.manage', 'config-load': 'system.manage', 'config-save': 'system.manage',
     'chat-token-regen': 'system.manage',
+    'public-announcement-delete': 'content.manage',
     'user-create': 'users.manage', 'user-edit': 'users.manage', 'user-delete': 'users.manage',
   };
 
@@ -310,6 +311,7 @@
     'op-form': 'players.manage', 'wl-form': 'players.manage', 'console-form': 'players.manage',
     'primary-memory-form': 'server.control', 'swap-create-form': 'server.control',
     'profile-save-form': 'system.manage', 'scheduler-add-form': 'content.manage',
+    'public-announcement-form': 'content.manage',
     'integrations-form': 'system.manage', 'user-form': 'users.manage',
   };
 
@@ -3593,7 +3595,64 @@
     const canUsers = can('users.manage');
     const canAudit = can('audit.view');
     const canControl = can('server.control');
+    const canContent = can('content.manage');
     const users = Array.isArray(s.users) ? s.users : [];
+    const isDemo = Boolean(s.meta && s.meta.demo);
+    const publicState = (e && e.publicStatus) || {};
+    const publicEnabled = publicState.enabled !== false;
+    const publicAnnouncements = Array.isArray(publicState.announcements) ? publicState.announcements : [];
+    const publicLimits = publicState.limits || {};
+    const panelBasePath = window.location.pathname.replace(/\/[^/]*$/, '/');
+    const publicRelativeUrl = `${panelBasePath}status`;
+    const publicUrl = `${window.location.origin}${publicRelativeUrl}`;
+    const publicAnnouncementRows = publicAnnouncements.length
+      ? publicAnnouncements.map((a) => {
+          const preview = String(a.body || '').replace(/\s+/g, ' ');
+          return `<div class="data-row">
+            <div class="data-main">
+              <strong>${escapeHtml(a.title || 'Anuncio sin título')}</strong>
+              <small>${escapeHtml(preview.slice(0, 160))}${preview.length > 160 ? '…' : ''}${a.createdAt ? ` · ${escapeHtml(formatLogTime(a.createdAt) || a.createdAt)}` : ''}</small>
+            </div>
+            <div class="data-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-action="public-announcement-delete" data-id="${escapeHtml(a.id || '')}">${icon('trash')} Eliminar</button>
+            </div>
+          </div>`;
+        }).join('')
+      : `<div class="empty-inline">${icon('megaphone')}<span>Todavía no hay anuncios públicos. Escribe arriba el primero para que aparezca en <code>/status</code>.</span></div>`;
+    const publicCard = (!isDemo && canContent) ? `
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('globe')} Página pública <code>/status</code></h3>
+              <p class="section-sub">Muestra el estado del servidor, uptime, RAM/CPU, jugadores conectados, mundo, instancias y anuncios sin iniciar sesión. No expone logs, tokens ni configuración.</p>
+            </div>
+            <span class="mini-pill tone-${publicEnabled ? 'green' : 'neutral'}"><span class="badge-dot"></span> ${publicEnabled ? 'activada' : 'desactivada'}</span>
+          </div>
+          ${publicEnabled ? `
+            <div class="bridge-box">
+              <label class="form-label" for="public-status-url">Dirección pública (compártela sin contraseña)</label>
+              <div class="input-group">
+                <input class="input input-sm" id="public-status-url" type="text" readonly value="${escapeHtml(publicUrl)}" />
+                <button type="button" class="btn btn-ghost btn-sm" data-action="copy-text" data-copy="${escapeHtml(publicUrl)}">${icon('copy')} Copiar</button>
+                <a class="btn btn-primary btn-sm" href="${escapeHtml(publicRelativeUrl)}" target="_blank" rel="noopener">${icon('globe')} Abrir</a>
+              </div>
+              <p class="section-hint">${icon('info')} También responde en <code>/estado</code> y <code>/public</code>. Se actualiza sola cada 5 s.</p>
+            </div>` : `<p class="section-hint">${icon('info')} La página pública está desactivada en la configuración del add-on (<code>public_status_enabled: false</code>). Actívala y reinicia el add-on para publicarla.</p>`}
+          <div class="bridge-box">
+            <h4 class="section-title">${icon('megaphone')} Anuncios visibles en la página pública</h4>
+            <form class="inline-form" data-form="public-announcement-form" autocomplete="off">
+              <label class="form-label" for="pub-ann-title">Título (opcional)</label>
+              <input class="input" id="pub-ann-title" data-draft type="text" maxlength="${escapeHtml(String(publicLimits.titleMax || 80))}" placeholder="Ej. Mantenimiento el viernes a las 22:00" value="${escapeHtml(ui.drafts['pub-ann-title'] || '')}" />
+              <label class="form-label" for="pub-ann-body">Texto del anuncio</label>
+              <textarea class="input" id="pub-ann-body" data-draft rows="3" maxlength="${escapeHtml(String(publicLimits.bodyMax || 800))}" placeholder="Escribe aquí el anuncio que verán todos los jugadores…">${escapeHtml(ui.drafts['pub-ann-body'] || '')}</textarea>
+              <div class="tool-actions">
+                <button class="btn btn-primary btn-sm" type="submit">${icon('send')} Publicar anuncio</button>
+                <span class="form-hint">Si dejas el título vacío, se mostrará solo el texto. Máximo ${escapeHtml(String(publicLimits.max || 30))} anuncios.</span>
+              </div>
+            </form>
+            <div class="data-list">${publicAnnouncementRows}</div>
+          </div>
+        </section>` : '';
     const auditRows = audit.length
       ? audit.map((a) => `<div class="data-row"><div class="data-main"><strong>${escapeHtml(a.action || '')}</strong><small>${escapeHtml(a.detail || '')}</small></div><div class="data-meta"><span>${escapeHtml(a.user || '')}</span><small>${escapeHtml(formatLogTime(a.ts) || '')}</small></div></div>`).join('')
       : `<div class="empty-inline">${icon('shield')}<span>Sin actividad registrada todavía.</span></div>`;
@@ -3784,6 +3843,7 @@
         </div>
 
         ${usersCard}
+        ${publicCard}
 
         <section class="card ${canAudit ? '' : 'perm-hidden'}">
           <div class="card-head">
@@ -6518,6 +6578,36 @@
     });
   }
 
+  async function submitPublicAnnouncementForm(form) {
+    const titleInput = $('#pub-ann-title', form);
+    const bodyInput = $('#pub-ann-body', form);
+    const title = titleInput ? titleInput.value.trim() : '';
+    const body = bodyInput ? bodyInput.value.trim() : '';
+    if (!body) {
+      showToast('Escribe el texto del anuncio.', 'error');
+      if (bodyInput) bodyInput.focus();
+      return;
+    }
+    const ok = await performAction(() => api.addPublicAnnouncement({ title, body }), 'Anuncio publicado en la página pública');
+    if (ok) {
+      delete ui.drafts['pub-ann-title'];
+      delete ui.drafts['pub-ann-body'];
+      renderActiveView();
+    }
+  }
+
+  function confirmDeletePublicAnnouncement(id) {
+    if (!id) return;
+    openConfirm({
+      tone: 'warn',
+      iconName: 'trash',
+      title: '¿Eliminar este anuncio público?',
+      message: 'Dejará de mostrarse en la página pública <code>/status</code>. Esta acción no se puede deshacer.',
+      confirmText: 'Sí, eliminar',
+      onConfirm: () => performAction(() => api.deletePublicAnnouncement(id), 'Anuncio eliminado'),
+    });
+  }
+
   async function loadConfigFile() {
     const select = $('#config-file-select');
     const name = select ? select.value : 'server.properties';
@@ -6818,6 +6908,9 @@
       case 'user-delete':
         confirmDeleteUser(target.dataset.username || '');
         break;
+      case 'public-announcement-delete':
+        confirmDeletePublicAnnouncement(target.dataset.id || '');
+        break;
       case 'totp-setup':
         openTotpSetupModal();
         break;
@@ -6878,6 +6971,9 @@
         break;
       case 'user-form':
         submitUserForm(form);
+        break;
+      case 'public-announcement-form':
+        submitPublicAnnouncementForm(form);
         break;
       default:
         break;

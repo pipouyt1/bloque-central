@@ -8,11 +8,14 @@ from __future__ import annotations
 import copy
 import http.client
 import json
+import os
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from collections import deque
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parents[1] / "bloque-central" / "app"
@@ -26,6 +29,7 @@ class FakeExtras:
     def __init__(self):
         self.audit_entries = []
         self.actions = []
+        self.public_announcements = []
 
     def audit(self, user, action, detail=""):
         self.audit_entries.append((user, action, detail))
@@ -34,12 +38,33 @@ class FakeExtras:
         self.actions.append((action, dict(payload)))
         return {"action": action}
 
+    def public_announcements_state(self):
+        return copy.deepcopy(self.public_announcements)
+
 
 class FakeBridge:
-    def __init__(self):
+    def __init__(self, data_dir=None, public_status_enabled=True):
         self.extras = FakeExtras()
+        self.data_dir = data_dir or ""
+        self.public_status_enabled = public_status_enabled
         self.state = {
-            "server": {"state": "online"},
+            "server": {
+                "state": "online", "name": "mc-server", "motd": "§aHola\n§bMundo",
+                "address": "play.example:25565", "version": "Paper 1.21",
+                "memory": 8.0, "ramUsed": 5.6, "cpu": 39, "uptimeSeconds": 90000,
+                "maxPlayers": 20, "iconUrl": "api/server-icon?v=12345",
+            },
+            "world": {"name": "world", "difficulty": "normal", "weather": "clear", "time": "day", "clock": "07:00"},
+            "worlds": {"activeId": "principal", "items": [{"id": "principal", "name": "Mundo Principal", "active": True}]},
+            "instances": {
+                "primary": {"name": "mc-server", "worldName": "Mundo Principal"},
+                "items": [
+                    {"id": "sec1", "name": "Creativo", "worldName": "Creativo", "running": True},
+                    {"id": "sec2", "name": "Mods", "worldName": "Mods", "running": False},
+                ],
+            },
+            "ram": {"ok": True, "totalGb": 16, "usedGb": 8},
+            "players": [{"name": "Alex"}, {"name": "Steve"}],
             "extras": {
                 "integrations": {
                     "webhookUrl": "https://discord.example/secret",
@@ -409,6 +434,152 @@ class RolesHttpTests(PanelHttpMixin, unittest.TestCase):
         actions = [(u, a) for (u, a, _d) in self.bridge.extras.audit_entries]
         self.assertIn(("admin", "users.create"), actions)
         self.assertIn(("admin", "users.update"), actions)
+
+
+class PublicStatusBuilderTests(unittest.TestCase):
+    def test_public_status_is_sanitized_and_complete(self):
+        bridge = FakeBridge()
+        announcements = [{"id": "a1", "title": "Mantenimiento", "body": "El viernes a las 22:00", "createdAt": "2026-12-26T10:00:00Z"}]
+        status = server.build_public_status(bridge.state, announcements)
+
+        self.assertEqual(status["server"]["online"], True)
+        self.assertEqual(status["server"]["motd"], "Hola\nMundo")
+        self.assertEqual(status["server"]["address"], "play.example:25565")
+        self.assertEqual(status["server"]["iconPath"], "api/public/icon?v=12345")
+        self.assertEqual(status["metrics"]["uptimeSeconds"], 90000)
+        self.assertEqual(status["metrics"]["ramPercent"], 70.0)
+        self.assertEqual(status["metrics"]["cpuPercent"], 39.0)
+        self.assertEqual(status["metrics"]["playersOnline"], 2)
+        self.assertEqual(status["metrics"]["playersMax"], 20)
+        self.assertEqual(status["metrics"]["instancesOnline"], 2)
+        self.assertEqual(status["metrics"]["instancesTotal"], 3)
+        self.assertEqual(status["world"]["name"], "Mundo Principal")
+        self.assertEqual(status["players"], ["Alex", "Steve"])
+        self.assertEqual([i["name"] for i in status["instances"]], ["mc-server", "Creativo", "Mods"])
+        self.assertEqual(status["announcements"][0]["title"], "Mantenimiento")
+
+        serialized = json.dumps(status, ensure_ascii=False)
+        for forbidden in (
+            "webhook", "discord-secret", "telegram", "curseforge", "chatBridgeToken",
+            "audit", "configFiles", "logs", "backups", "server.properties", "server-icon.png",
+        ):
+            self.assertNotIn(forbidden, serialized)
+
+    def test_public_status_offline(self):
+        bridge = FakeBridge()
+        bridge.state["server"]["state"] = "offline"
+        status = server.build_public_status(bridge.state)
+        self.assertFalse(status["server"]["online"])
+        self.assertEqual(status["metrics"]["uptimeSeconds"], 0)
+        self.assertIsNone(status["metrics"]["ramPercent"])
+        self.assertIsNone(status["metrics"]["cpuPercent"])
+        self.assertEqual(status["metrics"]["playersOnline"], 0)
+        self.assertEqual(status["players"], [])
+        self.assertEqual(status["metrics"]["instancesOnline"], 1)  # solo la secundaria en marcha
+        self.assertEqual(status["metrics"]["instancesTotal"], 3)
+
+    def test_public_announcement_storage_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = object.__new__(server.ExtrasManager)
+            obj.data_dir = tmp
+            obj._lock = threading.RLock()
+            obj._public_announcements = []
+            obj._audit = deque(maxlen=250)
+            obj.bridge = types.SimpleNamespace(public_status_enabled=True)
+
+            state = obj.add_public_announcement({"title": "  Mantenimiento\nviernes  ", "body": "Hola\r\nmundo"}, user="admin")
+            self.assertEqual(len(state["announcements"]), 1)
+            item = state["announcements"][0]
+            self.assertEqual(item["title"], "Mantenimiento viernes")
+            self.assertEqual(item["body"], "Hola\nmundo")
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "bloque-central", "public-announcements.json")))
+
+            reloaded = object.__new__(server.ExtrasManager)
+            reloaded.data_dir = tmp
+            reloaded._public_announcements = reloaded._load_public_announcements()
+            self.assertEqual(reloaded._public_announcements[0]["body"], "Hola\nmundo")
+
+            with self.assertRaises(Exception):
+                obj.add_public_announcement({"title": "Sin texto", "body": "   "}, user="admin")
+            with self.assertRaises(Exception):
+                obj.add_public_announcement({"title": "x" * 81, "body": "ok"}, user="admin")
+            with self.assertRaises(Exception):
+                obj.add_public_announcement({"title": "ok", "body": "x" * 801}, user="admin")
+
+            state = obj.delete_public_announcement(item["id"], user="admin")
+            self.assertEqual(state["announcements"], [])
+            with self.assertRaises(Exception):
+                obj.delete_public_announcement("no-existe", user="admin")
+
+
+class PublicStatusHttpTests(PanelHttpMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with open(os.path.join(self.tmp.name, server.SERVER_ICON_FILENAME), "wb") as handle:
+            handle.write(b"\x89PNG\r\n\x1a\nfake-icon")
+        auth = server.AuthManager(
+            {"panel_auth_enabled": True, "panel_username": "admin", "panel_password": "admin-pass-123"},
+            self.tmp.name,
+        )
+        self.start_server(auth, FakeBridge(data_dir=self.tmp.name))
+
+    def test_public_endpoints_do_not_require_login(self):
+        self.bridge.extras.public_announcements = [
+            {"id": "a1", "title": "Torneo", "body": "Este sábado", "createdAt": "2026-12-26T10:00:00Z"}
+        ]
+        status, data, _ = self.request("GET", "/api/public/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["status"]["server"]["online"], True)
+        self.assertEqual(data["status"]["announcements"][0]["title"], "Torneo")
+        self.assertEqual(data["status"]["metrics"]["ramPercent"], 70.0)
+        self.assertNotIn("discord-secret", json.dumps(data))
+        self.assertNotIn("configFiles", json.dumps(data))
+
+        for path in ("/status", "/status/", "/estado", "/public"):
+            status, body, headers = self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIn("text/html", headers.get("content-type", ""))
+            self.assertIn("Bloque Central", body)
+            self.assertIn("api/public/status", body)
+
+        status, body, headers = self.request("GET", "/api/public/icon")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "image/png")
+        self.assertIn("fake-icon", body)
+
+        # El panel privado sigue protegido.
+        status, data, _ = self.request("GET", "/api/state")
+        self.assertEqual(status, 401)
+        status, data, _ = self.request("POST", "/api/action", {"type": "set_time", "preset": "day"})
+        self.assertEqual(status, 401)
+
+    def test_public_status_can_be_disabled(self):
+        self.bridge.public_status_enabled = False
+        for path in ("/api/public/status", "/api/public/icon", "/status", "/estado", "/public"):
+            status, data, _ = self.request("GET", path)
+            self.assertEqual(status, 404, path)
+            self.assertFalse(data.get("ok"))
+
+    def test_announcement_actions_follow_roles(self):
+        status, data, admin_cookie = self.login("admin", "admin-pass-123")
+        self.assertEqual(status, 200)
+        self.request("POST", "/api/users/create", {"username": "mod1", "password": "mod-pass-123", "role": "moderator"}, admin_cookie)
+        self.request("POST", "/api/users/create", {"username": "view1", "password": "view-pass-123", "role": "viewer"}, admin_cookie)
+        status, _, mod_cookie = self.login("mod1", "mod-pass-123")
+        self.assertEqual(status, 200)
+        status, _, view_cookie = self.login("view1", "view-pass-123")
+        self.assertEqual(status, 200)
+
+        status, data, _ = self.request("POST", "/api/extras/public_announcement_add", {"title": "Aviso", "body": "Hola"}, mod_cookie)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.bridge.extras.actions[-1][0], "public_announcement_add")
+        status, data, _ = self.request("POST", "/api/extras/public_announcement_delete", {"id": "a1"}, mod_cookie)
+        self.assertEqual(status, 200, data)
+        status, data, _ = self.request("POST", "/api/extras/public_announcement_add", {"title": "Aviso", "body": "Hola"}, view_cookie)
+        self.assertEqual(status, 403)
+        self.assertTrue(data.get("forbidden"))
 
 
 if __name__ == "__main__":

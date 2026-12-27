@@ -40,6 +40,10 @@ SCHEDULER_FILE = "scheduler.json"
 STATS_HISTORY_FILE = "stats_history.json"
 INTEGRATIONS_FILE = "integrations.json"
 AUDIT_FILE = "audit.log"
+PUBLIC_ANNOUNCEMENTS_FILE = "public-announcements.json"
+PUBLIC_ANNOUNCEMENTS_MAX = 30
+PUBLIC_ANNOUNCEMENT_TITLE_MAX = 80
+PUBLIC_ANNOUNCEMENT_BODY_MAX = 800
 PROFILES_DIR = "profiles"
 PROFILES_INDEX = "profiles.json"
 CONFIG_BACKUPS_DIR = "config-backups"
@@ -502,6 +506,7 @@ class ExtrasManager:
             self._backup_index = {}
         self._settings = self._load_integrations()
         self._ensure_integrations_saved()
+        self._public_announcements = self._load_public_announcements()
         self._alerts: dict[str, dict] = {}
         self._audit = deque(maxlen=MAX_AUDIT_MEMORY)
         self._load_audit_tail()
@@ -3831,6 +3836,99 @@ class ExtrasManager:
             self.bridge._stop_event.wait(10.0)
 
     # ------------------------------------------------------------- state/API
+    # ------------------------------------------------- anuncios públicos
+    def _load_public_announcements(self) -> list[dict]:
+        data = _read_json(self._path(PUBLIC_ANNOUNCEMENTS_FILE), {})
+        raw = data.get("items") if isinstance(data, dict) else data
+        if not isinstance(raw, list):
+            return []
+        items = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            body = str(entry.get("body") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+            if not body:
+                continue
+            items.append({
+                "id": str(entry.get("id") or secrets.token_hex(4))[:40],
+                "title": str(entry.get("title") or "").strip()[:PUBLIC_ANNOUNCEMENT_TITLE_MAX],
+                "body": body[:PUBLIC_ANNOUNCEMENT_BODY_MAX],
+                "createdAt": entry.get("createdAt") or utc_now_iso(),
+                "updatedAt": entry.get("updatedAt") or entry.get("createdAt") or utc_now_iso(),
+            })
+            if len(items) >= PUBLIC_ANNOUNCEMENTS_MAX:
+                break
+        return items
+
+    def _save_public_announcements(self) -> None:
+        _atomic_write_json(
+            self._path(PUBLIC_ANNOUNCEMENTS_FILE),
+            {"version": 1, "items": self._public_announcements},
+        )
+
+    def public_announcements_state(self) -> list[dict]:
+        with self._lock:
+            return copy.deepcopy(self._public_announcements)
+
+    def public_status_state(self) -> dict:
+        return {
+            "enabled": bool(getattr(self.bridge, "public_status_enabled", True)),
+            "announcements": self.public_announcements_state(),
+            "limits": {
+                "max": PUBLIC_ANNOUNCEMENTS_MAX,
+                "titleMax": PUBLIC_ANNOUNCEMENT_TITLE_MAX,
+                "bodyMax": PUBLIC_ANNOUNCEMENT_BODY_MAX,
+            },
+        }
+
+    def add_public_announcement(self, payload: dict, user="panel") -> dict:
+        payload = payload or {}
+        title = re.sub(r"[\r\n]+", " ", str(payload.get("title") or "")).strip()
+        if len(title) > PUBLIC_ANNOUNCEMENT_TITLE_MAX:
+            raise _action_error(f"El título no puede superar {PUBLIC_ANNOUNCEMENT_TITLE_MAX} caracteres.", 400)
+        body = str(payload.get("body") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not body:
+            raise _action_error("Escribe el texto del anuncio.", 400)
+        if len(body) > PUBLIC_ANNOUNCEMENT_BODY_MAX:
+            raise _action_error(f"El anuncio no puede superar {PUBLIC_ANNOUNCEMENT_BODY_MAX} caracteres.", 400)
+        now = utc_now_iso()
+        entry = {
+            "id": secrets.token_hex(4),
+            "title": title,
+            "body": body,
+            "createdAt": now,
+            "updatedAt": now,
+        }
+        with self._lock:
+            previous = copy.deepcopy(self._public_announcements)
+            self._public_announcements.insert(0, entry)
+            self._public_announcements = self._public_announcements[:PUBLIC_ANNOUNCEMENTS_MAX]
+            try:
+                self._save_public_announcements()
+            except OSError as exc:
+                self._public_announcements = previous
+                raise _action_error(f"No se pudo guardar el anuncio: {exc}", 500)
+        self.audit(user, "public.announcement.add", title[:80] or body[:80])
+        return self.public_status_state()
+
+    def delete_public_announcement(self, announcement_id, user="panel") -> dict:
+        target = str(announcement_id or "").strip()
+        if not target:
+            raise _action_error("Anuncio inválido.", 400)
+        with self._lock:
+            previous = copy.deepcopy(self._public_announcements)
+            remaining = [item for item in self._public_announcements if item.get("id") != target]
+            if len(remaining) == len(self._public_announcements):
+                raise _action_error("El anuncio no existe.", 404)
+            self._public_announcements = remaining
+            try:
+                self._save_public_announcements()
+            except OSError as exc:
+                self._public_announcements = previous
+                raise _action_error(f"No se pudo guardar el anuncio: {exc}", 500)
+        self.audit(user, "public.announcement.delete", target[:40])
+        return self.public_status_state()
+
     def compose_state(self) -> dict:
         now = time.time()
         try:
@@ -3871,6 +3969,7 @@ class ExtrasManager:
             "integrations": settings,
             "audit": audit,
             "summary": summary,
+            "publicStatus": self.public_status_state(),
         }
 
     def handle_action(self, action: str, payload: dict) -> dict:
@@ -3939,6 +4038,10 @@ class ExtrasManager:
             return self.enable_vacation(payload, user)
         if action == "vacation_disable":
             return self.disable_vacation(payload, user)
+        if action == "public_announcement_add":
+            return self.add_public_announcement(payload, user)
+        if action == "public_announcement_delete":
+            return self.delete_public_announcement(payload.get("id"), user)
         raise _action_error("Acción extra no reconocida.", 400)
 
 

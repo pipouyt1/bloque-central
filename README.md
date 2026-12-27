@@ -17,6 +17,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 - **Reiniciar**: confirmación, modal con progreso (`save-all` → `stop` → Docker levanta de nuevo el contenedor → espera a que RCON responda) y reconexión de jugadores.
 - **Inicio de sesión propio**: pantalla de acceso con usuario y contraseña independiente de las cuentas de Home Assistant, con cookie de sesión `HttpOnly`/`SameSite=Strict`, caducidad de 12 horas, cierre de sesión y bloqueo temporal tras intentos fallidos. Protege el panel aunque alguien acceda desde HA con una cuenta invitado.
 - **Usuarios y roles**: varias cuentas con roles **Administrador**, **Moderador** o **Solo lectura**, permisos comprobados en el backend, 2FA y cambio de contraseña por cuenta y gestión desde **Sistema → Usuarios y roles**.
+- **Página pública de estado (`/status`)**: estado Online/Apagado, uptime, RAM, CPU, instancias, jugadores conectados, mundo, dirección del servidor y anuncios públicos, accesible **sin iniciar sesión**. Los anuncios se gestionan desde **Sistema → Página pública** y se puede desactivar con `public_status_enabled: false`.
 - **Modo demo local**: si abres `bloque-central/app/static/index.html` como archivo, el panel funciona con datos simulados y sin backend.
 
 ## Requisitos
@@ -61,6 +62,7 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 | `panel_auth_enabled` | `true` | Activa el inicio de sesión propio del panel (independiente de las cuentas de Home Assistant) |
 | `panel_username` | `admin` | Usuario de la **cuenta principal** (siempre administradora) |
 | `panel_password` | *(vacío)* | Contraseña de la cuenta principal (campo tipo contraseña). Si se deja vacía, en el primer arranque se genera una contraseña inicial que aparece en la pestaña **Registro** del add-on; para cambiarla, escribe una nueva aquí y reinicia. Las cuentas adicionales se crean desde el panel |
+| `public_status_enabled` | `true` | Publica la página pública de estado en `/status` (también `/estado` y `/public`) sin inicio de sesión. No expone logs, tokens, configuración ni datos de administración. Ponlo en `false` para desactivarla |
 
 ## Qué hace en modo real
 
@@ -136,6 +138,15 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks**: en **Mundos → Datapacks** se pueden listar, subir (`.zip` hasta 30 MB con `pack.mcmeta` válido) y eliminar datapacks de cada mundo (activo o guardado). En el mundo activo, los cambios abren un **Reinicio Seguro** para aplicarlos.
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
+
+## Página pública de estado `/status` (v0.25.0)
+
+- **Sin iniciar sesión**: añade `/status` después de la dirección del panel (por ejemplo `http://homeassistant.local:18099/status` o `https://tu-tunel.ply.gg/status`). También responde en `/estado` y `/public`. Se actualiza sola cada 5 segundos.
+- **Qué muestra**: icono del servidor, estado **Online / Apagado / Iniciando / Reiniciando**, uptime, porcentaje de RAM y CPU del servidor, instancias en línea, jugadores conectados (`7/20`) y sus nombres, dirección del servidor, mundo activo (nombre, dificultad, clima y hora del juego), lista de instancias y **Anuncios del servidor**.
+- **Anuncios**: en el panel, **Sistema → Página pública** (Administrador y Moderador) muestra la URL pública para copiar/abrir, un formulario para publicar anuncios (título opcional y texto, hasta 30 anuncios) y la lista de anuncios publicados con botón para eliminarlos. Se guardan en `<data_dir>/bloque-central/public-announcements.json`. Los anuncios con título se muestran como tarjetas desplegables; los que solo tienen texto se muestran como texto plano.
+- **Qué NO expone**: la página pública usa `GET api/public/status` con un resumen saneado (`build_public_status`) que nunca incluye logs, tokens, claves de integraciones, configuración, rutas del servidor, auditoría, backups, usuarios ni datos de administración. El icono se sirve por `GET api/public/icon` sin login.
+- **Desactivar**: `public_status_enabled: false` en la configuración del add-on (o `BLOQUE_PUBLIC_STATUS_ENABLED=false`); `/status` y `api/public/*` responden `404`. El resto del panel sigue protegido igual.
+- **Endpoints públicos nuevos**: `GET api/public/status`, `GET api/public/icon`. En el panel autenticado: `POST api/extras/public_announcement_add` y `POST api/extras/public_announcement_delete` (permiso `content.manage`).
 
 ## Usuarios y roles del panel (v0.24.0)
 
@@ -283,6 +294,7 @@ Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true
 - Las claves de playit.gg (`SECRET_KEY` del agente y `playit_api_key` opcional) nunca se devuelven al navegador ni se escriben en logs; solo se usan en el backend para consultar la API de playit.gg con operaciones de lectura.
 - La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
 - El inicio de sesión del panel es independiente de HA: sin cookie de sesión válida no se puede leer el estado ni ejecutar acciones. Las contraseñas se guardan solo como hash PBKDF2 (`bloque-central/auth.json` para la cuenta principal y `bloque-central/users.json` para las cuentas locales), las cookies son `HttpOnly` + `SameSite=Strict` y las sesiones caducan a las 12 horas o al reiniciar el add-on. Los permisos de cada rol se validan en el backend en cada petición (un `403` si el rol no basta).
+- La página pública `/status` es la única parte accesible sin sesión: usa `api/public/status`, que solo devuelve el resumen saneado de estado del servidor, mundo, nombres de jugadores conectados, instancias y anuncios públicos. No incluye logs, tokens, IPs internas, rutas, archivos, auditoría, backups ni usuarios, y se puede desactivar con `public_status_enabled: false`.
 - El add-on solo crea, detiene o elimina contenedores con prefijo `bc-secondary-` y etiquetas `bloque-central.managed=true` / `bloque-central.role=secondary`; nunca detiene ni modifica `homeassistant`, `mc-server` ni `playit-agent` (salvo el reinicio explícito de `playit-agent`). Las contraseñas RCON de las secundarias se generan aleatoriamente y no salen del contenedor.
 
 ## Solución de problemas
@@ -328,8 +340,8 @@ tests/
 
 - Abre `bloque-central/app/static/index.html` en un navegador para ver la demo con datos simulados.
 - El backend usa solo la librería estándar de Python 3.12: `DockerClient` habla por `/var/run/docker.sock` y el panel se sirve con `ThreadingHTTPServer`.
-- Pruebas: `python3 -m unittest discover -s tests -v` (desde la raíz del repositorio). Cubren cuentas locales, roles, permisos de endpoints, sesiones, cambio de contraseña, 2FA y filtrado del estado.
-- Endpoints: `GET api/health`, `POST api/auth/login`, `POST api/auth/logout`, `POST api/auth/password`, `POST api/auth/totp/setup|enable|disable`, `GET api/users`, `POST api/users/create|update|delete`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`, `POST api/instances/estimate`, `POST api/instances/create`, `POST api/instances/start`, `POST api/instances/stop`, `POST api/instances/update`, `POST api/instances/delete`, `POST api/instances/sync`, `POST api/instances/primary-memory`, `POST api/watchdog/dismiss`.
+- Pruebas: `python3 -m unittest discover -s tests -v` (desde la raíz del repositorio). Cubren cuentas locales, roles, permisos de endpoints, sesiones, cambio de contraseña, 2FA, filtrado del estado y la página pública (resumen saneado, anuncios, rutas sin login y desactivación).
+- Endpoints: `GET api/health`, `GET api/public/status`, `GET api/public/icon`, `POST api/auth/login`, `POST api/auth/logout`, `POST api/auth/password`, `POST api/auth/totp/setup|enable|disable`, `GET api/users`, `POST api/users/create|update|delete`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/extras/public_announcement_add|delete`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`, `POST api/instances/estimate`, `POST api/instances/create`, `POST api/instances/start`, `POST api/instances/stop`, `POST api/instances/update`, `POST api/instances/delete`, `POST api/instances/sync`, `POST api/instances/primary-memory`, `POST api/watchdog/dismiss`.
 
 ## Licencia
 
