@@ -468,7 +468,7 @@
             tools: e.tools ? `${e.tools.chunky}|${e.tools.spark}|${e.tools.bluemap}|${e.tools.dynmap}|${e.tools.lastOutput ? e.tools.lastOutput.at + '|' + e.tools.lastOutput.tool : ''}` : null,
             map: e.map ? `${e.map.mapUrl}|${e.map.updatedAt}|${(e.map.players || []).map((p) => p.name + ':' + p.x + ',' + p.y + ',' + p.z).join(';')}` : null,
             integrations: JSON.stringify(e.integrations || {}),
-            publicStatus: e.publicStatus ? `${e.publicStatus.enabled !== false}|${(e.publicStatus.announcements || []).map((a) => `${a.id}|${a.title || ''}|${a.body || ''}|${a.imagePath || ''}|${a.createdAt || ''}`).join(';;')}` : '',
+            publicStatus: e.publicStatus ? `${e.publicStatus.enabled !== false}|${Boolean(e.publicStatus.webhookConfigured)}|${(e.publicStatus.announcements || []).map((a) => `${a.id}|${a.type || ''}|${a.pinned ? '1' : '0'}|${a.title || ''}|${a.body || ''}|${a.imagePath || ''}|${a.createdAt || ''}`).join(';;')}` : '',
             audit: (e.audit || []).slice(0, 3).map((a) => `${a.ts}|${a.action}`),
             stats: `${(stats.samples || []).length}|${stats.samples && stats.samples.length ? stats.samples[stats.samples.length - 1].ts : ''}|${JSON.stringify(stats.summary || {})}`,
             summary: JSON.stringify(e.summary || {}),
@@ -1056,6 +1056,8 @@
     async resetPlaytime() { return this._extras('playtime_reset', { confirm: true }); }
     async addPublicAnnouncement(payload) { return this._extras('public_announcement_add', payload || {}); }
     async deletePublicAnnouncement(id) { return this._extras('public_announcement_delete', { id }); }
+    async setPublicAnnouncementPin(id, pinned) { return this._extras('public_announcement_pin', { id, pinned: Boolean(pinned) }); }
+    async sendPublicAnnouncementWebhook(id) { return this._extras('public_announcement_webhook', { id }); }
 
     async totpSetup() {
       const data = await this._request('auth/totp/setup', { method: 'POST', body: '{}' });

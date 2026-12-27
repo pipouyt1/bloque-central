@@ -44,6 +44,14 @@ PUBLIC_ANNOUNCEMENTS_FILE = "public-announcements.json"
 PUBLIC_ANNOUNCEMENTS_MAX = 30
 PUBLIC_ANNOUNCEMENT_TITLE_MAX = 80
 PUBLIC_ANNOUNCEMENT_BODY_MAX = 800
+PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT = "announcement"
+PUBLIC_ANNOUNCEMENT_TYPE_LABELS = {
+    "announcement": "Anuncio",
+    "info": "Información",
+    "warning": "Advertencia",
+    "critical": "Error grave",
+    "maintenance": "Mantenimiento programado",
+}
 PUBLIC_MEDIA_SUBDIR = "public-media"
 PUBLIC_ANNOUNCEMENT_IMAGE_MAX_BYTES = 4 * 1024 * 1024
 PUBLIC_ANNOUNCEMENT_IMAGE_MAX_BODY_BYTES = 12 * 1024 * 1024
@@ -3852,13 +3860,24 @@ class ExtrasManager:
         return self._path(PUBLIC_MEDIA_SUBDIR)
 
     @staticmethod
+    def _normalize_public_announcement_type(raw) -> str:
+        value = str(raw or "").strip().lower()
+        return value if value in PUBLIC_ANNOUNCEMENT_TYPE_LABELS else PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT
+
+    @staticmethod
     def _public_announcement_view(entry: dict) -> dict:
         image = str(entry.get("image") or "").strip()
         image_path = f"api/public/announcement-image/{image}" if image and PUBLIC_MEDIA_NAME_RE.match(image) else None
+        type_id = str(entry.get("type") or PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT)
+        if type_id not in PUBLIC_ANNOUNCEMENT_TYPE_LABELS:
+            type_id = PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT
         return {
             "id": str(entry.get("id") or ""),
             "title": str(entry.get("title") or ""),
             "body": str(entry.get("body") or ""),
+            "type": type_id,
+            "typeLabel": PUBLIC_ANNOUNCEMENT_TYPE_LABELS[type_id],
+            "pinned": bool(entry.get("pinned")),
             "createdAt": entry.get("createdAt"),
             "updatedAt": entry.get("updatedAt") or entry.get("createdAt"),
             "imagePath": image_path,
@@ -3941,6 +3960,8 @@ class ExtrasManager:
                 "id": str(entry.get("id") or secrets.token_hex(4))[:40],
                 "title": str(entry.get("title") or "").strip()[:PUBLIC_ANNOUNCEMENT_TITLE_MAX],
                 "body": body[:PUBLIC_ANNOUNCEMENT_BODY_MAX],
+                "type": self._normalize_public_announcement_type(entry.get("type")),
+                "pinned": bool(entry.get("pinned")),
                 "image": image,
                 "createdAt": entry.get("createdAt") or utc_now_iso(),
                 "updatedAt": entry.get("updatedAt") or entry.get("createdAt") or utc_now_iso(),
@@ -3952,12 +3973,19 @@ class ExtrasManager:
     def _save_public_announcements(self) -> None:
         _atomic_write_json(
             self._path(PUBLIC_ANNOUNCEMENTS_FILE),
-            {"version": 1, "items": self._public_announcements},
+            {"version": 2, "items": self._public_announcements},
         )
 
     def public_announcements_state(self) -> list[dict]:
         with self._lock:
-            return [self._public_announcement_view(item) for item in self._public_announcements]
+            items = [self._public_announcement_view(item) for item in self._public_announcements]
+        # Los fijados van primero; dentro de cada grupo se conserva el orden (más recientes antes).
+        items.sort(key=lambda item: 0 if item.get("pinned") else 1)
+        return items
+
+    def _public_webhook_configured(self) -> bool:
+        settings = getattr(self, "_settings", None) or {}
+        return bool(str(settings.get("webhookUrl") or "").strip())
 
     def public_status_state(self) -> dict:
         return {
@@ -3969,7 +3997,97 @@ class ExtrasManager:
                 "bodyMax": PUBLIC_ANNOUNCEMENT_BODY_MAX,
                 "imageMaxBytes": PUBLIC_ANNOUNCEMENT_IMAGE_MAX_BYTES,
             },
+            "types": [
+                {"id": type_id, "label": label}
+                for type_id, label in PUBLIC_ANNOUNCEMENT_TYPE_LABELS.items()
+            ],
+            "webhookConfigured": self._public_webhook_configured(),
         }
+
+    @staticmethod
+    def _public_webhook_content(entry: dict) -> tuple[str, str]:
+        title = str(entry.get("title") or "").strip()
+        body = str(entry.get("body") or "").strip()
+        type_id = str(entry.get("type") or PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT)
+        label = PUBLIC_ANNOUNCEMENT_TYPE_LABELS.get(type_id, PUBLIC_ANNOUNCEMENT_TYPE_LABELS[PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT])
+        heading = title or label
+        lines = [f"# {heading}"]
+        if title and type_id != PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT:
+            lines.append(f"**{label}**")
+        lines.extend(["", body])
+        return heading, "\n".join(lines)
+
+    def _post_discord_webhook(self, url: str, content: str, image_bytes: bytes | None = None, image_name: str = "", image_mime: str = "") -> None:
+        """Envía a un webhook de Discord: texto Markdown (# título) e imagen como adjunto."""
+        payload = {"content": content[:2000]}
+        if image_bytes:
+            payload["embeds"] = [{"image": {"url": f"attachment://{image_name or 'anuncio.png'}"}}]
+        if not image_bytes:
+            self._post_json(url, payload, timeout=8.0)
+            return
+        boundary = "----BloqueCentral" + secrets.token_hex(12)
+        filename = image_name or "anuncio.png"
+        mime = image_mime or "image/png"
+        chunks = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json; charset=utf-8\r\n\r\n".encode("utf-8"),
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            b"\r\n",
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n".encode("utf-8"),
+            image_bytes,
+            b"\r\n",
+            f"--{boundary}--\r\n".encode("utf-8"),
+        ]
+        body = b"".join(chunks)
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "bloque-central/panel",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as response:
+            response.read()
+
+    def _deliver_public_announcement_webhook(self, entry: dict, image_bytes: bytes | None = None) -> dict:
+        webhook = str((getattr(self, "_settings", None) or {}).get("webhookUrl") or "").strip()
+        if not webhook:
+            return {"requested": True, "configured": False, "sent": False, "skipped": True, "error": "No hay webhook configurado en Sistema → Integraciones."}
+        heading, content = self._public_webhook_content(entry)
+        type_id = str(entry.get("type") or PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT)
+        label = PUBLIC_ANNOUNCEMENT_TYPE_LABELS.get(type_id, PUBLIC_ANNOUNCEMENT_TYPE_LABELS[PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT])
+        is_discord = "discord.com/api/webhooks" in webhook or "discordapp.com/api/webhooks" in webhook
+        try:
+            if is_discord:
+                image_name = str(entry.get("image") or "").strip()
+                ext = "." + image_name.rsplit(".", 1)[-1].lower() if "." in image_name else ""
+                mime = PUBLIC_IMAGE_TYPES.get(ext, "image/png")
+                if image_bytes:
+                    self._post_discord_webhook(webhook, content, image_bytes, image_name or f"anuncio{ext or '.png'}", mime)
+                else:
+                    self._post_json(webhook, {"content": content[:2000]}, timeout=8.0)
+            else:
+                payload = {
+                    "title": heading,
+                    "type": type_id,
+                    "typeLabel": label,
+                    "pinned": bool(entry.get("pinned")),
+                    "message": str(entry.get("body") or ""),
+                    "content": content,
+                    "text": content,
+                    "source": "bloque-central",
+                }
+                if image_bytes:
+                    image_name = str(entry.get("image") or "").strip()
+                    ext = "." + image_name.rsplit(".", 1)[-1].lower() if "." in image_name else ".png"
+                    mime = PUBLIC_IMAGE_TYPES.get(ext, "image/png")
+                    payload["imageBase64"] = f"data:{mime};base64," + base64.b64encode(image_bytes).decode("ascii")
+                    payload["imageFilename"] = image_name or f"anuncio{ext}"
+                self._post_json(webhook, payload, timeout=8.0)
+            return {"requested": True, "configured": True, "sent": True, "discord": is_discord, "error": None}
+        except Exception as exc:
+            return {"requested": True, "configured": True, "sent": False, "discord": is_discord, "error": str(exc)[:300]}
 
     def add_public_announcement(self, payload: dict, user="panel") -> dict:
         payload = payload or {}
@@ -3981,6 +4099,10 @@ class ExtrasManager:
             raise _action_error("Escribe el texto del anuncio.", 400)
         if len(body) > PUBLIC_ANNOUNCEMENT_BODY_MAX:
             raise _action_error(f"El anuncio no puede superar {PUBLIC_ANNOUNCEMENT_BODY_MAX} caracteres.", 400)
+        type_id = str(payload.get("type") or PUBLIC_ANNOUNCEMENT_TYPE_DEFAULT).strip().lower()
+        if type_id not in PUBLIC_ANNOUNCEMENT_TYPE_LABELS:
+            raise _action_error("Tipo de anuncio inválido.", 400)
+        pinned = bool(payload.get("pinned"))
         image_data = payload.get("imageBase64")
         image_bytes = None
         image_ext = None
@@ -4005,6 +4127,8 @@ class ExtrasManager:
                 "id": announcement_id,
                 "title": title,
                 "body": body,
+                "type": type_id,
+                "pinned": pinned,
                 "image": image_name,
                 "createdAt": now,
                 "updatedAt": now,
@@ -4023,8 +4147,63 @@ class ExtrasManager:
             for old in removed:
                 if old.get("image"):
                     self._remove_public_media(old.get("image"))
-        self.audit(user, "public.announcement.add", (title or body)[:80])
+        self.audit(user, "public.announcement.add", f"{(title or body)[:70]} tipo={type_id}{' fijado' if pinned else ''}")
+        state = self.public_status_state()
+        if bool(payload.get("sendToWebhook")):
+            result = self._deliver_public_announcement_webhook(entry, image_bytes)
+            state["webhookResult"] = result
+            if result.get("sent"):
+                self.audit(user, "public.announcement.webhook", f"{announcement_id} enviado")
+            elif result.get("configured"):
+                self.audit(user, "public.announcement.webhook", f"{announcement_id} error: {result.get('error')}")
+        return state
+
+    def set_public_announcement_pin(self, announcement_id, pinned, user="panel") -> dict:
+        target = str(announcement_id or "").strip()
+        if not target:
+            raise _action_error("Anuncio inválido.", 400)
+        with self._lock:
+            entry = next((item for item in self._public_announcements if item.get("id") == target), None)
+            if entry is None:
+                raise _action_error("El anuncio no existe.", 404)
+            previous = bool(entry.get("pinned"))
+            entry["pinned"] = bool(pinned)
+            entry["updatedAt"] = utc_now_iso()
+            try:
+                self._save_public_announcements()
+            except OSError as exc:
+                entry["pinned"] = previous
+                raise _action_error(f"No se pudo guardar el anuncio: {exc}", 500)
+        self.audit(user, "public.announcement.pin", f"{target} {'fijado' if pinned else 'desfijado'}")
         return self.public_status_state()
+
+    def send_public_announcement_webhook(self, announcement_id, user="panel") -> dict:
+        target = str(announcement_id or "").strip()
+        if not target:
+            raise _action_error("Anuncio inválido.", 400)
+        with self._lock:
+            entry = next((item for item in self._public_announcements if item.get("id") == target), None)
+            entry_copy = copy.deepcopy(entry) if entry else None
+        if entry_copy is None:
+            raise _action_error("El anuncio no existe.", 404)
+        image_bytes = None
+        image_name = str(entry_copy.get("image") or "").strip()
+        if image_name:
+            found = self.public_media_path(image_name)
+            if found:
+                try:
+                    with open(found[0], "rb") as handle:
+                        image_bytes = handle.read()
+                except OSError:
+                    image_bytes = None
+        result = self._deliver_public_announcement_webhook(entry_copy, image_bytes)
+        if result.get("sent"):
+            self.audit(user, "public.announcement.webhook", f"{target} enviado")
+        elif result.get("configured"):
+            self.audit(user, "public.announcement.webhook", f"{target} error: {result.get('error')}")
+        state = self.public_status_state()
+        state["webhookResult"] = result
+        return state
 
     def delete_public_announcement(self, announcement_id, user="panel") -> dict:
         target = str(announcement_id or "").strip()
@@ -4161,6 +4340,10 @@ class ExtrasManager:
             return self.add_public_announcement(payload, user)
         if action == "public_announcement_delete":
             return self.delete_public_announcement(payload.get("id"), user)
+        if action == "public_announcement_pin":
+            return self.set_public_announcement_pin(payload.get("id"), bool(payload.get("pinned")), user)
+        if action == "public_announcement_webhook":
+            return self.send_public_announcement_webhook(payload.get("id"), user)
         raise _action_error("Acción extra no reconocida.", 400)
 
 

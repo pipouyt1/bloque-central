@@ -49,7 +49,7 @@ except Exception as _features_import_error:  # pragma: no cover - defensivo
     build_tellraw_command = None
     print(f"[bloque-central] Aviso: no se pudo cargar features.py: {_features_import_error}", flush=True)
 
-APP_VERSION = "0.26.0"
+APP_VERSION = "0.27.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -164,6 +164,8 @@ EXTRAS_ACTION_PERMISSIONS = {
     "vacation_disable": "server.control",
     "public_announcement_add": "content.manage",
     "public_announcement_delete": "content.manage",
+    "public_announcement_pin": "content.manage",
+    "public_announcement_webhook": "content.manage",
 }
 # Rutas POST fijas y su permiso ("view" = cualquier sesión válida).
 POST_ROUTE_PERMISSIONS = {
@@ -2006,13 +2008,24 @@ def build_public_status(state: dict, announcements=None) -> dict:
             image_path = str(item.get("imagePath") or "").strip()
             if not image_path.startswith("api/public/announcement-image/"):
                 image_path = ""
+            type_id = str(item.get("type") or "announcement").strip().lower()
+            type_labels = {
+                "announcement": "Anuncio", "info": "Información", "warning": "Advertencia",
+                "critical": "Error grave", "maintenance": "Mantenimiento programado",
+            }
+            if type_id not in type_labels:
+                type_id = "announcement"
             clean_announcements.append({
                 "id": str(item.get("id") or "")[:40],
                 "title": str(item.get("title") or "").strip()[:80],
                 "body": body[:800],
+                "type": type_id,
+                "typeLabel": type_labels[type_id],
+                "pinned": bool(item.get("pinned")),
                 "createdAt": item.get("createdAt") or item.get("created_at"),
                 "imagePath": image_path or None,
             })
+        clean_announcements.sort(key=lambda item: 0 if item.get("pinned") else 1)
 
     raw_icon = str(server.get("iconUrl") or "").strip()
     icon_path = None

@@ -5,6 +5,7 @@ Ejecutar desde la raíz del repositorio:
 """
 from __future__ import annotations
 
+import base64
 import copy
 import http.client
 import json
@@ -16,6 +17,7 @@ import time
 import types
 import unittest
 from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parents[1] / "bloque-central" / "app"
@@ -575,6 +577,152 @@ class PublicStatusBuilderTests(unittest.TestCase):
 
             obj.delete_public_announcement(item["id"], user="mod1")
             self.assertFalse(os.path.isfile(full))
+
+
+class _WebhookCaptureHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        self.server.captured.append({"path": self.path, "headers": dict(self.headers), "body": body})
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+class PublicAnnouncementWebhookTests(unittest.TestCase):
+    def start_capture(self):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _WebhookCaptureHandler)
+        httpd.captured = []
+        thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return httpd, f"http://127.0.0.1:{httpd.server_address[1]}/hook"
+
+    def make_extras(self, tmp, webhook_url=""):
+        obj = object.__new__(server.ExtrasManager)
+        obj.data_dir = tmp
+        obj._lock = threading.RLock()
+        obj._public_announcements = []
+        obj._audit = deque(maxlen=250)
+        obj._settings = {"webhookUrl": webhook_url}
+        obj.bridge = types.SimpleNamespace(public_status_enabled=True)
+        return obj
+
+    def test_types_pin_order_and_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = self.make_extras(tmp)
+            state = obj.add_public_announcement(
+                {"title": "Aviso importante", "body": "Texto", "type": "warning", "pinned": True},
+                user="mod1",
+            )
+            first = state["announcements"][0]
+            self.assertEqual(first["type"], "warning")
+            self.assertEqual(first["typeLabel"], "Advertencia")
+            self.assertTrue(first["pinned"])
+            self.assertFalse(state["webhookConfigured"])
+
+            state = obj.add_public_announcement({"title": "Normal", "body": "Otro texto"}, user="mod1")
+            self.assertEqual([a["title"] for a in state["announcements"]], ["Aviso importante", "Normal"])
+            normal = next(a for a in state["announcements"] if a["title"] == "Normal")
+            self.assertEqual(normal["type"], "announcement")
+            self.assertEqual(normal["typeLabel"], "Anuncio")
+            self.assertFalse(normal["pinned"])
+
+            state = obj.set_public_announcement_pin(normal["id"], True, user="mod1")
+            self.assertTrue(all(a["pinned"] for a in state["announcements"]))
+            self.assertEqual([a["title"] for a in state["announcements"]], ["Normal", "Aviso importante"])
+            state = obj.set_public_announcement_pin(normal["id"], False, user="mod1")
+            self.assertEqual(state["announcements"][0]["title"], "Aviso importante")
+
+            reloaded = self.make_extras(tmp)
+            reloaded._public_announcements = reloaded._load_public_announcements()
+            views = reloaded.public_announcements_state()
+            self.assertEqual(views[0]["type"], "warning")
+            self.assertTrue(views[0]["pinned"])
+            self.assertEqual(views[1]["type"], "announcement")
+            self.assertFalse(views[1]["pinned"])
+
+            with self.assertRaises(Exception):
+                obj.add_public_announcement({"title": "Malo", "body": "x", "type": "inventado"}, user="mod1")
+
+    def test_webhook_generic_sends_markdown_and_image(self):
+        httpd, url = self.start_capture()
+        png = b"\x89PNG\r\n\x1a\n" + b"fake-image"
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = self.make_extras(tmp, webhook_url=url)
+            state = obj.add_public_announcement(
+                {
+                    "title": "Mantenimiento", "body": "El viernes a las 22:00",
+                    "type": "maintenance", "pinned": True, "sendToWebhook": True,
+                    "imageBase64": data_url,
+                },
+                user="admin",
+            )
+            result = state["webhookResult"]
+            self.assertTrue(result["sent"], result)
+            self.assertEqual(result["configured"], True)
+            self.assertEqual(len(httpd.captured), 1)
+            payload = json.loads(httpd.captured[0]["body"].decode("utf-8"))
+            self.assertEqual(payload["title"], "Mantenimiento")
+            self.assertEqual(payload["type"], "maintenance")
+            self.assertEqual(payload["typeLabel"], "Mantenimiento programado")
+            self.assertTrue(payload["pinned"])
+            self.assertEqual(payload["content"], "# Mantenimiento\n**Mantenimiento programado**\n\nEl viernes a las 22:00")
+            self.assertTrue(payload["content"].startswith("# Mantenimiento"))
+            self.assertTrue(payload["imageBase64"].startswith("data:image/png;base64,"))
+            self.assertEqual(payload["imageFilename"], "ann-" + state["announcements"][0]["id"] + ".png")
+
+            state = obj.add_public_announcement(
+                {"title": "Solo título", "body": "Hola", "type": "announcement", "sendToWebhook": True},
+                user="admin",
+            )
+            self.assertTrue(state["webhookResult"]["sent"])
+            payload = json.loads(httpd.captured[1]["body"].decode("utf-8"))
+            self.assertEqual(payload["content"], "# Solo título\n\nHola")
+            self.assertNotIn("imageBase64", payload)
+
+            # Reenviar un anuncio existente desde el panel
+            announcement_id = state["announcements"][0]["id"]
+            resent = obj.send_public_announcement_webhook(announcement_id, user="admin")
+            self.assertTrue(resent["webhookResult"]["sent"])
+            self.assertEqual(len(httpd.captured), 3)
+
+    def test_webhook_not_configured_does_not_break_announcement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = self.make_extras(tmp, webhook_url="")
+            state = obj.add_public_announcement(
+                {"title": "Sin webhook", "body": "Texto", "sendToWebhook": True}, user="admin"
+            )
+            self.assertEqual(len(state["announcements"]), 1)
+            self.assertFalse(state["webhookResult"]["sent"])
+            self.assertFalse(state["webhookResult"]["configured"])
+            self.assertTrue(state["webhookResult"]["skipped"])
+
+    def test_discord_webhook_multipart_with_image(self):
+        httpd, url = self.start_capture()
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = self.make_extras(tmp)
+            png = b"\x89PNG\r\n\x1a\n" + b"discord-image"
+            obj._post_discord_webhook(url, "# Título\n\nTexto normal", png, "ann-test.png", "image/png")
+            self.assertEqual(len(httpd.captured), 1)
+            captured = httpd.captured[0]
+            ctype = captured["headers"].get("Content-Type", "")
+            self.assertTrue(ctype.startswith("multipart/form-data; boundary="))
+            body = captured["body"]
+            self.assertIn(b'name="payload_json"', body)
+            self.assertIn("# Título\\n\\nTexto normal".encode("utf-8"), body)
+            self.assertIn(b"attachment://ann-test.png", body)
+            self.assertIn(b'name="files[0]"; filename="ann-test.png"', body)
+            self.assertIn(png, body)
+
+            # Sin imagen: JSON simple con content Markdown
+            obj._post_discord_webhook(url, "# Solo texto\n\nHola", None)
+            payload = json.loads(httpd.captured[1]["body"].decode("utf-8"))
+            self.assertEqual(payload, {"content": "# Solo texto\n\nHola"})
 
 
 class ServerAddressTests(unittest.TestCase):

@@ -29,6 +29,11 @@
       --red-bg: rgba(248, 113, 113, .12);
       --red-border: rgba(248, 113, 113, .32);
       --blue: #60a5fa;
+      --blue-bg: rgba(96, 165, 250, .13);
+      --blue-border: rgba(96, 165, 250, .35);
+      --purple: #a78bfa;
+      --purple-bg: rgba(167, 139, 250, .13);
+      --purple-border: rgba(167, 139, 250, .35);
       --shadow: 0 18px 45px rgba(0, 0, 0, .28);
       --radius: 18px;
       --radius-sm: 12px;
@@ -57,6 +62,11 @@
         --red-bg: #fee2e2;
         --red-border: #f5b5b5;
         --blue: #1d4ed8;
+        --blue-bg: #dbeafe;
+        --blue-border: #93c5fd;
+        --purple: #6d28d9;
+        --purple-bg: #ede9fe;
+        --purple-border: #c4b5fd;
         --shadow: 0 16px 38px rgba(22, 42, 66, .09);
       }
     }
@@ -123,10 +133,19 @@
     .announce-list { display: flex; flex-direction: column; gap: 12px; max-height: 560px; overflow: auto; padding-right: 4px; }
     .announce-list::-webkit-scrollbar { width: 8px; }
     .announce-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
-    .announce-card { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
+    .announce-card { border: 1px solid var(--border); border-left: 3px solid var(--green); border-radius: var(--radius-sm); background: var(--surface-2); overflow: hidden; }
+    .announce-card.type-announcement, .announce-plain.type-announcement { border-left-color: var(--green); }
+    .announce-card.type-info, .announce-plain.type-info { border-left-color: var(--blue); }
+    .announce-card.type-warning, .announce-plain.type-warning { border-left-color: var(--amber); }
+    .announce-card.type-critical, .announce-plain.type-critical { border-left-color: var(--red); }
+    .announce-card.type-maintenance, .announce-plain.type-maintenance { border-left-color: var(--purple); }
     .announce-card summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 12px; padding: 12px; }
     .announce-card summary::-webkit-details-marker { display: none; }
     .announce-thumb { width: 54px; height: 54px; border-radius: 12px; flex: none; display: grid; place-items: center; color: var(--green); background: var(--green-bg); border: 1px solid var(--green-border); }
+    .announce-thumb.tone-blue { color: var(--blue); background: var(--blue-bg); border-color: var(--blue-border); }
+    .announce-thumb.tone-amber { color: var(--amber); background: var(--amber-bg); border-color: var(--amber-border); }
+    .announce-thumb.tone-red { color: var(--red); background: var(--red-bg); border-color: var(--red-border); }
+    .announce-thumb.tone-purple { color: var(--purple); background: var(--purple-bg); border-color: var(--purple-border); }
     .announce-thumb svg { width: 22px; height: 22px; }
     .announce-thumb.has-image { padding: 0; overflow: hidden; border-color: var(--border); background: var(--field); }
     .announce-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -134,13 +153,25 @@
     .announce-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
     .announce-main strong { font-size: 15px; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .announce-excerpt { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .announce-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 2px; }
+    .announce-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-weight: 750; letter-spacing: .05em; text-transform: uppercase; border-radius: 999px; padding: 2px 8px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); white-space: nowrap; }
+    .announce-badge svg { width: 11px; height: 11px; }
+    .announce-badge.tone-green { color: var(--green); background: var(--green-bg); border-color: var(--green-border); }
+    .announce-badge.tone-blue { color: var(--blue); background: var(--blue-bg); border-color: var(--blue-border); }
+    .announce-badge.tone-amber { color: var(--amber); background: var(--amber-bg); border-color: var(--amber-border); }
+    .announce-badge.tone-red { color: var(--red); background: var(--red-bg); border-color: var(--red-border); }
+    .announce-badge.tone-purple { color: var(--purple); background: var(--purple-bg); border-color: var(--purple-border); }
+    .announce-badge.pin { color: var(--amber); background: var(--amber-bg); border-color: var(--amber-border); }
     .chev { color: var(--muted); font-size: 24px; line-height: 1; transition: transform .18s ease; flex: none; width: 20px; text-align: center; }
     .announce-card[open] .chev { transform: rotate(90deg); }
     .announce-card[open] .announce-excerpt { display: none; }
     .announce-body { padding: 0 16px 14px 78px; color: var(--text); font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
-    .announce-plain { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); padding: 13px 15px; }
+    .announce-plain { border: 1px solid var(--border); border-left: 3px solid var(--green); border-radius: var(--radius-sm); background: var(--surface-2); padding: 13px 15px; }
+    .announce-plain-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .announce-plain-head .announce-meta { margin-bottom: 0; }
     .announce-plain p { margin: 0; font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
     .announce-date { display: block; margin-top: 8px; color: var(--muted); font-size: 11.5px; }
+    .announce-date-inline { color: var(--muted); font-size: 11.5px; }
     .empty { border: 1px dashed var(--border); border-radius: var(--radius-sm); padding: 26px 18px; text-align: center; color: var(--muted); font-size: 13.5px; }
 
     .side-column { display: flex; flex-direction: column; gap: 12px; }
@@ -260,6 +291,18 @@
       }
 
       const MEGAPHONE_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 11 18-5v12L3 13v-2Z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg>`;
+      const INFO_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`;
+      const WARNING_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>`;
+      const CRITICAL_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.86 2h8.28L22 7.86v8.28L16.14 22H7.86L2 16.14V7.86L7.86 2Z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>`;
+      const MAINTENANCE_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z"/></svg>`;
+      const PIN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>`;
+      const ANNOUNCEMENT_TYPE_META = {
+        announcement: { label: 'Anuncio', tone: 'green', icon: MEGAPHONE_SVG },
+        info: { label: 'Información', tone: 'blue', icon: INFO_SVG },
+        warning: { label: 'Advertencia', tone: 'amber', icon: WARNING_SVG },
+        critical: { label: 'Error grave', tone: 'red', icon: CRITICAL_SVG },
+        maintenance: { label: 'Mantenimiento programado', tone: 'purple', icon: MAINTENANCE_SVG },
+      };
 
       function stateClass(state) {
         if (state === 'online') return 'online';
@@ -315,24 +358,34 @@
         if (!Array.isArray(items) || items.length === 0) {
           return `<div class="empty">No hay anuncios publicados por ahora. Vuelve más tarde para ver novedades del servidor.</div>`;
         }
-        return items.map((item) => {
+        const ordered = items.slice().sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+        return ordered.map((rawItem) => {
+          const item = rawItem || {};
+          const typeId = Object.prototype.hasOwnProperty.call(ANNOUNCEMENT_TYPE_META, item.type) ? item.type : 'announcement';
+          const typeMeta = ANNOUNCEMENT_TYPE_META[typeId];
           const title = String(item.title || '').trim();
           const body = String(item.body || '').trim();
           const bodyHtml = escapeHtml(body).replace(/\n/g, '<br>');
           const date = formatDate(item.createdAt);
           const imageUrl = item.imagePath ? apiUrl(item.imagePath) : '';
+          const pinned = Boolean(item.pinned);
+          const metaMarkup = `<span class="announce-meta">
+            <span class="announce-badge tone-${typeMeta.tone}">${escapeHtml(item.typeLabel || typeMeta.label)}</span>
+            ${pinned ? `<span class="announce-badge pin">${PIN_SVG}Fijado</span>` : ''}
+          </span>`;
           const thumbMarkup = imageUrl
             ? `<span class="announce-thumb has-image" aria-hidden="true"><img src="${escapeHtml(imageUrl)}" alt="" loading="lazy" /></span>`
-            : `<span class="announce-thumb" aria-hidden="true">${MEGAPHONE_SVG}</span>`;
+            : `<span class="announce-thumb tone-${typeMeta.tone}" aria-hidden="true">${typeMeta.icon}</span>`;
           const imageMarkup = imageUrl
             ? `<img class="announce-image" src="${escapeHtml(imageUrl)}" alt="Imagen del anuncio" loading="lazy" />`
             : '';
           if (title) {
             const excerpt = escapeHtml(body.replace(/\s+/g, ' '));
-            return `<details class="announce-card">
+            return `<details class="announce-card type-${typeId}${pinned ? ' is-pinned' : ''}">
               <summary>
                 ${thumbMarkup}
                 <span class="announce-main">
+                  ${metaMarkup}
                   <strong>${escapeHtml(title)}</strong>
                   <span class="announce-excerpt">${excerpt}</span>
                 </span>
@@ -341,7 +394,11 @@
               <div class="announce-body">${imageMarkup}${bodyHtml}${date ? `<span class="announce-date">${escapeHtml(date)}</span>` : ''}</div>
             </details>`;
           }
-          return `<div class="announce-plain">${imageMarkup}<p>${bodyHtml}</p>${date ? `<span class="announce-date">${escapeHtml(date)}</span>` : ''}</div>`;
+          return `<div class="announce-plain type-${typeId}${pinned ? ' is-pinned' : ''}">
+            <div class="announce-plain-head">${metaMarkup}${date ? `<span class="announce-date-inline">${escapeHtml(date)}</span>` : ''}</div>
+            ${imageMarkup}
+            <p>${bodyHtml}</p>
+          </div>`;
         }).join('');
       }
 

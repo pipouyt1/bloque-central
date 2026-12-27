@@ -222,6 +222,9 @@
     authPasswordSource: 'disabled',
     totpEnabled: false,
     publicAnnouncementImage: null,
+    publicAnnouncementType: 'announcement',
+    publicAnnouncementPinned: false,
+    publicAnnouncementSendWebhook: true,
     lastErrorId: null,
     swapAlertActive: false,
   };
@@ -231,6 +234,15 @@
     moderator: 'Moderador',
     viewer: 'Solo lectura',
   };
+
+  const ANNOUNCEMENT_TYPES = [
+    { id: 'announcement', label: 'Anuncio', tone: 'green' },
+    { id: 'info', label: 'Información', tone: 'blue' },
+    { id: 'warning', label: 'Advertencia', tone: 'amber' },
+    { id: 'critical', label: 'Error grave', tone: 'red' },
+    { id: 'maintenance', label: 'Mantenimiento programado', tone: 'purple' },
+  ];
+  const ANNOUNCEMENT_TYPE_MAP = Object.fromEntries(ANNOUNCEMENT_TYPES.map((item) => [item.id, item]));
 
   let modalSeq = 0;
   let actionLock = false;
@@ -305,6 +317,7 @@
     'profile-delete': 'system.manage', 'config-load': 'system.manage', 'config-save': 'system.manage',
     'chat-token-regen': 'system.manage',
     'public-announcement-delete': 'content.manage', 'public-announcement-image-clear': 'content.manage',
+    'public-announcement-pin': 'content.manage', 'public-announcement-webhook': 'content.manage',
     'server-address-reset': 'server.control',
     'user-create': 'users.manage', 'user-edit': 'users.manage', 'user-delete': 'users.manage',
   };
@@ -3604,6 +3617,7 @@
     const publicEnabled = publicState.enabled !== false;
     const publicAnnouncements = Array.isArray(publicState.announcements) ? publicState.announcements : [];
     const publicLimits = publicState.limits || {};
+    const webhookConfigured = Boolean(publicState.webhookConfigured);
     const imageMaxBytes = Number(publicLimits.imageMaxBytes || 4 * 1024 * 1024);
     const imageMaxMb = Math.max(1, Math.round(imageMaxBytes / (1024 * 1024)));
     const panelBasePath = window.location.pathname.replace(/\/[^/]*$/, '/');
@@ -3612,12 +3626,15 @@
     const publicAnnouncementRows = publicAnnouncements.length
       ? publicAnnouncements.map((a) => {
           const preview = String(a.body || '').replace(/\s+/g, ' ');
+          const typeMeta = ANNOUNCEMENT_TYPE_MAP[a.type] || ANNOUNCEMENT_TYPE_MAP.announcement;
           return `<div class="data-row">
             <div class="data-main">
-              <strong>${escapeHtml(a.title || 'Anuncio sin título')}${a.imagePath ? ' <span class="mini-pill tone-blue">Con imagen</span>' : ''}</strong>
+              <strong><span class="mini-pill tone-${typeMeta.tone}">${escapeHtml(a.typeLabel || typeMeta.label)}</span> ${a.pinned ? '<span class="mini-pill tone-gold">Fijado</span> ' : ''}${escapeHtml(a.title || 'Anuncio sin título')}${a.imagePath ? ' <span class="mini-pill tone-blue">Con imagen</span>' : ''}</strong>
               <small>${escapeHtml(preview.slice(0, 160))}${preview.length > 160 ? '…' : ''}${a.createdAt ? ` · ${escapeHtml(formatLogTime(a.createdAt) || a.createdAt)}` : ''}</small>
             </div>
             <div class="data-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-action="public-announcement-pin" data-id="${escapeHtml(a.id || '')}" data-pinned="${a.pinned ? 'true' : 'false'}">${icon('stars')} ${a.pinned ? 'Desfijar' : 'Fijar'}</button>
+              ${webhookConfigured ? `<button type="button" class="btn btn-ghost btn-sm" data-action="public-announcement-webhook" data-id="${escapeHtml(a.id || '')}">${icon('send')} Webhook</button>` : ''}
               <button type="button" class="btn btn-ghost btn-sm" data-action="public-announcement-delete" data-id="${escapeHtml(a.id || '')}">${icon('trash')} Eliminar</button>
             </div>
           </div>`;
@@ -3645,6 +3662,10 @@
           <div class="bridge-box">
             <h4 class="section-title">${icon('megaphone')} Anuncios visibles en la página pública</h4>
             <form class="inline-form" data-form="public-announcement-form" autocomplete="off">
+              <label class="form-label" for="pub-ann-type">Tipo de anuncio</label>
+              <select class="input" id="pub-ann-type">
+                ${ANNOUNCEMENT_TYPES.map((item) => `<option value="${item.id}"${ui.publicAnnouncementType === item.id ? ' selected' : ''}>${escapeHtml(item.label)}</option>`).join('')}
+              </select>
               <label class="form-label" for="pub-ann-title">Título (opcional)</label>
               <input class="input" id="pub-ann-title" data-draft type="text" maxlength="${escapeHtml(String(publicLimits.titleMax || 80))}" placeholder="Ej. Mantenimiento el viernes a las 22:00" value="${escapeHtml(ui.drafts['pub-ann-title'] || '')}" />
               <label class="form-label" for="pub-ann-body">Texto del anuncio</label>
@@ -3655,9 +3676,13 @@
                 ${ui.publicAnnouncementImage ? `<button type="button" class="btn btn-ghost btn-sm" data-action="public-announcement-image-clear">${icon('x')} Quitar imagen</button>` : ''}
               </div>
               ${ui.publicAnnouncementImage ? `<div class="pub-image-preview"><img src="${escapeHtml(ui.publicAnnouncementImage.dataUrl)}" alt="Vista previa del anuncio" /><span>${escapeHtml(ui.publicAnnouncementImage.name || 'imagen')} · se publicará junto al anuncio</span></div>` : ''}
+              <div class="check-grid">
+                <label class="check-row"><input type="checkbox" id="pub-ann-pinned" ${ui.publicAnnouncementPinned ? 'checked' : ''} /> <span>Fijar anuncio (aparece primero en la página pública)</span></label>
+                <label class="check-row"><input type="checkbox" id="pub-ann-webhook" ${webhookConfigured && ui.publicAnnouncementSendWebhook !== false ? 'checked' : ''} ${webhookConfigured ? '' : 'disabled'} /> <span>Enviar también al webhook configurado${webhookConfigured ? '' : ' (configura la URL del webhook en Integraciones)'}</span></label>
+              </div>
               <div class="tool-actions">
                 <button class="btn btn-primary btn-sm" type="submit">${icon('send')} Publicar anuncio</button>
-                <span class="form-hint">Si dejas el título vacío, se mostrará solo el texto. Máximo ${escapeHtml(String(publicLimits.max || 30))} anuncios.</span>
+                <span class="form-hint">Si dejas el título vacío, se mostrará solo el texto. En el webhook se envía el título como encabezado grande (<code>#</code>), el texto debajo y la imagen adjunta. Máximo ${escapeHtml(String(publicLimits.max || 30))} anuncios.</span>
               </div>
             </form>
             <div class="data-list">${publicAnnouncementRows}</div>
@@ -6622,16 +6647,32 @@
       if (bodyInput) bodyInput.focus();
       return;
     }
-    const payload = { title, body };
+    const typeSelect = $('#pub-ann-type', form);
+    const pinnedInput = $('#pub-ann-pinned', form);
+    const webhookInput = $('#pub-ann-webhook', form);
+    const type = typeSelect ? typeSelect.value : (ui.publicAnnouncementType || 'announcement');
+    const pinned = pinnedInput ? Boolean(pinnedInput.checked) : Boolean(ui.publicAnnouncementPinned);
+    const sendToWebhook = Boolean(webhookInput && webhookInput.checked && !webhookInput.disabled);
+    const payload = { title, body, type, pinned, sendToWebhook };
     if (ui.publicAnnouncementImage && ui.publicAnnouncementImage.dataUrl) {
       payload.imageBase64 = ui.publicAnnouncementImage.dataUrl;
     }
-    const ok = await performAction(() => api.addPublicAnnouncement(payload), 'Anuncio publicado en la página pública');
-    if (ok) {
+    const response = await performAction(() => api.addPublicAnnouncement(payload), null);
+    if (response) {
+      const webhookResult = response.result && response.result.webhookResult;
       delete ui.drafts['pub-ann-title'];
       delete ui.drafts['pub-ann-body'];
       ui.publicAnnouncementImage = null;
+      ui.publicAnnouncementType = 'announcement';
+      ui.publicAnnouncementPinned = false;
+      ui.publicAnnouncementSendWebhook = true;
       renderActiveView();
+      if (webhookResult && webhookResult.requested) {
+        if (webhookResult.sent) showToast('Anuncio publicado y enviado al webhook', 'success');
+        else showToast(`Anuncio publicado, pero el webhook falló: ${webhookResult.error || 'error desconocido'}`, 'error');
+      } else {
+        showToast('Anuncio publicado en la página pública', 'success');
+      }
     }
   }
 
@@ -6993,6 +7034,22 @@
         ui.publicAnnouncementImage = null;
         renderActiveView();
         break;
+      case 'public-announcement-pin': {
+        const nextPinned = target.dataset.pinned !== 'true';
+        performAction(() => api.setPublicAnnouncementPin(target.dataset.id || '', nextPinned), nextPinned ? 'Anuncio fijado' : 'Anuncio desfijado');
+        break;
+      }
+      case 'public-announcement-webhook': {
+        const announcementId = target.dataset.id || '';
+        performAction(async () => {
+          const res = await api.sendPublicAnnouncementWebhook(announcementId);
+          const wr = res && res.result && res.result.webhookResult;
+          if (wr && wr.sent) showToast('Anuncio enviado al webhook', 'success');
+          else showToast(`No se pudo enviar al webhook: ${(wr && wr.error) || 'error desconocido'}`, 'error');
+          return res;
+        }, null);
+        break;
+      }
       case 'server-address-reset':
         delete ui.drafts['server-address-input'];
         performAction(() => api.setServerAddress(''), 'Dirección restablecida a la del add-on');
@@ -7086,6 +7143,18 @@
     if (target.id === 'console-level') {
       ui.drafts['console-level'] = target.value;
       renderActiveView();
+      return;
+    }
+    if (target.id === 'pub-ann-type') {
+      ui.publicAnnouncementType = target.value || 'announcement';
+      return;
+    }
+    if (target.id === 'pub-ann-pinned') {
+      ui.publicAnnouncementPinned = Boolean(target.checked);
+      return;
+    }
+    if (target.id === 'pub-ann-webhook') {
+      ui.publicAnnouncementSendWebhook = Boolean(target.checked);
       return;
     }
     if (target.id === 'pub-ann-image') {
