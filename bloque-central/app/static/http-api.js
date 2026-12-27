@@ -105,10 +105,22 @@
       this.authEnabled = false;
       this.authenticated = false;
       this.authUser = '';
+      this.authRole = '';
+      this.authRoleLabel = '';
+      this.authPermissions = [];
       this.totpEnabled = false;
       this.pendingAuth = false;
       this._authLostNotified = false;
       this.onAuthLost = null;
+    }
+
+    _applySession(session) {
+      if (!session || typeof session !== 'object') return;
+      if (session.user) this.authUser = session.user;
+      if (session.role) this.authRole = session.role;
+      if (session.roleLabel) this.authRoleLabel = session.roleLabel;
+      if (Array.isArray(session.permissions)) this.authPermissions = session.permissions.slice();
+      if (typeof session.totpEnabled === 'boolean') this.totpEnabled = session.totpEnabled;
     }
 
     _notifyAuthLost() {
@@ -117,6 +129,9 @@
       this._state = null;
       this._signatureValue = null;
       this.authenticated = false;
+      this.authRole = '';
+      this.authRoleLabel = '';
+      this.authPermissions = [];
       if (typeof this.onAuthLost === 'function') {
         try { this.onAuthLost(); } catch (err) { console.error('[http-api] onAuthLost error:', err); }
       }
@@ -177,6 +192,9 @@
         this.authEnabled = Boolean(health.authEnabled);
         this.authenticated = Boolean(health.authenticated);
         this.authUser = health.authUser || '';
+        this.authRole = health.authRole || '';
+        this.authRoleLabel = health.authRoleLabel || '';
+        this.authPermissions = Array.isArray(health.authPermissions) ? health.authPermissions.slice() : [];
         this.totpEnabled = Boolean(health.totpEnabled);
         this.pendingAuth = Boolean(health.authRequired);
       }
@@ -197,6 +215,9 @@
         this._authLostNotified = false;
         this.authenticated = true;
         this.authUser = health.authUser || this.authUser || '';
+        if (health.authRole) this.authRole = health.authRole;
+        if (health.authRoleLabel) this.authRoleLabel = health.authRoleLabel;
+        if (Array.isArray(health.authPermissions)) this.authPermissions = health.authPermissions.slice();
         this._applyState(data.state, true);
         return true;
       } catch (_) {
@@ -219,6 +240,9 @@
         this.authEnabled = true;
         this.authenticated = true;
         this.authUser = data.user || '';
+        this.authRole = data.role || '';
+        this.authRoleLabel = data.roleLabel || '';
+        this.authPermissions = Array.isArray(data.permissions) ? data.permissions.slice() : [];
         if (data.state) this._applyState(data.state, true);
       }
       return data || {};
@@ -231,6 +255,9 @@
         this._state = null;
         this._signatureValue = null;
         this.authenticated = false;
+        this.authRole = '';
+        this.authRoleLabel = '';
+        this.authPermissions = [];
         this._authLostNotified = false;
       }
       return true;
@@ -311,6 +338,8 @@
       const healthCheck = s.healthCheck || null;
 
       return JSON.stringify({
+        session: s.session ? `${s.session.user || ''}|${s.session.role || ''}|${(s.session.permissions || []).join(',')}|${s.session.totpEnabled ? '1' : '0'}` : null,
+        users: (s.users || []).map((u) => `${u.username}|${u.role}|${u.builtin}|${u.totpEnabled ? '1' : '0'}`),
         server: {
           state: server.state,
           name: server.name,
@@ -458,6 +487,7 @@
 
     _applyState(state, forceEmit = false) {
       this._state = state;
+      if (state && state.session) this._applySession(state.session);
       const signature = this._signature(state);
       if (forceEmit || signature !== this._signatureValue) {
         this._signatureValue = signature;
@@ -1026,6 +1056,37 @@
 
     async totpDisable(code) {
       const data = await this._request('auth/totp/disable', { method: 'POST', body: JSON.stringify({ code }) });
+      if (data && data.state) this._applyState(data.state, true);
+      return data || {};
+    }
+
+    async changePassword(currentPassword, newPassword) {
+      const data = await this._request('auth/password', {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword: String(currentPassword ?? ''), newPassword: String(newPassword ?? '') }),
+      });
+      if (data && data.state) this._applyState(data.state, true);
+      return data || {};
+    }
+
+    async listUsers() {
+      return this._request('users');
+    }
+
+    async createUser(payload) {
+      const data = await this._request('users/create', { method: 'POST', body: JSON.stringify(payload || {}) });
+      if (data && data.state) this._applyState(data.state, true);
+      return data || {};
+    }
+
+    async updateUser(payload) {
+      const data = await this._request('users/update', { method: 'POST', body: JSON.stringify(payload || {}) });
+      if (data && data.state) this._applyState(data.state, true);
+      return data || {};
+    }
+
+    async deleteUser(username) {
+      const data = await this._request('users/delete', { method: 'POST', body: JSON.stringify({ username: String(username ?? '') }) });
       if (data && data.state) this._applyState(data.state, true);
       return data || {};
     }

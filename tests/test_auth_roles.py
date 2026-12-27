@@ -1,0 +1,415 @@
+"""Pruebas de cuentas múltiples y roles de Bloque Central.
+
+Ejecutar desde la raíz del repositorio:
+    python3 -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import copy
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parents[1] / "bloque-central" / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+import server  # noqa: E402
+
+
+class FakeExtras:
+    def __init__(self):
+        self.audit_entries = []
+        self.actions = []
+
+    def audit(self, user, action, detail=""):
+        self.audit_entries.append((user, action, detail))
+
+    def handle_action(self, action, payload):
+        self.actions.append((action, dict(payload)))
+        return {"action": action}
+
+
+class FakeBridge:
+    def __init__(self):
+        self.extras = FakeExtras()
+        self.state = {
+            "server": {"state": "online"},
+            "extras": {
+                "integrations": {
+                    "webhookUrl": "https://discord.example/secret",
+                    "telegramBotToken": "123:secret",
+                    "telegramChatId": "999",
+                    "discordBotToken": "discord-secret",
+                    "discordChannelId": "555",
+                    "curseforgeApiKey": "cf-secret",
+                    "chatBridgeToken": "bridge-secret",
+                    "backupRetention": 7,
+                    "mapUrl": "http://map.local",
+                },
+                "audit": [{"ts": "2026-01-01T00:00:00Z", "user": "admin", "action": "panel.action", "detail": "/api/restart"}],
+                "backups": {"items": []},
+            },
+            "configFiles": [{"name": "server.properties", "sizeBytes": 100, "modifiedAt": "2026-01-01T00:00:00Z"}],
+        }
+
+    def get_state(self):
+        return copy.deepcopy(self.state)
+
+    def action_set_time(self, preset):
+        return {"preset": preset}
+
+    def action_save_world(self):
+        return {"saved": True}
+
+    def action_set_difficulty(self, level):
+        return {"level": level}
+
+
+class PanelHttpMixin:
+    def start_server(self, auth, bridge):
+        self.auth = auth
+        self.bridge = bridge
+        self.httpd = server.BridgeHTTPServer(("127.0.0.1", 0), bridge, str(APP_DIR / "static"), auth=auth)
+        self.httpd.handle_error = lambda *args: None  # el cliente de prueba cierra conexiones sin leer errores
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        if getattr(self, "httpd", None) is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.thread.join(timeout=2)
+
+    def request(self, method, path, payload=None, cookie=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        body = None
+        if payload is not None:
+            body = json.dumps(payload)
+            headers["Content-Type"] = "application/json"
+        if cookie:
+            headers["Cookie"] = cookie
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        headers_out = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else None
+        except Exception:
+            data = raw.decode("utf-8", "replace")
+        return resp.status, data, headers_out
+
+    def login(self, username, password, totp=""):
+        status, data, headers = self.request(
+            "POST", "/api/auth/login", {"username": username, "password": password, "totp": totp}
+        )
+        cookie = None
+        set_cookie = headers.get("set-cookie") or ""
+        if set_cookie.startswith(f"{server.AUTH_SESSION_COOKIE}="):
+            cookie = set_cookie.split(";", 1)[0]
+        return status, data, cookie
+
+
+class AuthManagerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.auth = server.AuthManager(
+            {"panel_auth_enabled": True, "panel_username": "admin", "panel_password": "admin-pass-123"},
+            self.tmp.name,
+        )
+
+    def test_builtin_admin_and_role_permissions(self):
+        admin = self.auth.authenticate("admin", "admin-pass-123")
+        self.assertIsNotNone(admin)
+        self.assertEqual(admin["role"], "admin")
+        self.assertTrue(admin["builtin"])
+        self.assertIn("users.manage", self.auth.permissions_of("admin"))
+        mod = self.auth.create_user("mod1", "mod-pass-123", "moderator")
+        self.assertEqual(mod["role"], "moderator")
+        self.assertEqual(
+            self.auth.permissions_of("mod1"),
+            frozenset({"server.control", "players.manage", "content.manage", "audit.view"}),
+        )
+        self.assertFalse(self.auth.has_permission("mod1", "users.manage"))
+        self.auth.create_user("view1", "view-pass-123", "viewer")
+        self.assertEqual(self.auth.permissions_of("view1"), frozenset())
+
+    def test_users_persist_and_login_is_case_insensitive(self):
+        self.auth.create_user("ModUno", "mod-pass-123", "moderator")
+        reloaded = server.AuthManager(
+            {"panel_auth_enabled": True, "panel_username": "admin", "panel_password": "admin-pass-123"},
+            self.tmp.name,
+        )
+        account = reloaded.authenticate("moduno", "mod-pass-123")
+        self.assertIsNotNone(account)
+        self.assertEqual(account["username"], "ModUno")
+        self.assertEqual(account["role"], "moderator")
+
+    def test_duplicate_and_invalid_users_rejected(self):
+        self.auth.create_user("mod1", "mod-pass-123", "moderator")
+        with self.assertRaises(ValueError):
+            self.auth.create_user("MOD1", "mod-pass-123", "viewer")
+        with self.assertRaises(ValueError):
+            self.auth.create_user("admin", "mod-pass-123", "viewer")
+        with self.assertRaises(ValueError):
+            self.auth.create_user("x", "mod-pass-123", "viewer")
+        with self.assertRaises(ValueError):
+            self.auth.create_user("mod2", "corta", "viewer")
+        with self.assertRaises(ValueError):
+            self.auth.create_user("mod2", "mod-pass-123", "superadmin")
+
+    def test_builtin_account_is_protected(self):
+        with self.assertRaises(ValueError):
+            self.auth.update_user("admin", role="viewer")
+        with self.assertRaises(ValueError):
+            self.auth.delete_user("admin", actor="admin")
+        with self.assertRaises(ValueError):
+            self.auth.change_password("admin", "admin-pass-123", "nueva-pass-123")
+
+    def test_password_change_keeps_only_current_session(self):
+        self.auth.create_user("mod1", "mod-pass-123", "moderator")
+        keep = self.auth.create_session("mod1")
+        other = self.auth.create_session("mod1")
+        self.auth.change_password("mod1", "mod-pass-123", "new-pass-456", keep_token=keep)
+        self.assertEqual(self.auth.session_user(keep), "mod1")
+        self.assertIsNone(self.auth.session_user(other))
+        self.assertIsNone(self.auth.authenticate("mod1", "mod-pass-123"))
+        self.assertIsNotNone(self.auth.authenticate("mod1", "new-pass-456"))
+
+    def test_update_password_revokes_sessions_and_role_change_is_immediate(self):
+        self.auth.create_user("mod1", "mod-pass-123", "moderator")
+        token = self.auth.create_session("mod1")
+        self.assertEqual(self.auth.role_of("mod1"), "moderator")
+        self.auth.update_user("mod1", role="viewer")
+        self.assertEqual(self.auth.session_user(token), "mod1")
+        self.assertEqual(self.auth.role_of("mod1"), "viewer")
+        self.auth.update_user("mod1", password="reset-pass-789", keep_token=token)
+        self.assertEqual(self.auth.session_user(token), "mod1")
+        second = self.auth.create_session("mod1")
+        self.auth.delete_user("mod1", actor="admin")
+        self.assertIsNone(self.auth.session_user(token))
+        self.assertIsNone(self.auth.session_user(second))
+
+    def test_totp_is_per_account(self):
+        self.auth.create_user("mod1", "mod-pass-123", "moderator")
+        setup = self.auth.setup_totp("mod1")
+        code = self.auth._totp_code_for(setup["secret"], int(time.time() // 30))
+        self.auth.enable_totp(code, "mod1")
+        self.assertTrue(self.auth.is_totp_enabled("mod1"))
+        self.assertFalse(self.auth.is_totp_enabled("admin"))
+        reloaded = server.AuthManager(
+            {"panel_auth_enabled": True, "panel_username": "admin", "panel_password": "admin-pass-123"},
+            self.tmp.name,
+        )
+        self.assertTrue(reloaded.is_totp_enabled("mod1"))
+        self.assertFalse(reloaded.is_totp_enabled("admin"))
+        self.assertTrue(reloaded.verify_totp(code, "mod1"))
+
+    def test_filter_state_for_role_hides_secrets_and_admin_data(self):
+        state = copy.deepcopy(FakeBridge().state)
+        filtered = server.filter_state_for_role(state, server.AUTH_ROLE_PERMISSIONS["moderator"])
+        self.assertNotIn("configFiles", filtered)
+        # El moderador conserva la auditoría (audit.view) pero no los secretos.
+        self.assertIn("audit", filtered["extras"])
+        self.assertEqual(filtered["extras"]["integrations"]["webhookUrl"], "")
+        self.assertEqual(filtered["extras"]["integrations"]["telegramBotToken"], "")
+        self.assertEqual(filtered["extras"]["integrations"]["chatBridgeToken"], "")
+        self.assertEqual(filtered["extras"]["integrations"]["backupRetention"], 7)
+        viewer_state = server.filter_state_for_role(copy.deepcopy(FakeBridge().state), server.AUTH_ROLE_PERMISSIONS["viewer"])
+        self.assertNotIn("audit", viewer_state["extras"])
+        admin_state = server.filter_state_for_role(copy.deepcopy(FakeBridge().state), server.AUTH_ROLE_PERMISSIONS["admin"])
+        self.assertEqual(admin_state["extras"]["integrations"]["webhookUrl"], "https://discord.example/secret")
+
+
+class RolesHttpTests(PanelHttpMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        auth = server.AuthManager(
+            {"panel_auth_enabled": True, "panel_username": "admin", "panel_password": "admin-pass-123"},
+            self.tmp.name,
+        )
+        self.start_server(auth, FakeBridge())
+
+    def test_full_roles_flow(self):
+        status, data, admin_cookie = self.login("admin", "admin-pass-123")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["role"], "admin")
+        self.assertEqual(data["state"]["session"]["role"], "admin")
+        self.assertEqual(len(data["state"]["users"]), 1)
+        self.assertTrue(admin_cookie)
+
+        # Crear moderador y lector
+        status, data, _ = self.request(
+            "POST", "/api/users/create", {"username": "mod1", "password": "mod-pass-123", "role": "moderator"}, admin_cookie
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data["state"]["users"]), 2)
+        status, _, _ = self.request(
+            "POST", "/api/users/create", {"username": "view1", "password": "view-pass-123", "role": "viewer"}, admin_cookie
+        )
+        self.assertEqual(status, 200)
+
+        # El moderador entra: sin usuarios ni secretos de integraciones
+        status, data, mod_cookie = self.login("mod1", "mod-pass-123")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["role"], "moderator")
+        mod_state = data["state"]
+        self.assertEqual(mod_state["session"]["role"], "moderator")
+        self.assertNotIn("users", mod_state)
+        self.assertNotIn("configFiles", mod_state)
+        self.assertEqual(mod_state["extras"]["integrations"]["discordBotToken"], "")
+        self.assertIn("audit", mod_state["extras"])
+
+        # Moderador puede controlar el servidor y el contenido permitido
+        status, data, _ = self.request("POST", "/api/action", {"type": "set_time", "preset": "night"}, mod_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["result"], {"preset": "night"})
+        status, data, _ = self.request("POST", "/api/extras/backup_start", {"label": "manual"}, mod_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.bridge.extras.actions[-1][0], "backup_start")
+        self.assertEqual(self.bridge.extras.actions[-1][1]["_user"], "mod1")
+
+        # Moderador no puede tocar sistema, usuarios ni integraciones
+        for method, path, payload in (
+            ("POST", "/api/users/create", {"username": "x1", "password": "password-123", "role": "viewer"}),
+            ("POST", "/api/extras/config_read", {"name": "server.properties"}),
+            ("POST", "/api/extras/integrations_update", {"backupRetention": 3}),
+            ("POST", "/api/extras/addon_upload", {}),
+            ("POST", "/api/extras/backup_restore", {"name": "backup-1.zip"}),
+        ):
+            status, data, _ = self.request(method, path, payload, mod_cookie)
+            self.assertEqual(status, 403, f"{path}: {data}")
+            self.assertTrue(data.get("forbidden"))
+
+        # El lector entra: solo lectura
+        status, data, view_cookie = self.login("view1", "view-pass-123")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["role"], "viewer")
+        view_state = data["state"]
+        self.assertEqual(view_state["session"]["permissions"], [])
+        self.assertNotIn("audit", view_state["extras"])
+        self.assertNotIn("users", view_state)
+        self.assertNotIn("configFiles", view_state)
+
+        # Lector no puede ejecutar nada
+        for path, payload in (
+            ("/api/action", {"type": "set_time", "preset": "day"}),
+            ("/api/extras/backup_start", {"label": "manual"}),
+            ("/api/extras/map_refresh", {}),
+            ("/api/restart", {}),
+            ("/api/instances/start", {"id": "x"}),
+        ):
+            status, data, _ = self.request("POST", path, payload, view_cookie)
+            self.assertEqual(status, 403, f"{path}: {data}")
+            self.assertTrue(data.get("forbidden"))
+        # Pero sí puede leer estado y salud
+        status, data, _ = self.request("GET", "/api/state", cookie=view_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["session"]["role"], "viewer")
+        status, data, _ = self.request("GET", "/api/health", cookie=view_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["authRole"], "viewer")
+
+        # El admin cambia el rol del moderador: su sesión abierta lo refleja al instante
+        status, data, _ = self.request(
+            "POST", "/api/users/update", {"username": "mod1", "role": "viewer"}, admin_cookie
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data["user"]["role"], "viewer")
+        status, data, _ = self.request("GET", "/api/state", cookie=mod_cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["session"]["role"], "viewer")
+        status, data, _ = self.request("POST", "/api/action", {"type": "set_time", "preset": "day"}, mod_cookie)
+        self.assertEqual(status, 403)
+
+        # Eliminar usuario invalida su sesión
+        status, _, _ = self.request("POST", "/api/users/delete", {"username": "view1"}, admin_cookie)
+        self.assertEqual(status, 200)
+        status, data, _ = self.request("GET", "/api/state", cookie=view_cookie)
+        self.assertEqual(status, 401)
+
+    def test_session_password_change_and_own_totp(self):
+        status, _, admin_cookie = self.login("admin", "admin-pass-123")
+        self.assertEqual(status, 200)
+        self.request(
+            "POST", "/api/users/create", {"username": "mod1", "password": "mod-pass-123", "role": "moderator"}, admin_cookie
+        )
+        status, _, mod_cookie = self.login("mod1", "mod-pass-123")
+        self.assertEqual(status, 200)
+        status, data, _ = self.request(
+            "POST", "/api/auth/password", {"currentPassword": "mod-pass-123", "newPassword": "nueva-pass-456"}, mod_cookie
+        )
+        self.assertEqual(status, 200, data)
+        # La sesión actual sigue viva, la contraseña antigua ya no sirve
+        status, _, _ = self.request("GET", "/api/state", cookie=mod_cookie)
+        self.assertEqual(status, 200)
+        status, _, _ = self.login("mod1", "mod-pass-123")
+        self.assertEqual(status, 401)
+        status, _, new_cookie = self.login("mod1", "nueva-pass-456")
+        self.assertEqual(status, 200)
+        self.assertTrue(new_cookie)
+
+        # La cuenta principal no cambia su contraseña desde el panel
+        status, data, _ = self.request(
+            "POST", "/api/auth/password", {"currentPassword": "admin-pass-123", "newPassword": "otra-pass-123"}, admin_cookie
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("panel_password", data["error"])
+
+        # 2FA propio para cuenta local: activar y usarlo en el login
+        status, data, _ = self.request("POST", "/api/auth/totp/setup", {}, new_cookie)
+        self.assertEqual(status, 200)
+        secret = data["result"]["secret"]
+        code = self.auth._totp_code_for(secret, int(time.time() // 30))
+        status, data, _ = self.request("POST", "/api/auth/totp/enable", {"code": code}, new_cookie)
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["state"]["session"]["totpEnabled"])
+        status, data, _ = self.login("mod1", "nueva-pass-456")
+        self.assertEqual(status, 401)
+        self.assertTrue(data.get("totpRequired"))
+        status, data, _ = self.login("mod1", "nueva-pass-456", totp=code)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["user"], "mod1")
+
+    def test_admin_user_management_validations(self):
+        status, _, admin_cookie = self.login("admin", "admin-pass-123")
+        self.assertEqual(status, 200)
+        # No se puede editar ni eliminar la cuenta principal
+        status, data, _ = self.request(
+            "POST", "/api/users/update", {"username": "admin", "role": "viewer"}, admin_cookie
+        )
+        self.assertEqual(status, 400)
+        status, data, _ = self.request("POST", "/api/users/delete", {"username": "admin"}, admin_cookie)
+        self.assertEqual(status, 400)
+        # Restablecer contraseña de un usuario local cierra sus sesiones
+        self.request(
+            "POST", "/api/users/create", {"username": "mod1", "password": "mod-pass-123", "role": "moderator"}, admin_cookie
+        )
+        status, _, mod_cookie = self.login("mod1", "mod-pass-123")
+        self.assertEqual(status, 200)
+        status, data, _ = self.request(
+            "POST", "/api/users/update", {"username": "mod1", "password": "reset-pass-789"}, admin_cookie
+        )
+        self.assertEqual(status, 200, data)
+        status, _, _ = self.request("GET", "/api/state", cookie=mod_cookie)
+        self.assertEqual(status, 401)
+        status, _, _ = self.login("mod1", "reset-pass-789")
+        self.assertEqual(status, 200)
+        # La auditoría registra quién gestionó usuarios
+        actions = [(u, a) for (u, a, _d) in self.bridge.extras.audit_entries]
+        self.assertIn(("admin", "users.create"), actions)
+        self.assertIn(("admin", "users.update"), actions)
+
+
+if __name__ == "__main__":
+    unittest.main()

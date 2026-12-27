@@ -48,7 +48,7 @@ except Exception as _features_import_error:  # pragma: no cover - defensivo
     build_tellraw_command = None
     print(f"[bloque-central] Aviso: no se pudo cargar features.py: {_features_import_error}", flush=True)
 
-APP_VERSION = "0.23.0"
+APP_VERSION = "0.24.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -76,6 +76,125 @@ AUTH_FAILURE_WINDOW = 300.0
 AUTH_LOCK_SECONDS = 300.0
 AUTH_PBKDF2_ITERATIONS = 210000
 AUTH_GENERATED_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+AUTH_USERS_FILENAME = "users.json"
+AUTH_PASSWORD_MIN_LENGTH = 8
+AUTH_PASSWORD_MAX_LENGTH = 256
+AUTH_MAX_LOCAL_USERS = 50
+AUTH_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,31}$")
+AUTH_RESERVED_USERNAMES = frozenset({"sistema", "panel", "local"})
+# --- Roles y permisos del panel ---
+# admin: control total · moderator: operación diaria · viewer: solo lectura.
+AUTH_ROLES = ("admin", "moderator", "viewer")
+AUTH_ROLE_LABELS = {
+    "admin": "Administrador",
+    "moderator": "Moderador",
+    "viewer": "Solo lectura",
+}
+AUTH_ROLE_DESCRIPTIONS = {
+    "admin": "Control total: servidor, jugadores, contenido, sistema, integraciones y usuarios.",
+    "moderator": "Control del servidor, jugadores, mundos, instancias, backups, tareas, plugins/mods y herramientas. Sin integraciones, archivos de configuración, actualizaciones del servidor ni usuarios.",
+    "viewer": "Solo lectura: puede ver el panel, la consola y las métricas, pero no ejecutar acciones.",
+}
+AUTH_ROLE_PERMISSIONS = {
+    "admin": frozenset({
+        "server.control", "players.manage", "content.manage",
+        "system.manage", "users.manage", "audit.view",
+    }),
+    "moderator": frozenset({
+        "server.control", "players.manage", "content.manage", "audit.view",
+    }),
+    "viewer": frozenset(),
+}
+AUTH_INTEGRATION_SECRET_KEYS = (
+    "webhookUrl", "telegramBotToken", "telegramChatId", "discordBotToken",
+    "discordChannelId", "curseforgeApiKey", "chatBridgeToken",
+)
+# Acciones de /api/action y su permiso.
+ACTION_PERMISSIONS = {
+    "set_time": "server.control",
+    "set_difficulty": "server.control",
+    "set_weather": "server.control",
+    "save_world": "server.control",
+    "op": "players.manage",
+    "deop": "players.manage",
+    "set_whitelist": "players.manage",
+    "whitelist_add": "players.manage",
+    "whitelist_remove": "players.manage",
+    "announce": "players.manage",
+    "bossbar_announce": "players.manage",
+    "announce_bossbar": "players.manage",
+    "run_command": "players.manage",
+}
+# Acciones de /api/extras/<acción> y su permiso.
+EXTRAS_ACTION_PERMISSIONS = {
+    "playtime_reset": "content.manage",
+    "backup_start": "content.manage",
+    "backup_delete": "content.manage",
+    "backup_restore": "system.manage",
+    "scheduler_add": "content.manage",
+    "scheduler_update": "content.manage",
+    "scheduler_delete": "content.manage",
+    "scheduler_run": "content.manage",
+    "player_moderate": "players.manage",
+    "addon_upload": "system.manage",
+    "addon_toggle": "system.manage",
+    "addon_delete": "system.manage",
+    "addon_check_updates": "content.manage",
+    "addon_health": "content.manage",
+    "addon_update": "system.manage",
+    "server_check_update": "content.manage",
+    "server_apply_update": "system.manage",
+    "profile_save": "system.manage",
+    "profile_delete": "system.manage",
+    "profile_apply": "system.manage",
+    "map_refresh": "content.manage",
+    "tool_run": "content.manage",
+    "config_read": "system.manage",
+    "config_write": "system.manage",
+    "integrations_update": "system.manage",
+    "alert_dismiss": "server.control",
+    "server_start": "server.control",
+    "server_stop": "server.control",
+    "vacation_enable": "server.control",
+    "vacation_disable": "server.control",
+}
+# Rutas POST fijas y su permiso ("view" = cualquier sesión válida).
+POST_ROUTE_PERMISSIONS = {
+    "/api/restart": "server.control",
+    "/api/playit/restart": "server.control",
+    "/api/server/profile": "server.control",
+    "/api/worlds/create": "server.control",
+    "/api/worlds/switch": "server.control",
+    "/api/worlds/delete": "server.control",
+    "/api/instances/estimate": "view",
+    "/api/instances/create": "server.control",
+    "/api/instances/start": "server.control",
+    "/api/instances/stop": "server.control",
+    "/api/instances/update": "server.control",
+    "/api/instances/delete": "server.control",
+    "/api/instances/sync": "content.manage",
+    "/api/instances/primary-memory": "server.control",
+    "/api/watchdog/dismiss": "server.control",
+    "/api/error/dismiss": "server.control",
+    "/api/swap/create": "server.control",
+    "/api/swap/activate": "server.control",
+    "/api/swap/deactivate": "server.control",
+    "/api/swap/delete": "server.control",
+    "/api/soft/options": "view",
+    "/api/soft/shutdown": "server.control",
+    "/api/soft/return": "server.control",
+    "/api/soft/maintenance": "server.control",
+    "/api/soft/bossbar": "players.manage",
+    "/api/soft/restart": "server.control",
+    "/api/soft/repair-gateway": "server.control",
+    "/api/datapacks/list": "view",
+    "/api/datapacks/upload": "content.manage",
+    "/api/datapacks/delete": "content.manage",
+    "/api/resourcepack/get": "view",
+    "/api/resourcepack/upload": "content.manage",
+    "/api/resourcepack/apply": "content.manage",
+    "/api/resourcepack/delete": "content.manage",
+}
 # --- Apagado suave + barra de jefe ---
 SOFT_STATE_FILENAME = "soft-shutdown.json"
 BOSSBAR_ID = "bloque:aviso"
@@ -1003,11 +1122,14 @@ def load_options() -> dict:
 # Inicio de sesión del panel (independiente de las cuentas de Home Assistant)
 # ---------------------------------------------------------------------------
 class AuthManager:
-    """Autenticación local del panel: usuario/contraseña + sesiones en memoria.
+    """Autenticación local del panel con varios usuarios y roles.
 
-    - La contraseña configurada (panel_password) se guarda solo como hash PBKDF2.
-    - Si no se configura contraseña, se genera una aleatoria la primera vez y se
-      guarda su hash en bloque-central/auth.json (nunca en texto plano).
+    - La cuenta principal (panel_username / panel_password) es siempre
+      administradora y no se puede borrar; su contraseña se gestiona en la
+      configuración del add-on (o se genera en el primer arranque).
+    - Las cuentas adicionales se guardan en bloque-central/users.json con
+      contraseña PBKDF2-HMAC-SHA256 y rol (admin, moderator o viewer).
+    - Cada cuenta puede activar su propia verificación en dos pasos (TOTP).
     - Las sesiones viven en memoria (se cierran al reiniciar el add-on) y usan
       una cookie HttpOnly + SameSite=Strict.
     """
@@ -1020,24 +1142,56 @@ class AuthManager:
         self._lock = threading.RLock()
         self._sessions: dict[str, dict] = {}
         self._failures: dict[str, dict] = {}
-        self._salt = b""
-        self._password_hash = b""
-        self._iterations = AUTH_PBKDF2_ITERATIONS
+        self._accounts: dict[str, dict] = {}
+        self._totp_pending: dict[str, str] = {}
         self.generated_password = None
         self.source = "disabled"
-        self._totp_secret = None
-        self._totp_pending = None
         if not self.enabled:
             return
         configured = options.get("panel_password")
         configured = configured if isinstance(configured, str) else str(configured or "")
         if configured:
-            self._set_password(configured)
+            salt, digest, iterations = self._derive(configured)
             self.source = "config"
         else:
-            self._load_or_generate_password()
+            salt, digest, iterations = self._load_or_generate_password()
             self.source = "generated"
+        builtin = {
+            "username": self.username,
+            "key": self.username.casefold(),
+            "role": "admin",
+            "salt": salt,
+            "hash": digest,
+            "iterations": iterations,
+            "totp_secret": None,
+            "builtin": True,
+            "source": self.source,
+            "created_at": None,
+            "updated_at": None,
+        }
+        self._accounts[builtin["key"]] = builtin
         self._load_totp()
+        self._load_users()
+
+    # ------------------------------- roles/permisos -------------------------
+    def role_of(self, username) -> str | None:
+        if not self.enabled:
+            return "admin"
+        account = self._find_account(username)
+        return account["role"] if account else None
+
+    def permissions_of(self, username) -> frozenset[str]:
+        if not self.enabled:
+            return AUTH_ROLE_PERMISSIONS["admin"]
+        account = self._find_account(username)
+        if not account:
+            return frozenset()
+        return AUTH_ROLE_PERMISSIONS.get(account["role"], frozenset())
+
+    def has_permission(self, username, permission: str) -> bool:
+        if not permission or permission == "view":
+            return bool(username)
+        return permission in self.permissions_of(username)
 
     # ------------------------------- 2FA (TOTP) ----------------------------
     def _totp_path(self) -> str:
@@ -1048,29 +1202,38 @@ class AuthManager:
             with open(self._totp_path(), "r", encoding="utf-8") as handle:
                 data = json.load(handle)
             if isinstance(data, dict) and data.get("enabled") and isinstance(data.get("secret"), str) and len(data["secret"]) >= 16:
-                self._totp_secret = data["secret"]
+                account = self._find_account(self.username)
+                if account:
+                    account["totp_secret"] = data["secret"]
         except Exception:
-            self._totp_secret = None
+            pass
 
-    def _save_totp(self) -> None:
+    def _save_builtin_totp(self, secret: str | None) -> None:
         path = self._totp_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {"version": 1, "enabled": bool(secret), "secret": secret or "", "updatedAt": utc_now_iso()}
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            payload = {"version": 1, "enabled": bool(self._totp_secret), "secret": self._totp_secret or "", "updatedAt": utc_now_iso()}
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-            try:
-                os.chmod(tmp, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp, path)
-        except OSError as exc:
-            print(f"[bloque-central] Aviso guardando 2FA: {exc}", flush=True)
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+
+    def _save_totp_for(self, account: dict) -> None:
+        if account.get("builtin"):
+            self._save_builtin_totp(account.get("totp_secret"))
+        else:
+            self._save_users()
 
     @property
     def totp_enabled(self) -> bool:
-        return bool(self._totp_secret)
+        return self.is_totp_enabled()
+
+    def is_totp_enabled(self, username=None) -> bool:
+        account = self._find_account(username or self.username)
+        return bool(account and account.get("totp_secret"))
 
     @staticmethod
     def _new_totp_secret() -> str:
@@ -1098,49 +1261,82 @@ class AuthManager:
                 return True
         return False
 
-    def verify_totp(self, code, now: float | None = None) -> bool:
-        return self._verify_totp_with(self._totp_secret, code, now=now)
+    def verify_totp(self, code, username=None, now: float | None = None) -> bool:
+        account = self._find_account(username or self.username)
+        return self._verify_totp_with(account.get("totp_secret") if account else None, code, now=now)
 
-    def setup_totp(self) -> dict:
-        if self.totp_enabled:
+    def setup_totp(self, username=None) -> dict:
+        account = self._find_account(username or self.username)
+        if not account:
+            raise ValueError("Cuenta no encontrada.")
+        if account.get("totp_secret"):
             raise ValueError("La verificación en dos pasos ya está activada.")
         secret = self._new_totp_secret()
-        self._totp_pending = secret
-        label = quote(f"Bloque Central:{self.username}")
+        self._totp_pending[account["key"]] = secret
+        label = quote(f"Bloque Central:{account['username']}")
         uri = f"otpauth://totp/{label}?secret={secret}&issuer=Bloque%20Central&algorithm=SHA1&digits=6&period=30"
-        return {"secret": secret, "uri": uri, "issuer": "Bloque Central", "account": self.username}
+        return {"secret": secret, "uri": uri, "issuer": "Bloque Central", "account": account["username"]}
 
-    def enable_totp(self, code) -> bool:
-        if not self._totp_pending:
+    def enable_totp(self, code, username=None) -> bool:
+        account = self._find_account(username or self.username)
+        if not account:
+            raise ValueError("Cuenta no encontrada.")
+        if account.get("totp_secret"):
+            raise ValueError("La verificación en dos pasos ya está activada.")
+        pending = self._totp_pending.get(account["key"])
+        if not pending:
             raise ValueError("Primero genera un código QR/secreto nuevo.")
-        if not self._verify_totp_with(self._totp_pending, code):
+        if not self._verify_totp_with(pending, code):
             raise ValueError("Código de verificación incorrecto. Revisa la hora de tu dispositivo e inténtalo de nuevo.")
-        self._totp_secret = self._totp_pending
-        self._totp_pending = None
-        self._save_totp()
+        old_secret = account.get("totp_secret")
+        old_updated = account.get("updated_at")
+        account["totp_secret"] = pending
+        account["updated_at"] = utc_now_iso()
+        try:
+            self._save_totp_for(account)
+        except OSError as exc:
+            account["totp_secret"] = old_secret
+            account["updated_at"] = old_updated
+            raise ValueError(f"No se pudo guardar el 2FA: {exc}")
+        self._totp_pending.pop(account["key"], None)
         return True
 
-    def disable_totp(self, code) -> bool:
-        if not self.totp_enabled:
+    def disable_totp(self, code, username=None) -> bool:
+        account = self._find_account(username or self.username)
+        if not account:
+            raise ValueError("Cuenta no encontrada.")
+        if not account.get("totp_secret"):
             return True
-        if not self.verify_totp(code):
+        if not self._verify_totp_with(account.get("totp_secret"), code):
             raise ValueError("Código 2FA incorrecto.")
-        self._totp_secret = None
-        self._totp_pending = None
-        self._save_totp()
+        old_secret = account.get("totp_secret")
+        old_updated = account.get("updated_at")
+        account["totp_secret"] = None
+        account["updated_at"] = utc_now_iso()
+        try:
+            self._save_totp_for(account)
+        except OSError as exc:
+            account["totp_secret"] = old_secret
+            account["updated_at"] = old_updated
+            raise ValueError(f"No se pudo guardar el 2FA: {exc}")
+        self._totp_pending.pop(account["key"], None)
         return True
 
+    # ------------------------------- cuentas -------------------------------
     def _state_path(self) -> str:
         return os.path.join(self._data_dir, WORLDS_STATE_SUBDIR, AUTH_STATE_FILENAME)
 
-    def _set_password(self, password: str) -> None:
-        self._salt = os.urandom(16)
-        self._iterations = AUTH_PBKDF2_ITERATIONS
-        self._password_hash = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), self._salt, self._iterations
-        )
+    def _users_path(self) -> str:
+        return os.path.join(self._data_dir, WORLDS_STATE_SUBDIR, AUTH_USERS_FILENAME)
 
-    def _load_or_generate_password(self) -> None:
+    @staticmethod
+    def _derive(password: str, salt: bytes | None = None, iterations: int = AUTH_PBKDF2_ITERATIONS) -> tuple[bytes, bytes, int]:
+        salt = bytes(salt) if salt is not None else os.urandom(16)
+        iterations = int(iterations or AUTH_PBKDF2_ITERATIONS)
+        digest = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt, iterations)
+        return salt, digest, iterations
+
+    def _load_or_generate_password(self) -> tuple[bytes, bytes, int]:
         path = self._state_path()
         try:
             with open(path, "r", encoding="utf-8") as handle:
@@ -1150,10 +1346,7 @@ class AuthManager:
                 digest = bytes.fromhex(str(data.get("hash") or ""))
                 iterations = int(data.get("iterations") or 0)
                 if len(salt) >= 8 and len(digest) == 32 and 10000 <= iterations <= 5000000:
-                    self._salt = salt
-                    self._password_hash = digest
-                    self._iterations = iterations
-                    return
+                    return salt, digest, iterations
         except FileNotFoundError:
             pass
         except Exception as exc:
@@ -1161,15 +1354,15 @@ class AuthManager:
 
         groups = ["".join(secrets.choice(AUTH_GENERATED_ALPHABET) for _ in range(4)) for _ in range(3)]
         password = "-".join(groups)
-        self._set_password(password)
+        salt, digest, iterations = self._derive(password)
         self.generated_password = password
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             payload = {
                 "version": 1,
-                "salt": self._salt.hex(),
-                "hash": self._password_hash.hex(),
-                "iterations": self._iterations,
+                "salt": salt.hex(),
+                "hash": digest.hex(),
+                "iterations": iterations,
                 "generatedAt": utc_now_iso(),
             }
             tmp = path + ".tmp"
@@ -1187,32 +1380,309 @@ class AuthManager:
             f"Contraseña inicial generada: {password} — cámbiala en la configuración del add-on (panel_password).",
             flush=True,
         )
+        return salt, digest, iterations
 
-    def _fingerprint(self) -> str:
-        return hashlib.sha256(
-            self.username.encode("utf-8") + b"\0" + self._salt + b"\0" + self._password_hash
-        ).hexdigest()
+    def _load_users(self) -> None:
+        path = self._users_path()
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            print(f"[bloque-central] Aviso: no se pudo leer {path} ({exc}); se ignoran las cuentas locales.", flush=True)
+            return
+        items = data.get("users") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return
+        loaded = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            username = str(item.get("username") or "").strip()
+            if not username or username.casefold() in AUTH_RESERVED_USERNAMES:
+                continue
+            if not AUTH_USERNAME_RE.match(username):
+                continue
+            key = username.casefold()
+            if key in self._accounts:
+                print(f"[bloque-central] Aviso: la cuenta local '{username}' coincide con otra cuenta y se ignora.", flush=True)
+                continue
+            try:
+                salt = bytes.fromhex(str(item.get("salt") or ""))
+                digest = bytes.fromhex(str(item.get("hash") or ""))
+                iterations = int(item.get("iterations") or 0)
+            except Exception:
+                continue
+            if len(salt) < 8 or len(digest) != 32 or not (10000 <= iterations <= 5000000):
+                continue
+            role = str(item.get("role") or "viewer").strip().lower()
+            if role not in AUTH_ROLES:
+                role = "viewer"
+            secret = item.get("totpSecret")
+            if not (isinstance(secret, str) and len(secret) >= 16):
+                secret = None
+            self._accounts[key] = {
+                "username": username,
+                "key": key,
+                "role": role,
+                "salt": salt,
+                "hash": digest,
+                "iterations": iterations,
+                "totp_secret": secret,
+                "builtin": False,
+                "source": "local",
+                "created_at": item.get("createdAt"),
+                "updated_at": item.get("updatedAt"),
+            }
+            loaded += 1
+            if loaded >= AUTH_MAX_LOCAL_USERS:
+                break
+        if loaded:
+            print(f"[bloque-central] {loaded} cuenta(s) local(es) cargada(s) desde {path}.", flush=True)
 
-    def verify(self, username, password) -> bool:
+    def _save_users(self) -> None:
+        path = self._users_path()
+        items = []
+        for account in sorted(self._accounts.values(), key=lambda a: a["username"].casefold()):
+            if account.get("builtin"):
+                continue
+            items.append({
+                "username": account["username"],
+                "role": account["role"],
+                "salt": account["salt"].hex(),
+                "hash": account["hash"].hex(),
+                "iterations": int(account["iterations"]),
+                "totpSecret": account.get("totp_secret") or None,
+                "createdAt": account.get("created_at"),
+                "updatedAt": account.get("updated_at"),
+            })
+        payload = {"version": 1, "users": items}
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+
+    def _find_account(self, username) -> dict | None:
+        if not isinstance(username, str) or not username.strip():
+            return None
+        return self._accounts.get(username.strip().casefold())
+
+    def account_public(self, account: dict) -> dict:
+        role = account.get("role") or "viewer"
+        return {
+            "username": account["username"],
+            "role": role,
+            "roleLabel": AUTH_ROLE_LABELS.get(role, role),
+            "builtin": bool(account.get("builtin")),
+            "totpEnabled": bool(account.get("totp_secret")),
+            "passwordSource": account.get("source") or "local",
+            "createdAt": account.get("created_at"),
+            "updatedAt": account.get("updated_at"),
+        }
+
+    def get_user(self, username) -> dict | None:
+        with self._lock:
+            account = self._find_account(username)
+            return self.account_public(account) if account else None
+
+    def list_users(self) -> list[dict]:
+        with self._lock:
+            accounts = sorted(
+                self._accounts.values(),
+                key=lambda a: (0 if a.get("builtin") else 1, a["username"].casefold()),
+            )
+            return [self.account_public(acc) for acc in accounts]
+
+    def authenticate(self, username, password) -> dict | None:
         if not self.enabled:
-            return False
-        user_text = str(username or "")
-        user_ok = hmac.compare_digest(user_text.encode("utf-8"), self.username.encode("utf-8"))
+            return None
+        user_text = str(username or "").strip()
         if not isinstance(password, str):
             password = ""
-        derived = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), self._salt, self._iterations
-        )
-        pass_ok = hmac.compare_digest(derived, self._password_hash)
-        return bool(user_ok and pass_ok)
+        account = self._find_account(user_text)
+        # Deriva siempre para no filtrar por tiempo si el usuario existe o no.
+        salt = account["salt"] if account else b"\0" * 16
+        iterations = int(account["iterations"]) if account else AUTH_PBKDF2_ITERATIONS
+        derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+        if not account:
+            return None
+        if not hmac.compare_digest(derived, account["hash"]):
+            return None
+        return self.account_public(account)
 
+    def verify(self, username, password) -> bool:
+        return self.authenticate(username, password) is not None
+
+    @staticmethod
+    def _validate_username(raw) -> str:
+        username = str(raw or "").strip()
+        if not username:
+            raise ValueError("Escribe un nombre de usuario.")
+        if username.casefold() in AUTH_RESERVED_USERNAMES:
+            raise ValueError("Ese nombre de usuario está reservado por el sistema.")
+        if not AUTH_USERNAME_RE.match(username):
+            raise ValueError("Usuario inválido: de 2 a 32 caracteres, debe empezar por letra o número y solo puede usar letras, números, punto, guion o guion bajo.")
+        return username
+
+    @staticmethod
+    def _validate_password(raw) -> str:
+        password = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
+        if len(password) < AUTH_PASSWORD_MIN_LENGTH:
+            raise ValueError(f"La contraseña debe tener al menos {AUTH_PASSWORD_MIN_LENGTH} caracteres.")
+        if len(password) > AUTH_PASSWORD_MAX_LENGTH:
+            raise ValueError("La contraseña es demasiado larga.")
+        return password
+
+    def create_user(self, username, password, role) -> dict:
+        if not self.enabled:
+            raise ValueError("El inicio de sesión del panel está desactivado en la configuración del add-on.")
+        with self._lock:
+            username = self._validate_username(username)
+            key = username.casefold()
+            if key in self._accounts:
+                raise ValueError("Ya existe una cuenta con ese nombre de usuario.")
+            local_count = sum(1 for acc in self._accounts.values() if not acc.get("builtin"))
+            if local_count >= AUTH_MAX_LOCAL_USERS:
+                raise ValueError(f"Se alcanzó el máximo de {AUTH_MAX_LOCAL_USERS} cuentas locales.")
+            role_norm = str(role or "").strip().lower()
+            if role_norm not in AUTH_ROLES:
+                raise ValueError("Rol inválido. Usa admin, moderator o viewer.")
+            password = self._validate_password(password)
+            salt, digest, iterations = self._derive(password)
+            now = utc_now_iso()
+            account = {
+                "username": username,
+                "key": key,
+                "role": role_norm,
+                "salt": salt,
+                "hash": digest,
+                "iterations": iterations,
+                "totp_secret": None,
+                "builtin": False,
+                "source": "local",
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._accounts[key] = account
+            try:
+                self._save_users()
+            except OSError as exc:
+                self._accounts.pop(key, None)
+                raise ValueError(f"No se pudo guardar la cuenta: {exc}")
+            return self.account_public(account)
+
+    def update_user(self, username, role=None, password=None, keep_token=None) -> dict:
+        if not self.enabled:
+            raise ValueError("El inicio de sesión del panel está desactivado en la configuración del add-on.")
+        with self._lock:
+            account = self._find_account(str(username or "").strip())
+            if not account:
+                raise ValueError("La cuenta no existe.")
+            if account.get("builtin"):
+                raise ValueError("La cuenta principal se gestiona en la configuración del add-on (panel_username / panel_password).")
+            snapshot = dict(account)
+            role_given = role is not None and str(role).strip() != ""
+            password_given = password is not None and str(password) != ""
+            if not role_given and not password_given:
+                raise ValueError("No hay cambios que guardar.")
+            if role_given:
+                role_norm = str(role).strip().lower()
+                if role_norm not in AUTH_ROLES:
+                    raise ValueError("Rol inválido. Usa admin, moderator o viewer.")
+                account["role"] = role_norm
+            if password_given:
+                password = self._validate_password(password)
+                salt, digest, iterations = self._derive(password)
+                account["salt"] = salt
+                account["hash"] = digest
+                account["iterations"] = iterations
+            account["updated_at"] = utc_now_iso()
+            try:
+                self._save_users()
+            except OSError as exc:
+                account.clear()
+                account.update(snapshot)
+                raise ValueError(f"No se pudo guardar la cuenta: {exc}")
+            if password_given:
+                self.destroy_user_sessions(account["username"], keep_token=keep_token)
+            return self.account_public(account)
+
+    def delete_user(self, username, actor=None) -> bool:
+        if not self.enabled:
+            raise ValueError("El inicio de sesión del panel está desactivado en la configuración del add-on.")
+        with self._lock:
+            account = self._find_account(str(username or "").strip())
+            if not account:
+                raise ValueError("La cuenta no existe.")
+            if account.get("builtin"):
+                raise ValueError("La cuenta principal no se puede eliminar.")
+            if actor and str(actor).strip().casefold() == account["key"]:
+                raise ValueError("No puedes eliminar tu propia cuenta.")
+            key = account["key"]
+            self._accounts.pop(key, None)
+            try:
+                self._save_users()
+            except OSError as exc:
+                self._accounts[key] = account
+                raise ValueError(f"No se pudo guardar la cuenta: {exc}")
+            self._totp_pending.pop(key, None)
+            self.destroy_user_sessions(account["username"])
+            return True
+
+    def change_password(self, username, current_password, new_password, keep_token=None) -> bool:
+        if not self.enabled:
+            raise ValueError("El inicio de sesión del panel está desactivado en la configuración del add-on.")
+        with self._lock:
+            account = self._find_account(str(username or "").strip())
+            if not account:
+                raise ValueError("La cuenta no existe.")
+            if account.get("builtin"):
+                raise ValueError("La contraseña de la cuenta principal se cambia en la configuración del add-on (panel_password).")
+            if not isinstance(current_password, str):
+                current_password = ""
+            derived = hashlib.pbkdf2_hmac(
+                "sha256", current_password.encode("utf-8"), account["salt"], int(account["iterations"])
+            )
+            if not hmac.compare_digest(derived, account["hash"]):
+                raise ValueError("La contraseña actual no es correcta.")
+            password = self._validate_password(new_password)
+            salt, digest, iterations = self._derive(password)
+            snapshot = dict(account)
+            account["salt"] = salt
+            account["hash"] = digest
+            account["iterations"] = iterations
+            account["updated_at"] = utc_now_iso()
+            try:
+                self._save_users()
+            except OSError as exc:
+                account.clear()
+                account.update(snapshot)
+                raise ValueError(f"No se pudo guardar la contraseña: {exc}")
+            self.destroy_user_sessions(account["username"], keep_token=keep_token)
+            return True
+
+    # ------------------------------- sesiones ------------------------------
     def _cleanup_sessions(self, now: float) -> None:
-        expired = [token for token, entry in self._sessions.items() if entry["expires"] <= now or entry["fp"] != self._fingerprint()]
+        expired = [
+            token for token, entry in self._sessions.items()
+            if entry["expires"] <= now or not self._find_account(entry.get("user"))
+        ]
         for token in expired:
             self._sessions.pop(token, None)
 
-    def create_session(self, now: float | None = None) -> str:
+    def create_session(self, username=None, now: float | None = None) -> str:
+        if not self.enabled:
+            raise ValueError("El inicio de sesión del panel está desactivado.")
         now = time.time() if now is None else float(now)
+        account = self._find_account(username or self.username)
+        if not account:
+            raise ValueError("Cuenta no encontrada.")
         token = secrets.token_urlsafe(32)
         with self._lock:
             self._cleanup_sessions(now)
@@ -1220,31 +1690,47 @@ class AuthManager:
                 oldest = min(self._sessions, key=lambda key: self._sessions[key]["created"])
                 self._sessions.pop(oldest, None)
             self._sessions[token] = {
-                "user": self.username,
+                "user": account["username"],
                 "created": now,
                 "expires": now + AUTH_SESSION_TTL,
-                "fp": self._fingerprint(),
             }
         return token
 
-    def validate_session(self, token, now: float | None = None) -> bool:
+    def session_user(self, token, now: float | None = None) -> str | None:
         if not self.enabled or not token:
-            return False
+            return None
         now = time.time() if now is None else float(now)
         with self._lock:
             entry = self._sessions.get(str(token))
             if not entry:
-                return False
-            if entry["expires"] <= now or entry["fp"] != self._fingerprint():
+                return None
+            if entry["expires"] <= now:
                 self._sessions.pop(str(token), None)
-                return False
-            return True
+                return None
+            account = self._find_account(entry.get("user"))
+            if not account:
+                self._sessions.pop(str(token), None)
+                return None
+            return account["username"]
+
+    def validate_session(self, token, now: float | None = None) -> bool:
+        return self.session_user(token, now) is not None
 
     def destroy_session(self, token) -> None:
         if not token:
             return
         with self._lock:
             self._sessions.pop(str(token), None)
+
+    def destroy_user_sessions(self, username, keep_token=None) -> None:
+        key = str(username or "").strip().casefold()
+        with self._lock:
+            victims = [
+                token for token, entry in self._sessions.items()
+                if str(entry.get("user") or "").casefold() == key and token != keep_token
+            ]
+            for token in victims:
+                self._sessions.pop(token, None)
 
     def _failure_key(self, ip) -> str:
         return str(ip or "local")[:80]
@@ -1317,6 +1803,30 @@ def cookie_session_token(cookie_header: str | None) -> str | None:
         return None
     morsel = cookie.get(AUTH_SESSION_COOKIE)
     return morsel.value if morsel else None
+
+
+def filter_state_for_role(state: dict, permissions) -> dict:
+    """Quita del estado lo que el rol no debe ver (secretos, usuarios, auditoría).
+
+    El estado se compone nuevo en cada petición, así que se puede sanear in situ.
+    """
+    perms = set(permissions or ())
+    if not isinstance(state, dict):
+        return state
+    if "users.manage" not in perms:
+        state.pop("users", None)
+    if "audit.view" not in perms and isinstance(state.get("extras"), dict):
+        state["extras"].pop("audit", None)
+    if "system.manage" not in perms:
+        state.pop("configFiles", None)
+        extras = state.get("extras")
+        if isinstance(extras, dict):
+            integrations = extras.get("integrations")
+            if isinstance(integrations, dict):
+                for key in AUTH_INTEGRATION_SECRET_KEYS:
+                    if key in integrations:
+                        integrations[key] = ""
+    return state
 
 
 # ---------------------------------------------------------------------------
@@ -8729,9 +9239,25 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         if not auth or not auth.enabled:
             return (auth.username if auth else "local")
         token = self._cookie_token()
-        if auth.validate_session(token):
-            return auth.username
-        return None
+        return auth.session_user(token)
+
+    def _current_role(self) -> str | None:
+        auth = self.auth
+        if not auth or not auth.enabled:
+            return "admin"
+        user = self._authenticated_user()
+        if not user:
+            return None
+        return auth.role_of(user) or "viewer"
+
+    def _has_permission(self, permission: str | None) -> bool:
+        if not permission or permission == "view":
+            return True
+        auth = self.auth
+        user = self._authenticated_user()
+        if not auth or not auth.enabled:
+            return True
+        return bool(user and auth.has_permission(user, permission))
 
     def _require_auth(self) -> bool:
         if self._authenticated_user() is not None:
@@ -8741,6 +9267,62 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             {"ok": False, "error": "Inicio de sesión requerido.", "authRequired": True},
         )
         return False
+
+    def _require_permission(self, permission: str | None) -> bool:
+        if not self._require_auth():
+            return False
+        if self._has_permission(permission):
+            return True
+        role = self._current_role() or "viewer"
+        self._send_json(
+            403,
+            {
+                "ok": False,
+                "error": f"Tu rol ({AUTH_ROLE_LABELS.get(role, role)}) no permite realizar esta acción.",
+                "forbidden": True,
+                "requiredPermission": permission,
+            },
+        )
+        return False
+
+    def _client_state(self, user=None) -> dict:
+        auth = self.auth
+        state = self.bridge.get_state()
+        auth_enabled = bool(auth and auth.enabled)
+        if user is None:
+            user = self._authenticated_user()
+        if not auth_enabled:
+            if isinstance(state, dict):
+                state["session"] = {
+                    "user": (auth.username if auth else "local"),
+                    "role": "admin",
+                    "roleLabel": AUTH_ROLE_LABELS["admin"],
+                    "permissions": sorted(AUTH_ROLE_PERMISSIONS["admin"]),
+                    "authEnabled": False,
+                    "builtin": True,
+                    "passwordSource": "disabled",
+                    "totpEnabled": False,
+                }
+            return state
+        if not user or not isinstance(state, dict):
+            return state
+        role = auth.role_of(user) or "viewer"
+        perms = auth.permissions_of(user)
+        state = filter_state_for_role(state, perms)
+        account = auth.get_user(user) or {}
+        state["session"] = {
+            "user": user,
+            "role": role,
+            "roleLabel": AUTH_ROLE_LABELS.get(role, role),
+            "permissions": sorted(perms),
+            "authEnabled": True,
+            "builtin": bool(account.get("builtin")),
+            "passwordSource": account.get("passwordSource") or "local",
+            "totpEnabled": bool(account.get("totpEnabled")),
+        }
+        if "users.manage" in perms:
+            state["users"] = auth.list_users()
+        return state
 
     def _is_https_request(self) -> bool:
         proto = str(self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
@@ -8760,7 +9342,8 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
     def _health_payload(self) -> dict:
         auth = self.auth
         auth_enabled = bool(auth and auth.enabled)
-        authenticated = self._authenticated_user() is not None
+        user = self._authenticated_user()
+        authenticated = user is not None
         payload = {
             "ok": True,
             "app": "bloque-central",
@@ -8771,8 +9354,15 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             "authRequired": bool(auth_enabled and not authenticated),
         }
         if auth_enabled and authenticated:
-            payload["authUser"] = auth.username
-        if auth_enabled:
+            role = auth.role_of(user) or "viewer"
+            perms = auth.permissions_of(user)
+            payload["authUser"] = user
+            payload["authRole"] = role
+            payload["authRoleLabel"] = AUTH_ROLE_LABELS.get(role, role)
+            payload["authPermissions"] = sorted(perms)
+            payload["totpEnabled"] = bool(auth.is_totp_enabled(user))
+        elif auth_enabled:
+            # Para la pantalla de login: indica si la cuenta principal usa 2FA.
             payload["totpEnabled"] = bool(auth and auth.totp_enabled)
         return payload
 
@@ -8822,7 +9412,8 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         password = payload.get("password")
         if not isinstance(password, str):
             password = ""
-        if not auth.verify(username, password):
+        account = auth.authenticate(username, password)
+        if not account:
             auth.record_failure(ip)
             if self.bridge.extras is not None:
                 self.bridge.extras.audit(ip, "auth.login.failed", f"usuario={username[:32]}")
@@ -8831,27 +9422,34 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": "Usuario o contraseña incorrectos.", "authRequired": True, "totpEnabled": bool(auth.totp_enabled)},
             )
             return
-        if auth.totp_enabled and not auth.verify_totp(payload.get("totp")):
+        account_name = account["username"]
+        if auth.is_totp_enabled(account_name) and not auth.verify_totp(payload.get("totp"), username=account_name):
             auth.record_failure(ip)
             if self.bridge.extras is not None:
-                self.bridge.extras.audit(ip, "auth.login.totp_failed", f"usuario={username[:32]}")
+                self.bridge.extras.audit(ip, "auth.login.totp_failed", f"usuario={account_name[:32]}")
             self._send_json(
                 401,
                 {"ok": False, "error": "Código de verificación en dos pasos incorrecto o faltante.", "authRequired": True, "totpRequired": True, "totpEnabled": True},
             )
             return
         auth.record_success(ip)
-        token = auth.create_session()
+        token = auth.create_session(account_name)
         if self.bridge.extras is not None:
-            self.bridge.extras.audit(auth.username, "auth.login", f"ip={ip}")
+            self.bridge.extras.audit(account_name, "auth.login", f"ip={ip} rol={account['role']}")
         headers = [("Set-Cookie", auth.cookie_header(token, secure=self._is_https_request()))]
+        role = account["role"]
+        perms = auth.permissions_of(account_name)
         self._send_json(
             200,
             {
                 "ok": True,
-                "user": auth.username,
+                "user": account_name,
+                "role": role,
+                "roleLabel": AUTH_ROLE_LABELS.get(role, role),
+                "permissions": sorted(perms),
                 "authEnabled": True,
-                "state": self.bridge.get_state(),
+                "totpEnabled": bool(account.get("totpEnabled")),
+                "state": self._client_state(user=account_name),
             },
             headers,
         )
@@ -8863,26 +9461,105 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self._read_json_body()
-            user = self._authenticated_user() or "panel"
+            user = self._authenticated_user()
+            if not user:
+                self._send_json(401, {"ok": False, "error": "Inicio de sesión requerido.", "authRequired": True})
+                return
             if path == "/api/auth/totp/setup":
-                setup = auth.setup_totp()
+                setup = auth.setup_totp(user)
                 if self.bridge.extras is not None:
                     self.bridge.extras.audit(user, "auth.totp.setup", "Secreto 2FA generado")
                 self._send_json(200, {"ok": True, "result": setup})
                 return
             if path == "/api/auth/totp/enable":
-                auth.enable_totp(payload.get("code"))
+                auth.enable_totp(payload.get("code"), username=user)
                 if self.bridge.extras is not None:
                     self.bridge.extras.audit(user, "auth.totp.enable", "2FA activado")
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                self._send_json(200, {"ok": True, "state": self._client_state()})
                 return
             if path == "/api/auth/totp/disable":
-                auth.disable_totp(payload.get("code"))
+                auth.disable_totp(payload.get("code"), username=user)
                 if self.bridge.extras is not None:
                     self.bridge.extras.audit(user, "auth.totp.disable", "2FA desactivado")
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                self._send_json(200, {"ok": True, "state": self._client_state()})
                 return
             self._send_json(404, {"ok": False, "error": "No encontrado."})
+        except ActionError as exc:
+            self._send_json(exc.status, {"ok": False, "error": str(exc)})
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:  # pragma: no cover - defensivo
+            self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+
+    def _handle_password_change(self) -> None:
+        auth = self.auth
+        if not auth or not auth.enabled:
+            self._send_json(400, {"ok": False, "error": "El inicio de sesión está desactivado en este add-on."})
+            return
+        try:
+            payload = self._read_json_body()
+            user = self._authenticated_user()
+            if not user:
+                self._send_json(401, {"ok": False, "error": "Inicio de sesión requerido.", "authRequired": True})
+                return
+            current = payload.get("currentPassword")
+            if not isinstance(current, str):
+                current = ""
+            auth.change_password(user, current, payload.get("newPassword"), keep_token=self._cookie_token())
+            if self.bridge.extras is not None:
+                self.bridge.extras.audit(user, "auth.password.change", "Contraseña actualizada")
+            self._send_json(200, {"ok": True, "state": self._client_state(user=user)})
+        except ActionError as exc:
+            self._send_json(exc.status, {"ok": False, "error": str(exc)})
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:  # pragma: no cover - defensivo
+            self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+
+    def _handle_users_get(self) -> None:
+        auth = self.auth
+        if not auth or not auth.enabled:
+            self._send_json(400, {"ok": False, "error": "El inicio de sesión está desactivado en este add-on."})
+            return
+        roles = [
+            {"id": role, "label": AUTH_ROLE_LABELS[role], "description": AUTH_ROLE_DESCRIPTIONS[role]}
+            for role in AUTH_ROLES
+        ]
+        self._send_json(200, {"ok": True, "users": auth.list_users(), "roles": roles})
+
+    def _handle_users_post(self, path: str) -> None:
+        auth = self.auth
+        if not auth or not auth.enabled:
+            self._send_json(400, {"ok": False, "error": "El inicio de sesión está desactivado en este add-on."})
+            return
+        try:
+            payload = self._read_json_body()
+            actor = self._authenticated_user() or "panel"
+            result_user = None
+            if path == "/api/users/create":
+                result_user = auth.create_user(payload.get("username"), payload.get("password"), payload.get("role"))
+                if self.bridge.extras is not None:
+                    self.bridge.extras.audit(actor, "users.create", f"{result_user['username']} rol={result_user['role']}")
+            elif path == "/api/users/update":
+                username = str(payload.get("username") or "").strip()
+                role = payload.get("role") if "role" in payload else None
+                password = payload.get("password") if payload.get("password") not in (None, "") else None
+                keep_token = self._cookie_token() if username.casefold() == actor.casefold() else None
+                result_user = auth.update_user(username, role=role, password=password, keep_token=keep_token)
+                detail = f"{result_user['username']} rol={result_user['role']}"
+                if password is not None:
+                    detail += " (contraseña restablecida)"
+                if self.bridge.extras is not None:
+                    self.bridge.extras.audit(actor, "users.update", detail)
+            elif path == "/api/users/delete":
+                username = str(payload.get("username") or "").strip()
+                auth.delete_user(username, actor=actor)
+                if self.bridge.extras is not None:
+                    self.bridge.extras.audit(actor, "users.delete", username[:64])
+            else:
+                self._send_json(404, {"ok": False, "error": "No encontrado."})
+                return
+            self._send_json(200, {"ok": True, "user": result_user, "state": self._client_state()})
         except ActionError as exc:
             self._send_json(exc.status, {"ok": False, "error": str(exc)})
         except ValueError as exc:
@@ -8922,10 +9599,15 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             try:
-                state = self.bridge.get_state()
-                self._send_json(200, {"ok": True, "state": state, "version": APP_VERSION})
+                state = self._client_state()
+                self._send_json(200, {"ok": True, "state": state, "version": APP_VERSION, "session": state.get("session")})
             except Exception as exc:  # pragma: no cover - defensivo
                 self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+        if path == "/api/users":
+            if not self._require_permission("users.manage"):
+                return
+            self._handle_users_get()
             return
         if path == "/api/server-icon":
             if not self._require_auth():
@@ -8945,7 +9627,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_text_download("bloque-central-consola.txt", text)
             return
         if path == "/api/backups/download":
-            if not self._require_auth():
+            if not self._require_permission("system.manage"):
                 return
             query = urllib.parse.parse_qs(urlparse(self.path).query)
             name = str((query.get("name") or [""])[0]).strip()
@@ -9015,8 +9697,21 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             self._handle_totp_request(path)
             return
 
+        if path == "/api/auth/password":
+            self._handle_password_change()
+            return
+
+        if path.startswith("/api/users/"):
+            if not self._require_permission("users.manage"):
+                return
+            self._handle_users_post(path)
+            return
+
         if path.startswith("/api/extras/"):
             action = path[len("/api/extras/"):].strip().lower()
+            required = EXTRAS_ACTION_PERMISSIONS.get(action, "system.manage")
+            if not self._require_permission(required):
+                return
             try:
                 extras = self.bridge.extras
                 if extras is None:
@@ -9025,11 +9720,15 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 payload = self._read_json_body(max_bytes=max_bytes)
                 payload["_user"] = self._authenticated_user() or "panel"
                 result = extras.handle_action(action, payload)
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state(), "result": result})
+                self._send_json(200, {"ok": True, "state": self._client_state(), "result": result})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo
                 self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
+        route_permission = POST_ROUTE_PERMISSIONS.get(path)
+        if route_permission and not self._require_permission(route_permission):
             return
 
         if self.bridge.extras is not None and not path.startswith("/api/auth/"):
@@ -9042,7 +9741,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 self._read_json_body()
                 self.bridge.start_restart()
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                self._send_json(200, {"ok": True, "state": self._client_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo
@@ -9053,7 +9752,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 self._read_json_body()
                 self.bridge.restart_playit_agent()
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                self._send_json(200, {"ok": True, "state": self._client_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo
@@ -9069,7 +9768,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     bool(payload.get("removeIcon")),
                     payload.get("quietRconChat") if isinstance(payload.get("quietRconChat"), bool) else None,
                 )
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                self._send_json(200, {"ok": True, "state": self._client_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo
@@ -9080,7 +9779,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 payload = self._read_json_body()
                 self.bridge.start_world_create(payload.get("name"))
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                self._send_json(200, {"ok": True, "state": self._client_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo
@@ -9091,7 +9790,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 payload = self._read_json_body()
                 self.bridge.start_world_switch(payload.get("id"))
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                self._send_json(200, {"ok": True, "state": self._client_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo
@@ -9102,7 +9801,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 payload = self._read_json_body()
                 self.bridge.start_world_delete(payload.get("id"), payload.get("confirmName"))
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state()})
+                self._send_json(200, {"ok": True, "state": self._client_state()})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo
@@ -9184,7 +9883,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     max_bytes = 65536
                 payload = self._read_json_body(max_bytes=max_bytes)
                 result = (instance_routes.get(path) or soft_routes[path])(payload)
-                self._send_json(200, {"ok": True, "state": self.bridge.get_state(), "result": result})
+                self._send_json(200, {"ok": True, "state": self._client_state(), "result": result})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo
@@ -9195,10 +9894,20 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             try:
                 payload = self._read_json_body()
                 action_type = str(payload.get("type") or "").strip().lower()
+                required = ACTION_PERMISSIONS.get(action_type)
+                if required is None:
+                    raise ActionError("Acción no reconocida.", 400)
+                if not self._require_permission(required):
+                    return
+                if self.bridge.extras is not None:
+                    try:
+                        self.bridge.extras.audit(self._authenticated_user() or "panel", f"action.{action_type}", "")
+                    except Exception:
+                        pass
                 result = self._dispatch_action(action_type, payload)
                 self._send_json(
                     200,
-                    {"ok": True, "state": self.bridge.get_state(), "result": result},
+                    {"ok": True, "state": self._client_state(), "result": result},
                 )
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})

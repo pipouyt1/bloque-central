@@ -215,9 +215,20 @@
     modal: null,
     authEnabled: false,
     authUser: '',
+    authRole: '',
+    authRoleLabel: '',
+    authPermissions: [],
+    authBuiltin: false,
+    authPasswordSource: 'disabled',
     totpEnabled: false,
     lastErrorId: null,
     swapAlertActive: false,
+  };
+
+  const ROLE_LABELS = {
+    admin: 'Administrador',
+    moderator: 'Moderador',
+    viewer: 'Solo lectura',
   };
 
   let modalSeq = 0;
@@ -232,6 +243,75 @@
      ------------------------------------------------------------------------ */
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  /* ------------------------------------------------------------------------
+     Roles y permisos (espejo de los permisos del backend)
+     ------------------------------------------------------------------------ */
+  function can(permission) {
+    if (!permission || permission === 'view') return true;
+    if (!ui.authEnabled) return true;
+    return Array.isArray(ui.authPermissions) && ui.authPermissions.includes(permission);
+  }
+
+  function permissionDeniedToast() {
+    showToast('Tu rol no permite realizar esta acción.', 'error');
+  }
+
+  function applySessionFromState(state) {
+    if (!state || typeof state !== 'object') return;
+    const s = state.session;
+    if (s && typeof s === 'object') {
+      ui.authEnabled = Boolean(s.authEnabled);
+      ui.authUser = s.user || ui.authUser || '';
+      ui.authRole = s.role || '';
+      ui.authRoleLabel = s.roleLabel || ROLE_LABELS[s.role] || '';
+      ui.authPermissions = Array.isArray(s.permissions) ? s.permissions.slice() : [];
+      ui.authBuiltin = Boolean(s.builtin);
+      ui.authPasswordSource = s.passwordSource || 'disabled';
+      if (typeof s.totpEnabled === 'boolean') {
+        ui.totpEnabled = s.totpEnabled;
+        if (api) api.totpEnabled = s.totpEnabled;
+      }
+    }
+  }
+
+  const ACTION_PERMS = {
+    'restart-playit': 'server.control', 'restart': 'server.control', 'dismiss-last-error': 'server.control',
+    'swap-activate': 'server.control', 'swap-deactivate': 'server.control', 'swap-delete': 'server.control',
+    'set-time': 'server.control', 'set-diff': 'server.control', 'set-weather': 'server.control',
+    'save-world': 'server.control', 'soft-shutdown': 'server.control', 'soft-return': 'server.control',
+    'repair-gateway': 'server.control', 'edit-maintenance': 'server.control',
+    'open-create-world': 'server.control', 'open-create-instance': 'server.control',
+    'instance-start': 'server.control', 'instance-stop': 'server.control', 'instance-edit-memory': 'server.control',
+    'instance-sync': 'server.control', 'instance-toggle-protect': 'server.control', 'instance-delete': 'server.control',
+    'dismiss-watchdog': 'server.control', 'switch-world': 'server.control', 'delete-world': 'server.control',
+    'edit-server-profile': 'server.control', 'server-start': 'server.control', 'server-stop': 'server.control',
+    'vacation-enable': 'server.control', 'vacation-disable': 'server.control', 'vacation-exit-start': 'server.control',
+    'alert-dismiss': 'server.control',
+    'toggle-op': 'players.manage', 'remove-op': 'players.manage', 'whitelist-toggle': 'players.manage',
+    'remove-whitelist': 'players.manage', 'open-announce': 'players.manage', 'open-bossbar-announce': 'players.manage',
+    'player-msg': 'players.manage', 'player-moderate': 'players.manage', 'player-pardon': 'players.manage',
+    'cmd-chip': 'players.manage',
+    'datapack-delete': 'content.manage', 'playtime-reset': 'content.manage', 'backup-now': 'content.manage',
+    'backup-delete': 'content.manage', 'scheduler-toggle': 'content.manage', 'scheduler-run': 'content.manage',
+    'scheduler-delete': 'content.manage', 'tool-pregen-start': 'content.manage', 'tool-pregen-status': 'content.manage',
+    'tool-pregen-pause': 'content.manage', 'tool-pregen-cancel': 'content.manage', 'tool-lag-health': 'content.manage',
+    'tool-lag-start': 'content.manage', 'tool-lag-stop': 'content.manage', 'tool-cleanup-items': 'content.manage',
+    'tool-save-all': 'content.manage', 'addon-refresh-health': 'content.manage', 'addon-check-updates': 'content.manage',
+    'server-update-check': 'content.manage', 'map-refresh': 'content.manage',
+    'backup-restore': 'system.manage', 'addon-toggle': 'system.manage', 'addon-delete': 'system.manage',
+    'addon-update': 'system.manage', 'server-update-apply': 'system.manage', 'profile-apply': 'system.manage',
+    'profile-delete': 'system.manage', 'config-load': 'system.manage', 'config-save': 'system.manage',
+    'chat-token-regen': 'system.manage',
+    'user-create': 'users.manage', 'user-edit': 'users.manage', 'user-delete': 'users.manage',
+  };
+
+  const FORM_PERMS = {
+    'op-form': 'players.manage', 'wl-form': 'players.manage', 'console-form': 'players.manage',
+    'primary-memory-form': 'server.control', 'swap-create-form': 'server.control',
+    'profile-save-form': 'system.manage', 'scheduler-add-form': 'content.manage',
+    'integrations-form': 'system.manage', 'user-form': 'users.manage',
+  };
 
   /* ------------------------------------------------------------------------
      Tema claro / oscuro
@@ -3120,6 +3200,7 @@
     const op = backups.op;
     const restoreOp = backups.restoreOp;
     const profileOp = e.profileOp;
+    const canSystem = can('system.manage');
     const autoShutdownAllowed = !(e.integrations && e.integrations.allowAutoShutdown === false);
     const opBanner = (obj, label) => {
       if (!obj) return '';
@@ -3136,8 +3217,8 @@
               <small>${escapeHtml(formatLogTime(b.createdAt) || b.createdAt || '')} · ${escapeHtml(formatBytes(b.sizeBytes))} · ${escapeHtml(b.label || 'manual')}</small>
             </div>
             <div class="data-actions">
-              <a class="btn btn-ghost btn-sm" href="api/backups/download?name=${encodeURIComponent(b.name)}" download>${icon('save')} Descargar</a>
-              <button type="button" class="btn btn-warn btn-sm" data-action="backup-restore" data-name="${escapeHtml(b.name)}" ${op && op.active ? 'disabled' : ''}>${icon('rotate')} Restaurar</button>
+              ${canSystem ? `<a class="btn btn-ghost btn-sm" href="api/backups/download?name=${encodeURIComponent(b.name)}" download>${icon('save')} Descargar</a>
+              <button type="button" class="btn btn-warn btn-sm" data-action="backup-restore" data-name="${escapeHtml(b.name)}" ${op && op.active ? 'disabled' : ''}>${icon('rotate')} Restaurar</button>` : ''}
               <button type="button" class="btn btn-ghost btn-sm" data-action="backup-delete" data-name="${escapeHtml(b.name)}">${icon('trash')} Borrar</button>
             </div>
           </div>`).join('')
@@ -3194,7 +3275,7 @@
           <p class="section-hint">${icon('info')} El backup incluye mundos activos y guardados, configuración, mods, plugins, datapacks y resource pack. Restaurar detiene el servidor, crea una copia previa automática y lo vuelve a iniciar.</p>
         </section>
 
-        <section class="card">
+        <section class="card ${canSystem ? '' : 'perm-hidden'}">
           <div class="card-head">
             <div>
               <h3 class="section-title">${icon('layers')} Perfiles de configuración</h3>
@@ -3303,6 +3384,7 @@
     const mapState = e.map || { players: [] };
     const configFiles = e.configFiles || [];
     const configDraft = ui.drafts['config-editor'] || '';
+    const canSystem = can('system.manage');
     const samples = stats.samples || [];
     const alertRows = alerts.length
       ? alerts.map((a) => `<div class="alert-row tone-${a.level === 'error' ? 'red' : 'amber'}">${icon('alert')}<div><strong>${escapeHtml(a.title || a.id)}</strong><span>${escapeHtml(a.message || '')}</span></div><button type="button" class="icon-btn subtle" data-action="alert-dismiss" data-id="${escapeHtml(a.id)}" title="Descartar">${icon('x')}</button></div>`).join('')
@@ -3321,11 +3403,11 @@
                   <strong>${escapeHtml(item.name)} ${item.enabled ? '<span class="mini-pill tone-green"><span class="badge-dot"></span> activo</span>' : '<span class="mini-pill">desactivado</span>'} ${update ? `<span class="mini-pill tone-amber">actualización ${escapeHtml(update.latestVersion)}${update.source ? ` · ${escapeHtml(update.source)}` : ''}</span>` : ''} ${missing.length ? `<span class="mini-pill tone-red">faltan: ${escapeHtml(missing.join(', '))}</span>` : ''}</strong>
                   <small>${meta.version ? `v${escapeHtml(String(meta.version))} · ` : ''}${escapeHtml(formatBytes(item.sizeBytes))} · ${escapeHtml(formatLogTime(item.modifiedAt) || '')}</small>
                 </div>
-                <div class="data-actions">
+                ${canSystem ? `<div class="data-actions">
                   ${update ? `<button type="button" class="btn btn-gold btn-sm" data-action="addon-update" data-kind="${kind}" data-name="${escapeHtml(item.name)}">${icon('upload')} Actualizar a ${escapeHtml(update.latestVersion)}</button>` : ''}
                   <button type="button" class="btn btn-ghost btn-sm" data-action="addon-toggle" data-kind="${kind}" data-name="${escapeHtml(item.name)}">${icon(item.enabled ? 'clock' : 'zap')} ${item.enabled ? 'Desactivar' : 'Activar'}</button>
                   <button type="button" class="btn btn-ghost btn-sm" data-action="addon-delete" data-kind="${kind}" data-name="${escapeHtml(item.name)}">${icon('trash')}</button>
-                </div>
+                </div>` : ''}
               </div>`;
           }).join('')
         : `<div class="empty-inline">${icon('hard-drive')}<span>No hay ${label.toLowerCase()} instalados.</span></div>`;
@@ -3333,7 +3415,7 @@
         <div class="addon-col">
           <div class="addon-head">
             <h4>${escapeHtml(label)} <span class="count-pill">${list.length}</span></h4>
-            <label class="btn btn-ghost btn-sm upload-btn">${icon('upload')} Subir .jar<input type="file" accept=".jar" data-addon-upload="${kind}" hidden /></label>
+            ${canSystem ? `<label class="btn btn-ghost btn-sm upload-btn">${icon('upload')} Subir .jar<input type="file" accept=".jar" data-addon-upload="${kind}" hidden /></label>` : ''}
           </div>
           <div class="data-list">${rows}</div>
         </div>`;
@@ -3351,7 +3433,7 @@
 
     const updateOp = serverUpdate.op;
     const serverUpdateBlock = serverUpdate.available
-      ? `<div class="op-banner is-ok">${icon('upload')} <span>Hay una actualización disponible: <strong>${escapeHtml(serverUpdate.latestVersion || '')}</strong>${serverUpdate.latestBuild ? ` (build ${escapeHtml(String(serverUpdate.latestBuild))})` : ''}. Se creará un backup antes de recrear el contenedor.</span><button type="button" class="btn btn-gold btn-sm" data-action="server-update-apply">${icon('upload')} Actualizar servidor</button></div>`
+      ? `<div class="op-banner is-ok">${icon('upload')} <span>Hay una actualización disponible: <strong>${escapeHtml(serverUpdate.latestVersion || '')}</strong>${serverUpdate.latestBuild ? ` (build ${escapeHtml(String(serverUpdate.latestBuild))})` : ''}. Se creará un backup antes de recrear el contenedor.</span>${canSystem ? `<button type="button" class="btn btn-gold btn-sm" data-action="server-update-apply">${icon('upload')} Actualizar servidor</button>` : ''}</div>`
       : '';
     const lastOut = tools.lastOutput;
     const lastOutBlock = lastOut
@@ -3479,7 +3561,7 @@
           </section>
         </div>
 
-        <section class="card">
+        <section class="card ${canSystem ? '' : 'perm-hidden'}">
           <div class="card-head">
             <div>
               <h3 class="section-title">${icon('pencil')} Explorador y editor de archivos</h3>
@@ -3507,13 +3589,58 @@
     const audit = e.audit || [];
     const totpEnabled = Boolean((api && api.totpEnabled) || ui.totpEnabled);
     const bridgeUrl = `${window.location.origin}${window.location.pathname.replace(/\/[^/]*$/, '/')}api/bridge/chat`;
+    const canSystem = can('system.manage');
+    const canUsers = can('users.manage');
+    const canAudit = can('audit.view');
+    const canControl = can('server.control');
+    const users = Array.isArray(s.users) ? s.users : [];
     const auditRows = audit.length
       ? audit.map((a) => `<div class="data-row"><div class="data-main"><strong>${escapeHtml(a.action || '')}</strong><small>${escapeHtml(a.detail || '')}</small></div><div class="data-meta"><span>${escapeHtml(a.user || '')}</span><small>${escapeHtml(formatLogTime(a.ts) || '')}</small></div></div>`).join('')
       : `<div class="empty-inline">${icon('shield')}<span>Sin actividad registrada todavía.</span></div>`;
 
+    const userRows = users.length
+      ? users.map((u) => {
+          const isSelf = String(u.username || '').toLowerCase() === String(ui.authUser || '').toLowerCase();
+          const roleTone = u.role === 'admin' ? 'purple' : u.role === 'moderator' ? 'blue' : 'neutral';
+          const sourceLabel = u.builtin
+            ? (u.passwordSource === 'config' ? 'Cuenta principal · contraseña definida en panel_password' : 'Cuenta principal · contraseña inicial generada en el Registro')
+            : 'Cuenta local';
+          return `
+            <div class="data-row">
+              <div class="data-main">
+                <strong>${escapeHtml(u.username)} ${isSelf ? '<span class="mini-pill tone-green">Tú</span>' : ''} <span class="mini-pill tone-${roleTone}">${escapeHtml(u.roleLabel || ROLE_LABELS[u.role] || u.role)}</span> ${u.builtin ? '<span class="mini-pill tone-gold">Integrada</span>' : ''} ${u.totpEnabled ? '<span class="mini-pill tone-green">2FA</span>' : ''}</strong>
+                <small>${escapeHtml(sourceLabel)}</small>
+              </div>
+              <div class="data-actions">
+                ${u.builtin ? '' : `<button type="button" class="btn btn-ghost btn-sm" data-action="user-edit" data-username="${escapeHtml(u.username)}">${icon('pencil')} Editar</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-action="user-delete" data-username="${escapeHtml(u.username)}" ${isSelf ? 'disabled title="No puedes eliminar tu propia cuenta"' : ''}>${icon('trash')} Eliminar</button>`}
+              </div>
+            </div>`;
+        }).join('')
+      : `<div class="empty-inline">${icon('users')}<span>Cargando cuentas…</span></div>`;
+
+    const usersCard = (canUsers && ui.authEnabled) ? `
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('users')} Usuarios y roles</h3>
+              <p class="section-sub">Cuentas locales del panel (se guardan en <code>bloque-central/users.json</code>). La cuenta principal se define en la configuración del add-on.</p>
+            </div>
+            <div class="card-head-actions">
+              <button type="button" class="btn btn-primary btn-sm" data-action="user-create">${icon('user-plus')} Nuevo usuario</button>
+            </div>
+          </div>
+          <div class="data-list users-list">${userRows}</div>
+          <div class="role-legend">
+            <div><strong>Administrador</strong><span>Control total: servidor, jugadores, contenido, sistema, integraciones, archivos de configuración y usuarios.</span></div>
+            <div><strong>Moderador</strong><span>Control del servidor, jugadores, mundos, instancias, backups, tareas, plugins/mods y herramientas. Sin integraciones, archivos de configuración, actualizaciones del servidor ni usuarios.</span></div>
+            <div><strong>Solo lectura</strong><span>Puede ver el panel, la consola y las métricas, pero no ejecutar acciones.</span></div>
+          </div>
+        </section>` : '';
+
     return `
       <div class="stack">
-        <section class="card">
+        <section class="card ${canSystem ? '' : 'perm-hidden'}">
           <div class="card-head">
             <div>
               <h3 class="section-title">${icon('wifi')} Integraciones y notificaciones</h3>
@@ -3576,7 +3703,7 @@
         </section>
 
         <div class="two-col">
-          <section class="card">
+          <section class="card ${canControl ? '' : 'perm-hidden'}">
             <div class="card-head">
               <div>
                 <h3 class="section-title">${icon('moon')} Modo vacaciones</h3>
@@ -3597,7 +3724,7 @@
             </div>
           </section>
 
-          <section class="card">
+          <section class="card ${canSystem ? '' : 'perm-hidden'}">
             <div class="card-head">
               <div>
                 <h3 class="section-title">${icon('send')} Puente de chat entrante</h3>
@@ -3641,10 +3768,24 @@
                   <button type="button" class="btn btn-primary" data-action="totp-setup">${icon('key')} Activar verificación en dos pasos</button>
                 </div>
                 <p class="section-hint">${icon('info')} Se te mostrará un secreto y una URL <code>otpauth://</code> para añadir a Google Authenticator, Aegis, Authy o similar. Al iniciar sesión se pedirá el código de 6 dígitos.</p>`) : `<p class="section-hint">${icon('info')} El inicio de sesión del panel está desactivado en la configuración del add-on.</p>`}
+            ${ui.authEnabled ? (ui.authBuiltin
+              ? `<p class="section-hint">${icon('info')} La contraseña de la cuenta principal se cambia en <strong>Configuración → panel_password</strong> del add-on.</p>`
+              : `<form class="inline-form" data-form="password-form" autocomplete="off">
+                  <label class="form-label" for="pwd-current">Cambiar mi contraseña</label>
+                  <div class="form-grid">
+                    <label class="field"><span>Contraseña actual</span><input class="input" id="pwd-current" type="password" autocomplete="current-password" /></label>
+                    <label class="field"><span>Nueva contraseña (mín. 8 caracteres)</span><input class="input" id="pwd-new" type="password" autocomplete="new-password" /></label>
+                    <label class="field"><span>Repite la nueva contraseña</span><input class="input" id="pwd-confirm" type="password" autocomplete="new-password" /></label>
+                  </div>
+                  <p class="form-error" id="pwd-error" role="alert" hidden></p>
+                  <div class="tool-actions"><button class="btn btn-primary btn-sm" type="submit">${icon('key')} Actualizar contraseña</button></div>
+                </form>`) : ''}
           </section>
         </div>
 
-        <section class="card">
+        ${usersCard}
+
+        <section class="card ${canAudit ? '' : 'perm-hidden'}">
           <div class="card-head">
             <div>
               <h3 class="section-title">${icon('eye')} Registro de auditoría</h3>
@@ -3704,6 +3845,14 @@
       </div>`;
   }
 
+  function renderRoleBanner() {
+    if (!ui.authEnabled) return '';
+    if (ui.authRole === 'viewer') {
+      return `<div class="op-banner">${icon('lock')} <span><strong>Modo solo lectura:</strong> tu cuenta «${escapeHtml(ui.authUser)}» puede ver el panel, pero no ejecutar acciones ni cambiar la configuración. Pide a un administrador que te asigne otro rol si lo necesitas.</span></div>`;
+    }
+    return '';
+  }
+
   function updateChrome(s) {
     const softActive = Boolean(s.soft && s.soft.active);
     const st = (softActive && s.server.state !== 'online')
@@ -3742,7 +3891,7 @@
     }
 
     const bannerRoot = $('#ram-banner-root');
-    if (bannerRoot) bannerRoot.innerHTML = renderVacationBanner(s) + renderSoftBanner(s) + renderRamBanner(s) + renderSwapBanner(s);
+    if (bannerRoot) bannerRoot.innerHTML = renderRoleBanner() + renderVacationBanner(s) + renderSoftBanner(s) + renderRamBanner(s) + renderSwapBanner(s);
     const swapInUse = Boolean(s.swap && s.swap.alert && s.swap.alert.active);
     if (swapInUse && !ui.swapAlertActive) {
       showToast(`Swap en uso: el rendimiento puede bajar (${formatGb(s.swap.alert.usedGb)} de ${formatGb(s.swap.alert.totalGb)}).`, 'error');
@@ -3769,6 +3918,24 @@
       if (showLogout) logoutBtn.title = ui.authUser ? `Cerrar sesión (${ui.authUser})` : 'Cerrar sesión';
     }
 
+    const userChip = $('#user-chip');
+    if (userChip) {
+      const showChip = Boolean(ui.authEnabled) && !demo && Boolean(ui.authUser);
+      userChip.hidden = !showChip;
+      if (showChip) {
+        const roleLabel = ui.authRoleLabel || ROLE_LABELS[ui.authRole] || ui.authRole || '';
+        const nameEl = $('#user-name');
+        if (nameEl) nameEl.textContent = ui.authUser;
+        const roleEl = $('#user-role');
+        if (roleEl) {
+          roleEl.textContent = roleLabel;
+          const tone = ui.authRole === 'admin' ? 'purple' : ui.authRole === 'moderator' ? 'blue' : 'neutral';
+          roleEl.className = `mini-pill tone-${tone}`;
+        }
+        userChip.title = `${ui.authUser} · ${roleLabel}`;
+      }
+    }
+
     const note = $('#connection-note');
     if (note) note.classList.toggle('is-live', !demo);
     const noteIconUse = $('#connection-note-icon use');
@@ -3785,6 +3952,7 @@
 
     const restartBtn = $('#restart-btn');
     if (restartBtn) {
+      restartBtn.hidden = !can('server.control');
       restartBtn.disabled = !online;
       const use = restartBtn.querySelector('use');
       if (use) use.setAttribute('href', !online && st.busy ? '#i-loader' : '#i-rotate');
@@ -4067,7 +4235,12 @@
         }
         await api.login(username, password, totpCode);
         ui.authEnabled = Boolean(api.authEnabled);
+        const loginState = typeof api.getState === 'function' ? api.getState() : null;
+        if (loginState) applySessionFromState(loginState);
         ui.authUser = api.authUser || username;
+        ui.authRole = api.authRole || ui.authRole || '';
+        ui.authRoleLabel = api.authRoleLabel || ROLE_LABELS[ui.authRole] || '';
+        ui.authPermissions = Array.isArray(api.authPermissions) ? api.authPermissions.slice() : ui.authPermissions;
         ui.totpEnabled = Boolean(api.totpEnabled);
         hideAuthScreen();
         if (!panelStarted) startPanel(api);
@@ -6233,6 +6406,118 @@
     }
   }
 
+  async function submitPasswordForm(form) {
+    const cur = ($('#pwd-current', form) || {}).value || '';
+    const nw = ($('#pwd-new', form) || {}).value || '';
+    const cf = ($('#pwd-confirm', form) || {}).value || '';
+    const errEl = $('#pwd-error', form);
+    const fail = (msg) => {
+      if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+      showToast(msg, 'error');
+    };
+    if (!cur || !nw) return fail('Rellena todos los campos de contraseña.');
+    if (nw.length < 8) return fail('La nueva contraseña debe tener al menos 8 caracteres.');
+    if (nw !== cf) return fail('Las contraseñas nuevas no coinciden.');
+    const ok = await performAction(() => api.changePassword(cur, nw), 'Contraseña actualizada');
+    if (ok) {
+      form.reset();
+      if (errEl) errEl.hidden = true;
+    }
+  }
+
+  function roleOptionsHtml(selected) {
+    return Object.entries(ROLE_LABELS)
+      .map(([id, label]) => `<option value="${id}"${id === selected ? ' selected' : ''}>${escapeHtml(label)}</option>`)
+      .join('');
+  }
+
+  function openUserModal(username = '') {
+    const editing = Boolean(username);
+    const users = (ui.state && Array.isArray(ui.state.users)) ? ui.state.users : [];
+    const user = editing ? users.find((u) => String(u.username || '').toLowerCase() === String(username).toLowerCase()) : null;
+    if (editing && !user) {
+      showToast('Usuario no encontrado. Recarga el estado e inténtalo de nuevo.', 'error');
+      return;
+    }
+    const html = `
+      <div class="modal-backdrop">
+        <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+          <button type="button" class="modal-x" data-close aria-label="Cerrar">${icon('x')}</button>
+          <div class="modal-icon tone-gold">${icon(editing ? 'pencil' : 'user-plus')}</div>
+          <h3 id="user-modal-title">${editing ? `Editar usuario «${escapeHtml(username)}»` : 'Nuevo usuario'}</h3>
+          <form id="user-form" data-form="user-form" data-mode="${editing ? 'edit' : 'create'}" data-username="${escapeHtml(editing ? username : '')}" autocomplete="off">
+            ${editing ? '' : `<label class="form-label" for="user-username">Usuario</label>
+            <input class="input" id="user-username" type="text" maxlength="32" autocapitalize="none" spellcheck="false" placeholder="Ej. moderador1" required />`}
+            <label class="form-label" for="user-role-select">Rol</label>
+            <select class="input" id="user-role-select">${roleOptionsHtml(editing && user ? user.role : 'viewer')}</select>
+            <label class="form-label" for="user-password">${editing ? 'Nueva contraseña (opcional)' : 'Contraseña'}</label>
+            <input class="input" id="user-password" type="password" autocomplete="new-password" placeholder="${editing ? 'Déjala vacía para no cambiarla' : 'Mínimo 8 caracteres'}" ${editing ? '' : 'required'} />
+            <p class="form-hint">${editing ? 'Si escribes una contraseña nueva se cerrarán las sesiones abiertas de este usuario.' : 'El usuario se guarda con la contraseña cifrada (PBKDF2) en bloque-central/users.json.'}</p>
+            <p class="form-error" id="user-form-error" role="alert" hidden></p>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-ghost" data-close>Cancelar</button>
+              <button type="submit" class="btn btn-primary">${icon('save')} ${editing ? 'Guardar cambios' : 'Crear usuario'}</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+    const root = openModal(html, { dismissible: true });
+    if (editing) {
+      const roleSel = $('#user-role-select', root);
+      if (roleSel) roleSel.focus();
+    } else {
+      const nameInput = $('#user-username', root);
+      if (nameInput) nameInput.focus();
+    }
+  }
+
+  async function submitUserForm(form) {
+    const mode = form.dataset.mode === 'edit' ? 'edit' : 'create';
+    const errEl = $('#user-form-error', form);
+    const fail = (msg) => {
+      if (errEl) { errEl.textContent = msg; errEl.hidden = false; }
+      showToast(msg, 'error');
+    };
+    const role = ($('#user-role-select', form) || {}).value || 'viewer';
+    const password = ($('#user-password', form) || {}).value || '';
+    let username;
+    if (mode === 'create') {
+      username = (($('#user-username', form) || {}).value || '').trim();
+      if (!username) return fail('Escribe un nombre de usuario.');
+      if (password.length < 8) return fail('La contraseña debe tener al menos 8 caracteres.');
+    } else {
+      username = form.dataset.username || '';
+      if (password && password.length < 8) return fail('La nueva contraseña debe tener al menos 8 caracteres.');
+    }
+    if (errEl) errEl.hidden = true;
+    const ok = await performAction(async () => {
+      if (mode === 'create') await api.createUser({ username, password, role });
+      else {
+        const payload = { username, role };
+        if (password) payload.password = password;
+        await api.updateUser(payload);
+      }
+      return true;
+    }, mode === 'create' ? 'Usuario creado' : 'Usuario actualizado');
+    if (ok) closeModal(true);
+  }
+
+  function confirmDeleteUser(username) {
+    if (!username) return;
+    if (String(username).toLowerCase() === String(ui.authUser || '').toLowerCase()) {
+      showToast('No puedes eliminar tu propia cuenta.', 'error');
+      return;
+    }
+    openConfirm({
+      tone: 'warn',
+      iconName: 'trash',
+      title: `¿Eliminar al usuario «${escapeHtml(username)}»?`,
+      message: 'Se borrarán su cuenta, su 2FA y se cerrarán sus sesiones abiertas. Esta acción no se puede deshacer.',
+      confirmText: 'Sí, eliminar',
+      onConfirm: () => performAction(() => api.deleteUser(username), 'Usuario eliminado'),
+    });
+  }
+
   async function loadConfigFile() {
     const select = $('#config-file-select');
     const name = select ? select.value : 'server.properties';
@@ -6266,6 +6551,12 @@
   function handleClick(event) {
     const target = event.target instanceof Element ? event.target.closest('[data-action]') : null;
     if (!target || target.disabled) return;
+
+    const requiredPermission = ACTION_PERMS[target.dataset.action];
+    if (requiredPermission && !can(requiredPermission)) {
+      permissionDeniedToast();
+      return;
+    }
 
     switch (target.dataset.action) {
       case 'nav':
@@ -6518,6 +6809,15 @@
       case 'config-save':
         saveConfigFile();
         break;
+      case 'user-create':
+        openUserModal();
+        break;
+      case 'user-edit':
+        openUserModal(target.dataset.username || '');
+        break;
+      case 'user-delete':
+        confirmDeleteUser(target.dataset.username || '');
+        break;
       case 'totp-setup':
         openTotpSetupModal();
         break;
@@ -6538,6 +6838,12 @@
     const form = event.target instanceof Element ? event.target.closest('form[data-form]') : null;
     if (!form) return;
     event.preventDefault();
+
+    const requiredPermission = FORM_PERMS[form.dataset.form];
+    if (requiredPermission && !can(requiredPermission)) {
+      permissionDeniedToast();
+      return;
+    }
 
     switch (form.dataset.form) {
       case 'op-form':
@@ -6567,6 +6873,12 @@
       case 'totp-disable-form':
         submitTotpDisableForm(form);
         break;
+      case 'password-form':
+        submitPasswordForm(form);
+        break;
+      case 'user-form':
+        submitUserForm(form);
+        break;
       default:
         break;
     }
@@ -6592,6 +6904,11 @@
       return;
     }
     if (target.matches && target.matches('[data-addon-upload]')) {
+      if (!can('system.manage')) {
+        permissionDeniedToast();
+        target.value = '';
+        return;
+      }
       uploadAddonFile(target);
     }
   }
@@ -6625,6 +6942,9 @@
       if (connected) {
         ui.authEnabled = Boolean(real.authEnabled);
         ui.authUser = real.authUser || '';
+        ui.authRole = real.authRole || '';
+        ui.authRoleLabel = real.authRoleLabel || '';
+        ui.authPermissions = Array.isArray(real.authPermissions) ? real.authPermissions.slice() : [];
         return real;
       }
       if (real.pendingAuth) {
@@ -6646,6 +6966,7 @@
       if (!state) return;
       const authRoot = $('#auth-root');
       if (authRoot && !authRoot.hidden) hideAuthScreen();
+      applySessionFromState(state);
       ui.state = state;
       updateChrome(state);
       updateTopbarMeta();

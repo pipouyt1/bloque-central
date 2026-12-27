@@ -16,6 +16,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 - **Consola**: salida en vivo con los logs reales del contenedor y ejecución de comandos con **allowlist**: `list`, `tps`, `save-all`, `time set …`, `difficulty …`, `weather …`, `say …`, `op …`, `deop …`, `whitelist …`. Comandos como `stop` se rechazan.
 - **Reiniciar**: confirmación, modal con progreso (`save-all` → `stop` → Docker levanta de nuevo el contenedor → espera a que RCON responda) y reconexión de jugadores.
 - **Inicio de sesión propio**: pantalla de acceso con usuario y contraseña independiente de las cuentas de Home Assistant, con cookie de sesión `HttpOnly`/`SameSite=Strict`, caducidad de 12 horas, cierre de sesión y bloqueo temporal tras intentos fallidos. Protege el panel aunque alguien acceda desde HA con una cuenta invitado.
+- **Usuarios y roles**: varias cuentas con roles **Administrador**, **Moderador** o **Solo lectura**, permisos comprobados en el backend, 2FA y cambio de contraseña por cuenta y gestión desde **Sistema → Usuarios y roles**.
 - **Modo demo local**: si abres `bloque-central/app/static/index.html` como archivo, el panel funciona con datos simulados y sin backend.
 
 ## Requisitos
@@ -58,8 +59,8 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 | `ha_reserve_gb` | `2.0` | RAM (GB) que se reserva para Home Assistant al calcular la RAM utilizable para Minecraft |
 | `watchdog_critical_gb` | `1.0` | Umbral crítico (GB disponibles en el host) para que el watchdog pause la instancia secundaria más reciente; el umbral efectivo es `max(valor, 6 % de la RAM total)` |
 | `panel_auth_enabled` | `true` | Activa el inicio de sesión propio del panel (independiente de las cuentas de Home Assistant) |
-| `panel_username` | `admin` | Usuario del panel |
-| `panel_password` | *(vacío)* | Contraseña del panel (campo tipo contraseña). Si se deja vacía, en el primer arranque se genera una contraseña inicial que aparece en la pestaña **Registro** del add-on; para cambiarla, escribe una nueva aquí y reinicia |
+| `panel_username` | `admin` | Usuario de la **cuenta principal** (siempre administradora) |
+| `panel_password` | *(vacío)* | Contraseña de la cuenta principal (campo tipo contraseña). Si se deja vacía, en el primer arranque se genera una contraseña inicial que aparece en la pestaña **Registro** del add-on; para cambiarla, escribe una nueva aquí y reinicia. Las cuentas adicionales se crean desde el panel |
 
 ## Qué hace en modo real
 
@@ -135,6 +136,19 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks**: en **Mundos → Datapacks** se pueden listar, subir (`.zip` hasta 30 MB con `pack.mcmeta` válido) y eliminar datapacks de cada mundo (activo o guardado). En el mundo activo, los cambios abren un **Reinicio Seguro** para aplicarlos.
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
+
+## Usuarios y roles del panel (v0.24.0)
+
+- **Varias cuentas**: además de la cuenta principal (`panel_username` / `panel_password`, siempre administradora y no eliminable), un administrador puede crear, editar, cambiar de rol, restablecer la contraseña y eliminar cuentas locales desde **Sistema → Usuarios y roles**. Los usuarios locales se guardan en `<data_dir>/bloque-central/users.json` con contraseña PBKDF2-HMAC-SHA256 (nunca en texto plano).
+- **Roles**:
+  - **Administrador**: control total (servidor, jugadores, contenido, sistema, integraciones, archivos de configuración y usuarios).
+  - **Moderador**: control del servidor, jugadores, anuncios, mundos, instancias, apagado suave, backups (crear/borrar, no restaurar), tareas programadas, datapacks/resource pack, plugins/mods (revisar salud y actualizaciones, no subir/borrar/actualizar), herramientas y auditoría. No puede tocar integraciones, archivos de configuración, actualizaciones del servidor, perfiles, restaurar backups ni gestionar usuarios.
+  - **Solo lectura**: puede ver el panel, la consola, las métricas y las listas; no puede ejecutar ningún POST de control.
+- **Permisos en el backend**: cada ruta `POST` y cada acción de `/api/extras/*` y `/api/action` tiene un permiso asignado (`server.control`, `players.manage`, `content.manage`, `system.manage`, `users.manage`, `audit.view`). Sin permiso la API responde `403` con `forbidden: true`; el panel también oculta secciones y bloquea botones según el rol.
+- **Datos ocultos por rol**: a moderadores y lectores no se les envían en `api/state` los secretos de integraciones, la lista de usuarios, los archivos de configuración ni (a lectores) la auditoría. La descarga de backups queda reservada a administradores.
+- **Contraseña y 2FA por cuenta**: cada usuario puede cambiar su propia contraseña desde **Sistema → Seguridad** y activar su propio TOTP. La contraseña de la cuenta principal se sigue cambiando en `panel_password`. Cambiar la contraseña de un usuario o eliminarlo cierra sus sesiones abiertas; cambiar su rol se aplica al instante en las sesiones activas.
+- **Auditoría**: las acciones de gestión de usuarios (`users.create`, `users.update`, `users.delete`) y de contraseña (`auth.password.change`) se registran con el nombre del usuario que las realizó.
+- **Pruebas**: `python3 -m unittest discover -s tests -v` (no requiere dependencias externas).
 
 ## Apagado Suave programado por horas (v0.23.0)
 
@@ -238,11 +252,11 @@ En la tarjeta de la instancia principal de **Instancias** hay un botón **Apagad
 
 El panel añade su propio inicio de sesión con usuario y contraseña, **independiente de las cuentas de Home Assistant**, para que una cuenta invitado o alguien no deseado con acceso al panel desde HA no pueda ver ni controlar el servidor:
 
-- **Opciones**: `panel_auth_enabled` (`true`), `panel_username` (`admin`) y `panel_password` (vacía por defecto).
+- **Opciones**: `panel_auth_enabled` (`true`), `panel_username` (`admin`) y `panel_password` (vacía por defecto) definen la **cuenta principal**. Las cuentas adicionales con rol se gestionan desde **Sistema → Usuarios y roles** (ver *Usuarios y roles del panel*).
 - **Primera vez**: si `panel_password` está vacía, el backend genera una contraseña aleatoria `XXXX-XXXX-XXXX`, la muestra una sola vez en la pestaña **Registro** del add-on y guarda solo su hash PBKDF2 en `<data_dir>/bloque-central/auth.json`. Para usar tu propia contraseña, escríbela en `panel_password` y reinicia el add-on; si olvidas la generada, define una nueva en `panel_password`.
 - **Qué protege**: sin una sesión válida, `GET /api/state`, `GET /api/server-icon` y todos los `POST` de control responden `401` y el panel solo muestra la pantalla de acceso. `GET /api/health` es público (solo indica si hay login y si la sesión está activa). Los archivos estáticos del panel no contienen datos del servidor.
 - **Sesión**: cookie `bc_session` con `HttpOnly` y `SameSite=Strict` (más `Secure` si el ingress llega por HTTPS), duración de 12 horas; las sesiones viven en memoria y se pierden al reiniciar el add-on. El botón **Cerrar sesión** invalida la sesión en el servidor y borra la cookie.
-- **Seguridad**: contraseña con PBKDF2-HMAC-SHA256 (210 000 iteraciones) y comparación en tiempo constante; nunca se envía al navegador ni se escribe en el estado o en los logs (salvo la contraseña inicial generada, que se muestra una vez en el registro para que el administrador pueda entrar). Tras 6 intentos fallidos desde la misma IP, el login se bloquea 5 minutos (`429`).
+- **Seguridad**: contraseña con PBKDF2-HMAC-SHA256 (210 000 iteraciones) y comparación en tiempo constante; nunca se envía al navegador ni se escribe en el estado o en los logs (salvo la contraseña inicial generada, que se muestra una vez en el registro para que el administrador pueda entrar). Tras 6 intentos fallidos desde la misma IP, el login se bloquea 5 minutos (`429`). Cada cuenta tiene su propio hash, su propio 2FA y sus propios permisos de rol, comprobados siempre en el backend.
 - **Desactivar**: con `panel_auth_enabled: false` el panel vuelve a depender solo de la autenticación de HA, sin pantalla de login.
 - **Alcance**: protege el panel de control; el servidor de Minecraft y los túneles de playit.gg siguen funcionando igual para los jugadores.
 
@@ -268,7 +282,7 @@ Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true
 - No se imprime ni se expone la contraseña de RCON: los comandos se ejecutan con `rcon-cli` dentro del contenedor de Minecraft.
 - Las claves de playit.gg (`SECRET_KEY` del agente y `playit_api_key` opcional) nunca se devuelven al navegador ni se escriben en logs; solo se usan en el backend para consultar la API de playit.gg con operaciones de lectura.
 - La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
-- El inicio de sesión del panel es independiente de HA: sin cookie de sesión válida no se puede leer el estado ni ejecutar acciones. La contraseña se guarda solo como hash PBKDF2 (o su hash generado en `bloque-central/auth.json`), las cookies son `HttpOnly` + `SameSite=Strict` y las sesiones caducan a las 12 horas o al reiniciar el add-on.
+- El inicio de sesión del panel es independiente de HA: sin cookie de sesión válida no se puede leer el estado ni ejecutar acciones. Las contraseñas se guardan solo como hash PBKDF2 (`bloque-central/auth.json` para la cuenta principal y `bloque-central/users.json` para las cuentas locales), las cookies son `HttpOnly` + `SameSite=Strict` y las sesiones caducan a las 12 horas o al reiniciar el add-on. Los permisos de cada rol se validan en el backend en cada petición (un `403` si el rol no basta).
 - El add-on solo crea, detiene o elimina contenedores con prefijo `bc-secondary-` y etiquetas `bloque-central.managed=true` / `bloque-central.role=secondary`; nunca detiene ni modifica `homeassistant`, `mc-server` ni `playit-agent` (salvo el reinicio explícito de `playit-agent`). Las contraseñas RCON de las secundarias se generan aleatoriamente y no salen del contenedor.
 
 ## Solución de problemas
@@ -298,19 +312,24 @@ bloque-central/
 ├── Dockerfile                  # python:3.12-alpine + backend + panel
 └── app/
     ├── server.py               # backend: Docker API + RCON + HTTP/API + estáticos
+    ├── features.py             # extras: backups, scheduler, plugins/mods, integraciones…
+    ├── maintenance_gateway.py  # pasarela TCP de mantenimiento
     └── static/
         ├── index.html
         ├── styles.css
         ├── app.js              # interfaz (elige modo demo o real automáticamente)
         ├── http-api.js         # adaptador real (fetch a api/health, api/state, …)
         └── mock-api.js         # adaptador de demo con datos simulados
+tests/
+└── test_auth_roles.py          # pruebas de usuarios, roles, permisos y sesiones
 ```
 
 ## Desarrollo local
 
 - Abre `bloque-central/app/static/index.html` en un navegador para ver la demo con datos simulados.
 - El backend usa solo la librería estándar de Python 3.12: `DockerClient` habla por `/var/run/docker.sock` y el panel se sirve con `ThreadingHTTPServer`.
-- Endpoints: `GET api/health`, `POST api/auth/login`, `POST api/auth/logout`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`, `POST api/instances/estimate`, `POST api/instances/create`, `POST api/instances/start`, `POST api/instances/stop`, `POST api/instances/update`, `POST api/instances/delete`, `POST api/instances/sync`, `POST api/instances/primary-memory`, `POST api/watchdog/dismiss`.
+- Pruebas: `python3 -m unittest discover -s tests -v` (desde la raíz del repositorio). Cubren cuentas locales, roles, permisos de endpoints, sesiones, cambio de contraseña, 2FA y filtrado del estado.
+- Endpoints: `GET api/health`, `POST api/auth/login`, `POST api/auth/logout`, `POST api/auth/password`, `POST api/auth/totp/setup|enable|disable`, `GET api/users`, `POST api/users/create|update|delete`, `GET api/state`, `GET api/server-icon`, `POST api/action`, `POST api/restart`, `POST api/worlds/create`, `POST api/worlds/switch`, `POST api/worlds/delete`, `POST api/server/profile`, `POST api/playit/restart`, `POST api/instances/estimate`, `POST api/instances/create`, `POST api/instances/start`, `POST api/instances/stop`, `POST api/instances/update`, `POST api/instances/delete`, `POST api/instances/sync`, `POST api/instances/primary-memory`, `POST api/watchdog/dismiss`.
 
 ## Licencia
 
