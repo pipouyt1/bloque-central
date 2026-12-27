@@ -30,6 +30,7 @@ class FakeExtras:
         self.audit_entries = []
         self.actions = []
         self.public_announcements = []
+        self.data_dir = ""
 
     def audit(self, user, action, detail=""):
         self.audit_entries.append((user, action, detail))
@@ -41,16 +42,24 @@ class FakeExtras:
     def public_announcements_state(self):
         return copy.deepcopy(self.public_announcements)
 
+    def _public_media_dir(self):
+        return os.path.join(self.data_dir, "bloque-central", "public-media")
+
+    def public_media_path(self, filename):
+        return server.ExtrasManager.public_media_path(self, filename)
+
 
 class FakeBridge:
     def __init__(self, data_dir=None, public_status_enabled=True):
         self.extras = FakeExtras()
         self.data_dir = data_dir or ""
+        self.extras.data_dir = self.data_dir
         self.public_status_enabled = public_status_enabled
         self.state = {
             "server": {
                 "state": "online", "name": "mc-server", "motd": "§aHola\n§bMundo",
-                "address": "play.example:25565", "version": "Paper 1.21",
+                "address": "play.example:25565", "addressDefault": "play.example:25565",
+                "addressCustom": False, "version": "Paper 1.21",
                 "memory": 8.0, "ramUsed": 5.6, "cpu": 39, "uptimeSeconds": 90000,
                 "maxPlayers": 20, "iconUrl": "api/server-icon?v=12345",
             },
@@ -85,6 +94,16 @@ class FakeBridge:
 
     def get_state(self):
         return copy.deepcopy(self.state)
+
+    def set_server_address(self, raw):
+        try:
+            normalized = server.normalize_server_address(raw)
+        except ValueError as exc:
+            raise server.ActionError(str(exc), 400)
+        default = self.state["server"].get("addressDefault") or ""
+        self.state["server"]["address"] = normalized or default
+        self.state["server"]["addressCustom"] = bool(normalized)
+        return {"address": self.state["server"]["address"], "custom": bool(normalized), "defaultAddress": default}
 
     def action_set_time(self, preset):
         return {"preset": preset}
@@ -439,7 +458,10 @@ class RolesHttpTests(PanelHttpMixin, unittest.TestCase):
 class PublicStatusBuilderTests(unittest.TestCase):
     def test_public_status_is_sanitized_and_complete(self):
         bridge = FakeBridge()
-        announcements = [{"id": "a1", "title": "Mantenimiento", "body": "El viernes a las 22:00", "createdAt": "2026-12-26T10:00:00Z"}]
+        announcements = [
+            {"id": "a1", "title": "Mantenimiento", "body": "El viernes a las 22:00", "createdAt": "2026-12-26T10:00:00Z", "imagePath": "api/public/announcement-image/ann-a1.png"},
+            {"id": "a2", "title": "Malicioso", "body": "No debe colarse", "imagePath": "https://evil.example/x.png"},
+        ]
         status = server.build_public_status(bridge.state, announcements)
 
         self.assertEqual(status["server"]["online"], True)
@@ -457,6 +479,8 @@ class PublicStatusBuilderTests(unittest.TestCase):
         self.assertEqual(status["players"], ["Alex", "Steve"])
         self.assertEqual([i["name"] for i in status["instances"]], ["mc-server", "Creativo", "Mods"])
         self.assertEqual(status["announcements"][0]["title"], "Mantenimiento")
+        self.assertEqual(status["announcements"][0]["imagePath"], "api/public/announcement-image/ann-a1.png")
+        self.assertIsNone(status["announcements"][1]["imagePath"])
 
         serialized = json.dumps(status, ensure_ascii=False)
         for forbidden in (
@@ -511,6 +535,104 @@ class PublicStatusBuilderTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 obj.delete_public_announcement("no-existe", user="admin")
 
+    def test_public_announcement_image_upload_and_delete(self):
+        import base64
+        png = b"\x89PNG\r\n\x1a\n" + b"fake-png-data"
+        data_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        alt = base64.b64encode(b"GIF89a" + b"fake-gif").decode("ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = object.__new__(server.ExtrasManager)
+            obj.data_dir = tmp
+            obj._lock = threading.RLock()
+            obj._public_announcements = []
+            obj._audit = deque(maxlen=250)
+            obj.bridge = types.SimpleNamespace(public_status_enabled=True)
+
+            state = obj.add_public_announcement({"title": "Con foto", "body": "Mira esto", "imageBase64": data_url}, user="mod1")
+            item = state["announcements"][0]
+            self.assertTrue(item["imagePath"].startswith("api/public/announcement-image/ann-"))
+            self.assertTrue(item["imagePath"].endswith(".png"))
+            filename = item["imagePath"].rsplit("/", 1)[1]
+            full = os.path.join(tmp, "bloque-central", "public-media", filename)
+            self.assertTrue(os.path.isfile(full))
+            with open(full, "rb") as handle:
+                self.assertEqual(handle.read(), png)
+            found = obj.public_media_path(filename)
+            self.assertIsNotNone(found)
+            self.assertEqual(found[1], "image/png")
+            self.assertIsNone(obj.public_media_path("../users.json"))
+            self.assertIsNone(obj.public_media_path("no-existe.png"))
+
+            second = obj.add_public_announcement({"title": "GIF", "body": "Otro", "imageBase64": alt}, user="mod1")
+            gif_filename = second["announcements"][0]["imagePath"].rsplit("/", 1)[1]
+            self.assertTrue(gif_filename.endswith(".gif"))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "bloque-central", "public-media", gif_filename)))
+
+            with self.assertRaises(Exception):
+                obj.add_public_announcement({"title": "Malo", "body": "x", "imageBase64": base64.b64encode(b"<html>no</html>").decode()}, user="mod1")
+            with self.assertRaises(Exception):
+                obj.add_public_announcement({"title": "Malo", "body": "x", "imageBase64": "data:image/png;base64,@@@@"}, user="mod1")
+
+            obj.delete_public_announcement(item["id"], user="mod1")
+            self.assertFalse(os.path.isfile(full))
+
+
+class ServerAddressTests(unittest.TestCase):
+    def test_normalize_server_address(self):
+        self.assertEqual(server.normalize_server_address("192.168.1.100:25565"), "192.168.1.100:25565")
+        self.assertEqual(server.normalize_server_address("  play.example.com:25565  "), "play.example.com:25565")
+        self.assertEqual(server.normalize_server_address("localhost"), "localhost")
+        self.assertEqual(server.normalize_server_address("10.0.0.5"), "10.0.0.5")
+        self.assertEqual(server.normalize_server_address("[::1]:25565"), "[::1]:25565")
+        self.assertEqual(server.normalize_server_address("::1"), "::1")
+        self.assertEqual(server.normalize_server_address("   "), "")
+        for bad in (
+            "http://192.168.1.10:25565", "192.168.1.10:99999", "192.168.1.10:abc",
+            "con espacios:25565", "192.168.1.10:0", "host/roto", "[::1", "host:1:2",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                server.normalize_server_address(bad)
+
+    def test_bridge_set_server_address_persists_and_resets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            options = {
+                "container_name": "mc-server", "server_address": "10.0.0.1:25565",
+                "max_log_lines": 200, "data_dir": tmp, "watchdog_enabled": True,
+                "ha_reserve_gb": 2.0, "watchdog_critical_gb": 1.0, "public_status_enabled": True,
+            }
+            bridge = server.MinecraftBridge.__new__(server.MinecraftBridge)
+            # Inicializamos solo lo necesario para la dirección visible.
+            bridge.data_dir = tmp
+            bridge._configured_address = "10.0.0.1:25565"
+            bridge.address = bridge._configured_address
+            bridge._display_address_custom = False
+            bridge._state_lock = threading.RLock()
+            bridge._action_logs = deque(maxlen=10)
+            bridge._server_cache = {"address": bridge.address, "addressDefault": bridge._configured_address, "addressCustom": False}
+            bridge._stop_event = threading.Event()
+            bridge._load_display_address()
+            result = bridge.set_server_address("mi-servidor.example:25565")
+            self.assertEqual(result["address"], "mi-servidor.example:25565")
+            self.assertTrue(result["custom"])
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "bloque-central", "server-settings.json")))
+            self.assertEqual(bridge._server_cache["address"], "mi-servidor.example:25565")
+
+            reloaded = server.MinecraftBridge.__new__(server.MinecraftBridge)
+            reloaded.data_dir = tmp
+            reloaded._configured_address = "10.0.0.1:25565"
+            reloaded.address = reloaded._configured_address
+            reloaded._display_address_custom = False
+            reloaded._load_display_address()
+            self.assertEqual(reloaded.address, "mi-servidor.example:25565")
+            self.assertTrue(reloaded._display_address_custom)
+
+            with self.assertRaises(server.ActionError):
+                bridge.set_server_address("bad address")
+            result = bridge.set_server_address("")
+            self.assertEqual(result["address"], "10.0.0.1:25565")
+            self.assertFalse(result["custom"])
+            self.assertFalse(os.path.exists(os.path.join(tmp, "bloque-central", "server-settings.json")))
+
 
 class PublicStatusHttpTests(PanelHttpMixin, unittest.TestCase):
     def setUp(self):
@@ -555,9 +677,43 @@ class PublicStatusHttpTests(PanelHttpMixin, unittest.TestCase):
         status, data, _ = self.request("POST", "/api/action", {"type": "set_time", "preset": "day"})
         self.assertEqual(status, 401)
 
+    def test_public_announcement_image_and_server_address(self):
+        media_dir = os.path.join(self.tmp.name, "bloque-central", "public-media")
+        os.makedirs(media_dir, exist_ok=True)
+        with open(os.path.join(media_dir, "ann-test.png"), "wb") as handle:
+            handle.write(b"\x89PNG\r\n\x1a\nimagen-publica")
+        status, body, headers = self.request("GET", "/api/public/announcement-image/ann-test.png")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-type"), "image/png")
+        self.assertIn("imagen-publica", body)
+        status, data, _ = self.request("GET", "/api/public/announcement-image/..%2Fusers.json")
+        self.assertEqual(status, 404)
+
+        status, _, admin_cookie = self.login("admin", "admin-pass-123")
+        self.assertEqual(status, 200)
+        status, data, _ = self.request("POST", "/api/server/address", {"address": "nuevo.example:25566"}, admin_cookie)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["result"]["address"], "nuevo.example:25566")
+        self.assertEqual(data["state"]["server"]["address"], "nuevo.example:25566")
+        status, data, _ = self.request("GET", "/api/public/status")
+        self.assertEqual(data["status"]["server"]["address"], "nuevo.example:25566")
+
+        status, data, _ = self.request("POST", "/api/server/address", {"address": "http://malo"}, admin_cookie)
+        self.assertEqual(status, 400)
+        status, data, _ = self.request("POST", "/api/server/address", {"address": ""}, admin_cookie)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["result"]["address"], "play.example:25565")
+        self.assertFalse(data["result"]["custom"])
+
+        self.request("POST", "/api/users/create", {"username": "view1", "password": "view-pass-123", "role": "viewer"}, admin_cookie)
+        status, _, view_cookie = self.login("view1", "view-pass-123")
+        self.assertEqual(status, 200)
+        status, data, _ = self.request("POST", "/api/server/address", {"address": "otro.example:25565"}, view_cookie)
+        self.assertEqual(status, 403)
+
     def test_public_status_can_be_disabled(self):
         self.bridge.public_status_enabled = False
-        for path in ("/api/public/status", "/api/public/icon", "/status", "/estado", "/public"):
+        for path in ("/api/public/status", "/api/public/icon", "/api/public/announcement-image/ann-test.png", "/status", "/estado", "/public"):
             status, data, _ = self.request("GET", path)
             self.assertEqual(status, 404, path)
             self.assertFalse(data.get("ok"))

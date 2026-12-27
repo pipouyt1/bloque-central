@@ -345,6 +345,8 @@
           name: server.name,
           motd: server.motd,
           address: server.address,
+          addressDefault: server.addressDefault || '',
+          addressCustom: Boolean(server.addressCustom),
           version: server.version,
           runtime: server.runtime,
           memory: server.memory,
@@ -466,7 +468,7 @@
             tools: e.tools ? `${e.tools.chunky}|${e.tools.spark}|${e.tools.bluemap}|${e.tools.dynmap}|${e.tools.lastOutput ? e.tools.lastOutput.at + '|' + e.tools.lastOutput.tool : ''}` : null,
             map: e.map ? `${e.map.mapUrl}|${e.map.updatedAt}|${(e.map.players || []).map((p) => p.name + ':' + p.x + ',' + p.y + ',' + p.z).join(';')}` : null,
             integrations: JSON.stringify(e.integrations || {}),
-            publicStatus: e.publicStatus ? `${e.publicStatus.enabled !== false}|${(e.publicStatus.announcements || []).map((a) => `${a.id}|${a.title || ''}|${a.body || ''}|${a.createdAt || ''}`).join(';;')}` : '',
+            publicStatus: e.publicStatus ? `${e.publicStatus.enabled !== false}|${(e.publicStatus.announcements || []).map((a) => `${a.id}|${a.title || ''}|${a.body || ''}|${a.imagePath || ''}|${a.createdAt || ''}`).join(';;')}` : '',
             audit: (e.audit || []).slice(0, 3).map((a) => `${a.ts}|${a.action}`),
             stats: `${(stats.samples || []).length}|${stats.samples && stats.samples.length ? stats.samples[stats.samples.length - 1].ts : ''}|${JSON.stringify(stats.summary || {})}`,
             summary: JSON.stringify(e.summary || {}),
@@ -954,6 +956,15 @@
       }
 
       throw new Error('La actualización del perfil tardó demasiado. Revisa la consola del servidor.');
+    }
+
+    async setServerAddress(address) {
+      const data = await this._request('server/address', {
+        method: 'POST',
+        body: JSON.stringify({ address: String(address ?? '') }),
+      });
+      if (data && data.state) this._applyState(data.state, true);
+      return data || {};
     }
 
     async restartServer(onStep) {

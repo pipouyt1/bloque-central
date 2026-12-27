@@ -44,6 +44,17 @@ PUBLIC_ANNOUNCEMENTS_FILE = "public-announcements.json"
 PUBLIC_ANNOUNCEMENTS_MAX = 30
 PUBLIC_ANNOUNCEMENT_TITLE_MAX = 80
 PUBLIC_ANNOUNCEMENT_BODY_MAX = 800
+PUBLIC_MEDIA_SUBDIR = "public-media"
+PUBLIC_ANNOUNCEMENT_IMAGE_MAX_BYTES = 4 * 1024 * 1024
+PUBLIC_ANNOUNCEMENT_IMAGE_MAX_BODY_BYTES = 12 * 1024 * 1024
+PUBLIC_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+PUBLIC_MEDIA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$")
 PROFILES_DIR = "profiles"
 PROFILES_INDEX = "profiles.json"
 CONFIG_BACKUPS_DIR = "config-backups"
@@ -3837,6 +3848,80 @@ class ExtrasManager:
 
     # ------------------------------------------------------------- state/API
     # ------------------------------------------------- anuncios públicos
+    def _public_media_dir(self) -> str:
+        return self._path(PUBLIC_MEDIA_SUBDIR)
+
+    @staticmethod
+    def _public_announcement_view(entry: dict) -> dict:
+        image = str(entry.get("image") or "").strip()
+        image_path = f"api/public/announcement-image/{image}" if image and PUBLIC_MEDIA_NAME_RE.match(image) else None
+        return {
+            "id": str(entry.get("id") or ""),
+            "title": str(entry.get("title") or ""),
+            "body": str(entry.get("body") or ""),
+            "createdAt": entry.get("createdAt"),
+            "updatedAt": entry.get("updatedAt") or entry.get("createdAt"),
+            "imagePath": image_path,
+        }
+
+    def _remove_public_media(self, filename) -> None:
+        name = str(filename or "").strip()
+        if not name or not PUBLIC_MEDIA_NAME_RE.match(name):
+            return
+        try:
+            os.remove(os.path.join(self._public_media_dir(), name))
+        except OSError:
+            pass
+
+    @staticmethod
+    def _decode_public_image(data) -> tuple[bytes, str]:
+        """Devuelve (bytes, extensión) validando formato por cabecera mágica."""
+        if not isinstance(data, str) or not data.strip():
+            raise _action_error("La imagen está vacía.", 400)
+        text = data.strip()
+        if text.startswith("data:"):
+            header, sep, text = text.partition(",")
+            if not sep or ";base64" not in header.lower():
+                raise _action_error("Imagen inválida: se esperaba un data URL base64.", 400)
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except Exception:
+            raise _action_error("La imagen no es un base64 válido.", 400)
+        if not raw:
+            raise _action_error("La imagen está vacía.", 400)
+        if len(raw) > PUBLIC_ANNOUNCEMENT_IMAGE_MAX_BYTES:
+            raise _action_error(
+                f"La imagen es demasiado grande (máximo {PUBLIC_ANNOUNCEMENT_IMAGE_MAX_BYTES // (1024 * 1024)} MB).",
+                413,
+            )
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return raw, "png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            return raw, "jpg"
+        if raw.startswith(b"GIF87a") or raw.startswith(b"GIF89a"):
+            return raw, "gif"
+        if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return raw, "webp"
+        raise _action_error("Formato de imagen no admitido: usa PNG, JPG, WebP o GIF.", 400)
+
+    def public_media_path(self, filename) -> tuple[str, str] | None:
+        """Ruta y content-type de una imagen pública (None si no existe/no es válida)."""
+        name = str(filename or "").strip()
+        if not name or not PUBLIC_MEDIA_NAME_RE.match(name):
+            return None
+        lower = name.lower()
+        ctype = None
+        for ext, mime in PUBLIC_IMAGE_TYPES.items():
+            if lower.endswith(ext):
+                ctype = mime
+                break
+        if not ctype:
+            return None
+        full = os.path.join(self._public_media_dir(), name)
+        if not os.path.isfile(full):
+            return None
+        return full, ctype
+
     def _load_public_announcements(self) -> list[dict]:
         data = _read_json(self._path(PUBLIC_ANNOUNCEMENTS_FILE), {})
         raw = data.get("items") if isinstance(data, dict) else data
@@ -3849,10 +3934,14 @@ class ExtrasManager:
             body = str(entry.get("body") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
             if not body:
                 continue
+            image = str(entry.get("image") or "").strip()
+            if image and not PUBLIC_MEDIA_NAME_RE.match(image):
+                image = ""
             items.append({
                 "id": str(entry.get("id") or secrets.token_hex(4))[:40],
                 "title": str(entry.get("title") or "").strip()[:PUBLIC_ANNOUNCEMENT_TITLE_MAX],
                 "body": body[:PUBLIC_ANNOUNCEMENT_BODY_MAX],
+                "image": image,
                 "createdAt": entry.get("createdAt") or utc_now_iso(),
                 "updatedAt": entry.get("updatedAt") or entry.get("createdAt") or utc_now_iso(),
             })
@@ -3868,7 +3957,7 @@ class ExtrasManager:
 
     def public_announcements_state(self) -> list[dict]:
         with self._lock:
-            return copy.deepcopy(self._public_announcements)
+            return [self._public_announcement_view(item) for item in self._public_announcements]
 
     def public_status_state(self) -> dict:
         return {
@@ -3878,6 +3967,7 @@ class ExtrasManager:
                 "max": PUBLIC_ANNOUNCEMENTS_MAX,
                 "titleMax": PUBLIC_ANNOUNCEMENT_TITLE_MAX,
                 "bodyMax": PUBLIC_ANNOUNCEMENT_BODY_MAX,
+                "imageMaxBytes": PUBLIC_ANNOUNCEMENT_IMAGE_MAX_BYTES,
             },
         }
 
@@ -3891,34 +3981,61 @@ class ExtrasManager:
             raise _action_error("Escribe el texto del anuncio.", 400)
         if len(body) > PUBLIC_ANNOUNCEMENT_BODY_MAX:
             raise _action_error(f"El anuncio no puede superar {PUBLIC_ANNOUNCEMENT_BODY_MAX} caracteres.", 400)
+        image_data = payload.get("imageBase64")
+        image_bytes = None
+        image_ext = None
+        if image_data:
+            image_bytes, image_ext = self._decode_public_image(image_data)
         now = utc_now_iso()
-        entry = {
-            "id": secrets.token_hex(4),
-            "title": title,
-            "body": body,
-            "createdAt": now,
-            "updatedAt": now,
-        }
         with self._lock:
+            existing_ids = {str(item.get("id") or "") for item in self._public_announcements}
+            announcement_id = secrets.token_hex(4)
+            while announcement_id in existing_ids:
+                announcement_id = secrets.token_hex(4)
+            image_name = f"ann-{announcement_id}.{image_ext}" if image_bytes is not None else ""
+            if image_bytes is not None:
+                try:
+                    media_dir = self._public_media_dir()
+                    os.makedirs(media_dir, exist_ok=True)
+                    with open(os.path.join(media_dir, image_name), "wb") as handle:
+                        handle.write(image_bytes)
+                except OSError as exc:
+                    raise _action_error(f"No se pudo guardar la imagen: {exc}", 500)
+            entry = {
+                "id": announcement_id,
+                "title": title,
+                "body": body,
+                "image": image_name,
+                "createdAt": now,
+                "updatedAt": now,
+            }
             previous = copy.deepcopy(self._public_announcements)
             self._public_announcements.insert(0, entry)
+            removed = self._public_announcements[PUBLIC_ANNOUNCEMENTS_MAX:]
             self._public_announcements = self._public_announcements[:PUBLIC_ANNOUNCEMENTS_MAX]
             try:
                 self._save_public_announcements()
             except OSError as exc:
                 self._public_announcements = previous
+                if image_name:
+                    self._remove_public_media(image_name)
                 raise _action_error(f"No se pudo guardar el anuncio: {exc}", 500)
-        self.audit(user, "public.announcement.add", title[:80] or body[:80])
+            for old in removed:
+                if old.get("image"):
+                    self._remove_public_media(old.get("image"))
+        self.audit(user, "public.announcement.add", (title or body)[:80])
         return self.public_status_state()
 
     def delete_public_announcement(self, announcement_id, user="panel") -> dict:
         target = str(announcement_id or "").strip()
         if not target:
             raise _action_error("Anuncio inválido.", 400)
+        removed_entry = None
         with self._lock:
             previous = copy.deepcopy(self._public_announcements)
+            removed_entry = next((item for item in self._public_announcements if item.get("id") == target), None)
             remaining = [item for item in self._public_announcements if item.get("id") != target]
-            if len(remaining) == len(self._public_announcements):
+            if removed_entry is None:
                 raise _action_error("El anuncio no existe.", 404)
             self._public_announcements = remaining
             try:
@@ -3926,6 +4043,8 @@ class ExtrasManager:
             except OSError as exc:
                 self._public_announcements = previous
                 raise _action_error(f"No se pudo guardar el anuncio: {exc}", 500)
+            if removed_entry.get("image"):
+                self._remove_public_media(removed_entry.get("image"))
         self.audit(user, "public.announcement.delete", target[:40])
         return self.public_status_state()
 

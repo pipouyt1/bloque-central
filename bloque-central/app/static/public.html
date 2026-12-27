@@ -128,6 +128,9 @@
     .announce-card summary::-webkit-details-marker { display: none; }
     .announce-thumb { width: 54px; height: 54px; border-radius: 12px; flex: none; display: grid; place-items: center; color: var(--green); background: var(--green-bg); border: 1px solid var(--green-border); }
     .announce-thumb svg { width: 22px; height: 22px; }
+    .announce-thumb.has-image { padding: 0; overflow: hidden; border-color: var(--border); background: var(--field); }
+    .announce-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .announce-image { width: 100%; max-height: 320px; object-fit: cover; border-radius: 10px; display: block; margin-bottom: 10px; border: 1px solid var(--border-soft); }
     .announce-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
     .announce-main strong { font-size: 15px; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .announce-excerpt { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -317,21 +320,28 @@
           const body = String(item.body || '').trim();
           const bodyHtml = escapeHtml(body).replace(/\n/g, '<br>');
           const date = formatDate(item.createdAt);
+          const imageUrl = item.imagePath ? apiUrl(item.imagePath) : '';
+          const thumbMarkup = imageUrl
+            ? `<span class="announce-thumb has-image" aria-hidden="true"><img src="${escapeHtml(imageUrl)}" alt="" loading="lazy" /></span>`
+            : `<span class="announce-thumb" aria-hidden="true">${MEGAPHONE_SVG}</span>`;
+          const imageMarkup = imageUrl
+            ? `<img class="announce-image" src="${escapeHtml(imageUrl)}" alt="Imagen del anuncio" loading="lazy" />`
+            : '';
           if (title) {
             const excerpt = escapeHtml(body.replace(/\s+/g, ' '));
             return `<details class="announce-card">
               <summary>
-                <span class="announce-thumb" aria-hidden="true">${MEGAPHONE_SVG}</span>
+                ${thumbMarkup}
                 <span class="announce-main">
                   <strong>${escapeHtml(title)}</strong>
                   <span class="announce-excerpt">${excerpt}</span>
                 </span>
                 <span class="chev" aria-hidden="true">›</span>
               </summary>
-              <div class="announce-body">${bodyHtml}${date ? `<span class="announce-date">${escapeHtml(date)}</span>` : ''}</div>
+              <div class="announce-body">${imageMarkup}${bodyHtml}${date ? `<span class="announce-date">${escapeHtml(date)}</span>` : ''}</div>
             </details>`;
           }
-          return `<div class="announce-plain"><p>${bodyHtml}</p>${date ? `<span class="announce-date">${escapeHtml(date)}</span>` : ''}</div>`;
+          return `<div class="announce-plain">${imageMarkup}<p>${bodyHtml}</p>${date ? `<span class="announce-date">${escapeHtml(date)}</span>` : ''}</div>`;
         }).join('');
       }
 

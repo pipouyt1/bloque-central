@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import http.client
 import io
+import ipaddress
 import json
 import math
 import mimetypes
@@ -48,7 +49,7 @@ except Exception as _features_import_error:  # pragma: no cover - defensivo
     build_tellraw_command = None
     print(f"[bloque-central] Aviso: no se pudo cargar features.py: {_features_import_error}", flush=True)
 
-APP_VERSION = "0.25.0"
+APP_VERSION = "0.26.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -78,6 +79,9 @@ AUTH_LOCK_SECONDS = 300.0
 AUTH_PBKDF2_ITERATIONS = 210000
 AUTH_GENERATED_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
 AUTH_USERS_FILENAME = "users.json"
+SERVER_SETTINGS_FILENAME = "server-settings.json"
+PUBLIC_MEDIA_SUBDIR = "public-media"
+PUBLIC_ANNOUNCEMENT_MAX_BODY_BYTES = 12 * 1024 * 1024
 AUTH_PASSWORD_MIN_LENGTH = 8
 AUTH_PASSWORD_MAX_LENGTH = 256
 AUTH_MAX_LOCAL_USERS = 50
@@ -166,6 +170,7 @@ POST_ROUTE_PERMISSIONS = {
     "/api/restart": "server.control",
     "/api/playit/restart": "server.control",
     "/api/server/profile": "server.control",
+    "/api/server/address": "server.control",
     "/api/worlds/create": "server.control",
     "/api/worlds/switch": "server.control",
     "/api/worlds/delete": "server.control",
@@ -1835,6 +1840,67 @@ def filter_state_for_role(state: dict, permissions) -> dict:
     return state
 
 
+def normalize_server_address(raw) -> str:
+    """Valida la dirección visible del servidor (host[:puerto] o IPv6 [..]:puerto).
+
+    Devuelve la cadena recortada o "" si se envía vacía (usar la del add-on).
+    Lanza ValueError con un mensaje claro si no es válida.
+    """
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return ""
+    if len(text) > 120:
+        raise ValueError("La dirección es demasiado larga (máximo 120 caracteres).")
+    if any(ord(ch) < 32 or ch.isspace() for ch in text):
+        raise ValueError("La dirección no puede contener espacios ni caracteres de control.")
+    if any(ch in text for ch in "/?#@\\"):
+        raise ValueError("Escribe solo host:puerto o IP:puerto, sin http:// ni rutas.")
+    host = text
+    port = None
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            raise ValueError("Dirección IPv6 inválida: falta el corchete de cierre ']'.")
+        host = text[1:end]
+        rest = text[end + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError("Dirección inválida: usa [IPv6]:puerto.")
+            port = rest[1:]
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ValueError("Dirección IPv6 inválida.")
+    elif text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+    elif text.count(":") > 1:
+        try:
+            ipaddress.IPv6Address(text)
+        except ValueError:
+            raise ValueError("Dirección inválida: usa host:puerto, IP:puerto o [IPv6]:puerto.")
+    if port is not None:
+        if not re.match(r"^\d{1,5}$", port):
+            raise ValueError("El puerto debe ser un número entre 1 y 65535.")
+        if not (1 <= int(port) <= 65535):
+            raise ValueError("El puerto debe estar entre 1 y 65535.")
+    if not host:
+        raise ValueError("Escribe un host o una IP.")
+    is_ipv4 = False
+    try:
+        ipaddress.IPv4Address(host)
+        is_ipv4 = True
+    except ValueError:
+        is_ipv4 = False
+    if not is_ipv4:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            hostname_re = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+            if not hostname_re.match(host):
+                raise ValueError("Host inválido: usa un dominio, una IP o localhost.")
+    return text
+
+
 def build_public_status(state: dict, announcements=None) -> dict:
     """Resumen seguro para la página pública (/status), sin datos sensibles.
 
@@ -1937,11 +2003,15 @@ def build_public_status(state: dict, announcements=None) -> dict:
             body = str(item.get("body") or "").strip()
             if not body:
                 continue
+            image_path = str(item.get("imagePath") or "").strip()
+            if not image_path.startswith("api/public/announcement-image/"):
+                image_path = ""
             clean_announcements.append({
                 "id": str(item.get("id") or "")[:40],
                 "title": str(item.get("title") or "").strip()[:80],
                 "body": body[:800],
                 "createdAt": item.get("createdAt") or item.get("created_at"),
+                "imagePath": image_path or None,
             })
 
     raw_icon = str(server.get("iconUrl") or "").strip()
@@ -2923,9 +2993,12 @@ class MinecraftBridge:
     def __init__(self, docker, options: dict, playit_client=None):
         self.docker = docker
         self.container = options["container_name"]
-        self.address = options.get("server_address") or ""
+        self._configured_address = str(options.get("server_address") or "").strip()
+        self.address = self._configured_address
+        self._display_address_custom = False
         self.max_logs = int(options.get("max_log_lines") or 220)
         self.data_dir = str(options.get("data_dir") or "/share/servidor")
+        self._load_display_address()
         playit_container = str(options.get("playit_container") or PLAYIT_DEFAULT_CONTAINER).strip() or PLAYIT_DEFAULT_CONTAINER
         playit_api_key = str(options.get("playit_api_key") or "").strip()
         self.playit = playit_client or PlayitClient(docker, playit_container, playit_api_key)
@@ -2995,6 +3068,8 @@ class MinecraftBridge:
             "name": self.container,
             "motd": "Minecraft Server",
             "address": self.address,
+            "addressDefault": self._configured_address,
+            "addressCustom": self._display_address_custom,
             "edition": "Java Edition",
             "version": "",
             "runtime": "",
@@ -3131,6 +3206,73 @@ class MinecraftBridge:
     def _add_action_log(self, level: str, text: str) -> None:
         with self._state_lock:
             self._action_logs.append({"ts": utc_now_iso(), "level": level, "text": text})
+
+    # ------------------------- dirección visible del servidor -------------
+    def _server_settings_path(self) -> str:
+        return os.path.join(self.data_dir, WORLDS_STATE_SUBDIR, SERVER_SETTINGS_FILENAME)
+
+    def _load_display_address(self) -> None:
+        path = self._server_settings_path()
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return
+        except Exception as exc:
+            print(f"[bloque-central] Aviso: no se pudo leer {path}: {exc}", flush=True)
+            return
+        if not isinstance(data, dict):
+            return
+        raw = str(data.get("serverAddress") or "").strip()
+        if not raw:
+            return
+        try:
+            normalized = normalize_server_address(raw)
+        except ValueError as exc:
+            print(f"[bloque-central] Aviso: dirección guardada inválida en {path}: {exc}", flush=True)
+            return
+        if normalized:
+            self.address = normalized
+            self._display_address_custom = True
+
+    def set_server_address(self, raw) -> dict:
+        """Cambia la dirección visible (barra superior, copiar IP y /status)."""
+        try:
+            normalized = normalize_server_address(raw)
+        except ValueError as exc:
+            raise ActionError(str(exc), 400)
+        path = self._server_settings_path()
+        with self._state_lock:
+            effective = normalized or self._configured_address
+            try:
+                if normalized:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    tmp = path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as handle:
+                        json.dump({"version": 1, "serverAddress": normalized, "updatedAt": utc_now_iso()}, handle, ensure_ascii=False, indent=2)
+                    os.replace(tmp, path)
+                else:
+                    try:
+                        os.remove(path)
+                    except FileNotFoundError:
+                        pass
+            except OSError as exc:
+                raise ActionError(f"No se pudo guardar la dirección del servidor: {exc}", 500)
+            self.address = effective
+            self._display_address_custom = bool(normalized)
+            self._server_cache["address"] = effective
+            self._server_cache["addressDefault"] = self._configured_address
+            self._server_cache["addressCustom"] = bool(normalized)
+        self._add_action_log(
+            "info",
+            f"Dirección del servidor actualizada a {effective}." if normalized
+            else f"Dirección del servidor restablecida a la del add-on ({effective}).",
+        )
+        return {
+            "address": effective,
+            "custom": bool(normalized),
+            "defaultAddress": self._configured_address,
+        }
 
     def _apply_restart_override_locked(self) -> None:
         if not self._restart or not self._restart.get("active"):
@@ -9768,6 +9910,35 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_static("public.html")
 
+    def _send_public_announcement_image(self, filename: str) -> None:
+        if not self._public_status_enabled():
+            self._send_json(404, {"ok": False, "error": "La página pública está desactivada."})
+            return
+        name = str(filename or "").strip().strip("/")
+        extras = self.bridge.extras
+        found = extras.public_media_path(name) if extras is not None and hasattr(extras, "public_media_path") else None
+        if not found:
+            self._send_json(404, {"ok": False, "error": "Imagen no encontrada."})
+            return
+        full, ctype = found
+        try:
+            with open(full, "rb") as handle:
+                body = handle.read()
+        except OSError:
+            self._send_json(404, {"ok": False, "error": "Imagen no encontrada."})
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "public, max-age=300")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     # -------------------------------------------------------------------- GET
     def do_GET(self):
         path = _normalize_request_path(self.path)
@@ -9788,6 +9959,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"ok": False, "error": "La página pública está desactivada."})
                 return
             self._send_server_icon()
+            return
+        if path.startswith("/api/public/announcement-image/"):
+            self._send_public_announcement_image(path[len("/api/public/announcement-image/"):])
             return
         if path in ("/status", "/status/", "/estado", "/estado/", "/public", "/public/"):
             self._handle_public_page()
@@ -9861,6 +10035,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_server_icon()
             return
+        if path.startswith("/api/public/announcement-image/"):
+            self._send_public_announcement_image(path[len("/api/public/announcement-image/"):])
+            return
         if path in ("/status", "/status/", "/estado", "/estado/", "/public", "/public/"):
             self._handle_public_page()
             return
@@ -9925,7 +10102,12 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 extras = self.bridge.extras
                 if extras is None:
                     raise ActionError("Funciones extra no disponibles.", 503)
-                max_bytes = 320 * 1024 * 1024 if action == "addon_upload" else 2 * 1024 * 1024
+                if action == "addon_upload":
+                    max_bytes = 320 * 1024 * 1024
+                elif action == "public_announcement_add":
+                    max_bytes = PUBLIC_ANNOUNCEMENT_MAX_BODY_BYTES
+                else:
+                    max_bytes = 2 * 1024 * 1024
                 payload = self._read_json_body(max_bytes=max_bytes)
                 payload["_user"] = self._authenticated_user() or "panel"
                 result = extras.handle_action(action, payload)
@@ -9978,6 +10160,17 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     payload.get("quietRconChat") if isinstance(payload.get("quietRconChat"), bool) else None,
                 )
                 self._send_json(200, {"ok": True, "state": self._client_state()})
+            except ActionError as exc:
+                self._send_json(exc.status, {"ok": False, "error": str(exc)})
+            except Exception as exc:  # pragma: no cover - defensivo
+                self._send_json(500, {"ok": False, "error": f"Error interno: {exc}"})
+            return
+
+        if path == "/api/server/address":
+            try:
+                payload = self._read_json_body()
+                result = self.bridge.set_server_address(payload.get("address"))
+                self._send_json(200, {"ok": True, "state": self._client_state(), "result": result})
             except ActionError as exc:
                 self._send_json(exc.status, {"ok": False, "error": str(exc)})
             except Exception as exc:  # pragma: no cover - defensivo

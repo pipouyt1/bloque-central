@@ -1483,3 +1483,8 @@ textarea.input { resize: vertical; min-height: 76px; font-family: var(--font-san
 .role-legend strong { display: block; margin-bottom: 2px; }
 .role-legend span { color: var(--muted); }
 @media (max-width: 800px) { .role-legend { grid-template-columns: 1fr; } .user-chip-name { max-width: 90px; } }
+
+/* --- Imagen de anuncios públicos --- */
+.pub-image-preview { display: flex; align-items: center; gap: 10px; margin-top: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.pub-image-preview img { width: 120px; max-height: 72px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border-soft); display: block; }
+.pub-image-preview span { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }

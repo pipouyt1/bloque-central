@@ -221,6 +221,7 @@
     authBuiltin: false,
     authPasswordSource: 'disabled',
     totpEnabled: false,
+    publicAnnouncementImage: null,
     lastErrorId: null,
     swapAlertActive: false,
   };
@@ -303,7 +304,8 @@
     'addon-update': 'system.manage', 'server-update-apply': 'system.manage', 'profile-apply': 'system.manage',
     'profile-delete': 'system.manage', 'config-load': 'system.manage', 'config-save': 'system.manage',
     'chat-token-regen': 'system.manage',
-    'public-announcement-delete': 'content.manage',
+    'public-announcement-delete': 'content.manage', 'public-announcement-image-clear': 'content.manage',
+    'server-address-reset': 'server.control',
     'user-create': 'users.manage', 'user-edit': 'users.manage', 'user-delete': 'users.manage',
   };
 
@@ -311,7 +313,7 @@
     'op-form': 'players.manage', 'wl-form': 'players.manage', 'console-form': 'players.manage',
     'primary-memory-form': 'server.control', 'swap-create-form': 'server.control',
     'profile-save-form': 'system.manage', 'scheduler-add-form': 'content.manage',
-    'public-announcement-form': 'content.manage',
+    'public-announcement-form': 'content.manage', 'server-address-form': 'server.control',
     'integrations-form': 'system.manage', 'user-form': 'users.manage',
   };
 
@@ -3602,6 +3604,8 @@
     const publicEnabled = publicState.enabled !== false;
     const publicAnnouncements = Array.isArray(publicState.announcements) ? publicState.announcements : [];
     const publicLimits = publicState.limits || {};
+    const imageMaxBytes = Number(publicLimits.imageMaxBytes || 4 * 1024 * 1024);
+    const imageMaxMb = Math.max(1, Math.round(imageMaxBytes / (1024 * 1024)));
     const panelBasePath = window.location.pathname.replace(/\/[^/]*$/, '/');
     const publicRelativeUrl = `${panelBasePath}status`;
     const publicUrl = `${window.location.origin}${publicRelativeUrl}`;
@@ -3610,7 +3614,7 @@
           const preview = String(a.body || '').replace(/\s+/g, ' ');
           return `<div class="data-row">
             <div class="data-main">
-              <strong>${escapeHtml(a.title || 'Anuncio sin título')}</strong>
+              <strong>${escapeHtml(a.title || 'Anuncio sin título')}${a.imagePath ? ' <span class="mini-pill tone-blue">Con imagen</span>' : ''}</strong>
               <small>${escapeHtml(preview.slice(0, 160))}${preview.length > 160 ? '…' : ''}${a.createdAt ? ` · ${escapeHtml(formatLogTime(a.createdAt) || a.createdAt)}` : ''}</small>
             </div>
             <div class="data-actions">
@@ -3645,6 +3649,12 @@
               <input class="input" id="pub-ann-title" data-draft type="text" maxlength="${escapeHtml(String(publicLimits.titleMax || 80))}" placeholder="Ej. Mantenimiento el viernes a las 22:00" value="${escapeHtml(ui.drafts['pub-ann-title'] || '')}" />
               <label class="form-label" for="pub-ann-body">Texto del anuncio</label>
               <textarea class="input" id="pub-ann-body" data-draft rows="3" maxlength="${escapeHtml(String(publicLimits.bodyMax || 800))}" placeholder="Escribe aquí el anuncio que verán todos los jugadores…">${escapeHtml(ui.drafts['pub-ann-body'] || '')}</textarea>
+              <label class="form-label" for="pub-ann-image">Imagen (opcional · PNG, JPG, WebP o GIF, máx. ${escapeHtml(String(imageMaxMb))} MB)</label>
+              <div class="input-group">
+                <input class="input" id="pub-ann-image" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
+                ${ui.publicAnnouncementImage ? `<button type="button" class="btn btn-ghost btn-sm" data-action="public-announcement-image-clear">${icon('x')} Quitar imagen</button>` : ''}
+              </div>
+              ${ui.publicAnnouncementImage ? `<div class="pub-image-preview"><img src="${escapeHtml(ui.publicAnnouncementImage.dataUrl)}" alt="Vista previa del anuncio" /><span>${escapeHtml(ui.publicAnnouncementImage.name || 'imagen')} · se publicará junto al anuncio</span></div>` : ''}
               <div class="tool-actions">
                 <button class="btn btn-primary btn-sm" type="submit">${icon('send')} Publicar anuncio</button>
                 <span class="form-hint">Si dejas el título vacío, se mostrará solo el texto. Máximo ${escapeHtml(String(publicLimits.max || 30))} anuncios.</span>
@@ -3652,6 +3662,28 @@
             </form>
             <div class="data-list">${publicAnnouncementRows}</div>
           </div>
+        </section>` : '';
+    const addressInputValue = ui.drafts['server-address-input'] !== undefined
+      ? ui.drafts['server-address-input']
+      : (s.server.address || '');
+    const addressCard = (!isDemo && canControl) ? `
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h3 class="section-title">${icon('globe')} Dirección del servidor</h3>
+              <p class="section-sub">IP o dominio que se muestra en la barra superior, el botón de copiar, el resumen y la página pública <code>/status</code>.</p>
+            </div>
+            <span class="mini-pill tone-${s.server.addressCustom ? 'blue' : 'neutral'}"><span class="badge-dot"></span> ${s.server.addressCustom ? 'Personalizada' : 'Del add-on'}</span>
+          </div>
+          <form class="inline-form" data-form="server-address-form" autocomplete="off">
+            <label class="form-label" for="server-address-input">Dirección visible (host:puerto)</label>
+            <div class="input-group">
+              <input class="input" id="server-address-input" data-draft type="text" maxlength="120" placeholder="${escapeHtml(s.server.addressDefault || '192.168.1.100:25565')}" value="${escapeHtml(addressInputValue)}" />
+              <button class="btn btn-primary" type="submit">${icon('save')} Guardar dirección</button>
+              <button type="button" class="btn btn-ghost" data-action="server-address-reset">${icon('rotate')} Usar la del add-on</button>
+            </div>
+            <p class="section-hint">${icon('info')} Se guarda en <code>bloque-central/server-settings.json</code> y se aplica al instante. Valor configurado en el add-on: <code>${escapeHtml(s.server.addressDefault || '—')}</code>.</p>
+          </form>
         </section>` : '';
     const auditRows = audit.length
       ? audit.map((a) => `<div class="data-row"><div class="data-main"><strong>${escapeHtml(a.action || '')}</strong><small>${escapeHtml(a.detail || '')}</small></div><div class="data-meta"><span>${escapeHtml(a.user || '')}</span><small>${escapeHtml(formatLogTime(a.ts) || '')}</small></div></div>`).join('')
@@ -3842,6 +3874,7 @@
           </section>
         </div>
 
+        ${addressCard}
         ${usersCard}
         ${publicCard}
 
@@ -4340,6 +4373,7 @@
     }
     closeModal(true);
     ui.drafts = Object.create(null);
+    ui.publicAnnouncementImage = null;
     showAuthScreen('Has cerrado sesión. Vuelve a iniciar sesión para entrar.');
   }
 
@@ -6588,10 +6622,54 @@
       if (bodyInput) bodyInput.focus();
       return;
     }
-    const ok = await performAction(() => api.addPublicAnnouncement({ title, body }), 'Anuncio publicado en la página pública');
+    const payload = { title, body };
+    if (ui.publicAnnouncementImage && ui.publicAnnouncementImage.dataUrl) {
+      payload.imageBase64 = ui.publicAnnouncementImage.dataUrl;
+    }
+    const ok = await performAction(() => api.addPublicAnnouncement(payload), 'Anuncio publicado en la página pública');
     if (ok) {
       delete ui.drafts['pub-ann-title'];
       delete ui.drafts['pub-ann-body'];
+      ui.publicAnnouncementImage = null;
+      renderActiveView();
+    }
+  }
+
+  function handlePublicAnnouncementImageSelect(input) {
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+    if (!allowed.includes(String(file.type || '').toLowerCase())) {
+      showToast('Formato no admitido: usa PNG, JPG, WebP o GIF.', 'error');
+      input.value = '';
+      return;
+    }
+    const maxBytes = 4 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      showToast('La imagen es demasiado grande (máximo 4 MB).', 'error');
+      input.value = '';
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      if (!dataUrl.startsWith('data:image/')) {
+        showToast('No se pudo leer la imagen.', 'error');
+        return;
+      }
+      ui.publicAnnouncementImage = { name: file.name, dataUrl };
+      renderActiveView();
+    };
+    reader.onerror = () => showToast('No se pudo leer la imagen.', 'error');
+    reader.readAsDataURL(file);
+  }
+
+  async function submitServerAddressForm(form) {
+    const input = $('#server-address-input', form);
+    const address = input ? input.value.trim() : '';
+    const ok = await performAction(() => api.setServerAddress(address), address ? 'Dirección del servidor actualizada' : 'Dirección restablecida a la del add-on');
+    if (ok) {
+      delete ui.drafts['server-address-input'];
       renderActiveView();
     }
   }
@@ -6911,6 +6989,14 @@
       case 'public-announcement-delete':
         confirmDeletePublicAnnouncement(target.dataset.id || '');
         break;
+      case 'public-announcement-image-clear':
+        ui.publicAnnouncementImage = null;
+        renderActiveView();
+        break;
+      case 'server-address-reset':
+        delete ui.drafts['server-address-input'];
+        performAction(() => api.setServerAddress(''), 'Dirección restablecida a la del add-on');
+        break;
       case 'totp-setup':
         openTotpSetupModal();
         break;
@@ -6975,6 +7061,9 @@
       case 'public-announcement-form':
         submitPublicAnnouncementForm(form);
         break;
+      case 'server-address-form':
+        submitServerAddressForm(form);
+        break;
       default:
         break;
     }
@@ -6997,6 +7086,15 @@
     if (target.id === 'console-level') {
       ui.drafts['console-level'] = target.value;
       renderActiveView();
+      return;
+    }
+    if (target.id === 'pub-ann-image') {
+      if (!can('content.manage')) {
+        permissionDeniedToast();
+        target.value = '';
+        return;
+      }
+      handlePublicAnnouncementImageSelect(target);
       return;
     }
     if (target.matches && target.matches('[data-addon-upload]')) {
