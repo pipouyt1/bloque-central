@@ -116,6 +116,10 @@ class FakeBridge:
     def action_set_difficulty(self, level):
         return {"level": level}
 
+    def action_run_command(self, raw, allow_any=False):
+        self.last_command = {"raw": raw, "allow_any": allow_any}
+        return {"ok": True, "output": "ok", "allowAny": allow_any}
+
 
 class PanelHttpMixin:
     def start_server(self, auth, bridge):
@@ -427,6 +431,35 @@ class RolesHttpTests(PanelHttpMixin, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["user"], "mod1")
 
+    def test_console_arbitrary_commands_only_for_admin(self):
+        status, _, admin_cookie = self.login("admin", "admin-pass-123")
+        self.assertEqual(status, 200)
+        status, data, _ = self.request(
+            "POST", "/api/action", {"type": "run_command", "command": "gamemode creative Alex"}, admin_cookie
+        )
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["result"]["allowAny"])
+        self.assertEqual(self.bridge.last_command, {"raw": "gamemode creative Alex", "allow_any": True})
+
+        self.request("POST", "/api/users/create", {"username": "mod1", "password": "mod-pass-123", "role": "moderator"}, admin_cookie)
+        status, _, mod_cookie = self.login("mod1", "mod-pass-123")
+        self.assertEqual(status, 200)
+        status, data, _ = self.request(
+            "POST", "/api/action", {"type": "run_command", "command": "gamemode creative Alex"}, mod_cookie
+        )
+        self.assertEqual(status, 200, data)
+        self.assertFalse(data["result"]["allowAny"])
+        self.assertEqual(self.bridge.last_command, {"raw": "gamemode creative Alex", "allow_any": False})
+
+        self.request("POST", "/api/users/create", {"username": "view1", "password": "view-pass-123", "role": "viewer"}, admin_cookie)
+        status, _, view_cookie = self.login("view1", "view-pass-123")
+        self.assertEqual(status, 200)
+        status, data, _ = self.request(
+            "POST", "/api/action", {"type": "run_command", "command": "list"}, view_cookie
+        )
+        self.assertEqual(status, 403)
+        self.assertTrue(data.get("forbidden"))
+
     def test_admin_user_management_validations(self):
         status, _, admin_cookie = self.login("admin", "admin-pass-123")
         self.assertEqual(status, 200)
@@ -723,6 +756,78 @@ class PublicAnnouncementWebhookTests(unittest.TestCase):
             obj._post_discord_webhook(url, "# Solo texto\n\nHola", None)
             payload = json.loads(httpd.captured[1]["body"].decode("utf-8"))
             self.assertEqual(payload, {"content": "# Solo texto\n\nHola"})
+
+
+class ConsoleCommandTests(unittest.TestCase):
+    def make_bridge(self):
+        bridge = object.__new__(server.MinecraftBridge)
+        bridge._action_lock = threading.RLock()
+        bridge._state_lock = threading.RLock()
+        bridge._server_cache = {"state": "online"}
+        bridge._restart = None
+        bridge._world_op = None
+        bridge._profile_op = None
+        bridge._soft_op = None
+        bridge._action_logs = deque(maxlen=50)
+        bridge._world_query_ts = time.time()
+        bridge.commands = []
+        bridge.refresh_calls = []
+
+        def fake_rcon(command, timeout=8.0):
+            bridge.commands.append(command)
+            if command in ("stop", "restart"):
+                return None
+            return f"out:{command}"
+
+        def fake_refresh(force_files=False):
+            bridge.refresh_calls.append(force_files)
+
+        bridge._rcon_safe = fake_rcon
+        bridge._refresh_after_action = fake_refresh
+        return bridge
+
+    def test_admin_can_run_any_command(self):
+        bridge = self.make_bridge()
+        result = bridge.action_run_command("gamemode creative Alex", allow_any=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["output"], "out:gamemode creative Alex")
+        self.assertEqual(bridge.commands[-1], "gamemode creative Alex")
+        self.assertTrue(bridge.refresh_calls[-1])  # refresca también archivos (ops/whitelist)
+
+        # Formas de comandos conocidos fuera de la allowlist también pasan para admin.
+        for command in ("time set 1000", "save-all flush", "whitelist list", "ban Alex", "give Alex diamond 1"):
+            result = bridge.action_run_command(command, allow_any=True)
+            self.assertTrue(result["ok"], f"{command}: {result}")
+            self.assertEqual(result["output"], f"out:{command}")
+            self.assertEqual(bridge.commands[-1], command)
+
+    def test_non_admin_is_limited_to_allowlist(self):
+        bridge = self.make_bridge()
+        result = bridge.action_run_command("gamemode creative Alex", allow_any=False)
+        self.assertFalse(result["ok"])
+        self.assertIn("Comando no permitido", result["error"])
+        self.assertEqual(bridge.commands, [])
+
+        result = bridge.action_run_command("list", allow_any=False)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(bridge.commands, ["list"])
+
+        result = bridge.action_run_command("say Hola a todos", allow_any=False)
+        self.assertTrue(result["ok"], result)
+
+    def test_admin_stop_command_closing_rcon(self):
+        bridge = self.make_bridge()
+        result = bridge.action_run_command("stop", allow_any=True)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("deteniendo", result["output"])
+        self.assertEqual(bridge.commands, ["stop"])
+
+    def test_admin_command_too_long(self):
+        bridge = self.make_bridge()
+        result = bridge.action_run_command("give Alex diamond " + "x" * 4000, allow_any=True)
+        self.assertFalse(result["ok"])
+        self.assertIn("demasiado largo", result["error"])
+        self.assertEqual(bridge.commands, [])
 
 
 class ServerAddressTests(unittest.TestCase):

@@ -49,7 +49,7 @@ except Exception as _features_import_error:  # pragma: no cover - defensivo
     build_tellraw_command = None
     print(f"[bloque-central] Aviso: no se pudo cargar features.py: {_features_import_error}", flush=True)
 
-APP_VERSION = "0.27.0"
+APP_VERSION = "0.28.0"
 DEFAULT_OPTIONS = {
     "container_name": "mc-server",
     "server_address": "homeassistant.local:25565",
@@ -4209,8 +4209,11 @@ class MinecraftBridge:
             self._refresh_after_action()
         return {"mode": "chat", "message": message}
 
-    def action_run_command(self, raw) -> dict:
-        """Consola con allowlist. Nunca lanza ActionError: devuelve {ok, error?}."""
+    def action_run_command(self, raw, allow_any: bool = False) -> dict:
+        """Consola: allowlist para moderadores; los administradores pueden ejecutar cualquier comando.
+
+        Nunca lanza ActionError: devuelve {ok, error?}.
+        """
         cmd = re.sub(r"\s+", " ", str(raw if raw is not None else "").strip())
         if not cmd:
             self._add_action_log("error", "Escribe un comando.")
@@ -4256,10 +4259,8 @@ class MinecraftBridge:
                     self._refresh_after_action()
                     return {"ok": True, "output": "Saved the game"}
 
-                if head == "time" and len(rest) == 2 and rest[0].lower() == "set":
+                if head == "time" and len(rest) == 2 and rest[0].lower() == "set" and rest[1].lower() in TIME_PRESETS:
                     preset = rest[1].lower()
-                    if preset not in TIME_PRESETS:
-                        raise ActionError("Uso: time set day|noon|night|midnight")
                     self._rcon_or_raise(f"time set {preset}")
                     self._add_action_log("rcon", f"time set {preset}")
                     self._add_action_log("info", f"Hora del mundo cambiada a {preset}.")
@@ -4271,10 +4272,8 @@ class MinecraftBridge:
                     self._refresh_after_action()
                     return {"ok": True, "output": f"Set the time to {preset}"}
 
-                if head == "difficulty" and len(rest) == 1:
+                if head == "difficulty" and len(rest) == 1 and rest[0].lower() in DIFFICULTIES:
                     level = rest[0].lower()
-                    if level not in DIFFICULTIES:
-                        raise ActionError("Uso: difficulty peaceful|easy|normal|hard")
                     self._rcon_or_raise(f"difficulty {level}")
                     self._add_action_log("rcon", f"difficulty {level}")
                     self._add_action_log("info", f"Dificultad cambiada a {level}.")
@@ -4285,10 +4284,8 @@ class MinecraftBridge:
                     self._refresh_after_action()
                     return {"ok": True, "output": f"The difficulty has been set to {level}"}
 
-                if head == "weather" and len(rest) == 1:
+                if head == "weather" and len(rest) == 1 and rest[0].lower() in WEATHERS:
                     kind = rest[0].lower()
-                    if kind not in WEATHERS:
-                        raise ActionError("Uso: weather clear|rain|thunder")
                     self._rcon_or_raise(f"weather {kind}")
                     self._add_action_log("rcon", f"weather {kind}")
                     self._add_action_log("info", f"Clima cambiado a {kind}.")
@@ -4298,9 +4295,7 @@ class MinecraftBridge:
                     self._refresh_after_action()
                     return {"ok": True, "output": f"Set the weather to {kind}"}
 
-                if head == "say":
-                    if not arg:
-                        raise ActionError("Uso: say <mensaje>")
+                if head == "say" and arg:
                     message = normalize_message(arg)
                     announce_cmd = self._chat_announce_command(message)
                     self._rcon_or_raise(announce_cmd)
@@ -4391,7 +4386,32 @@ class MinecraftBridge:
                         permissions_changed = True
                         self._refresh_after_action(force_files=True)
                         return {"ok": True, "output": f"{existing} eliminado de la lista blanca."}
-                    raise ActionError("Uso: whitelist on|off|add <jugador>|remove <jugador>")
+                    if not allow_any:
+                        raise ActionError("Uso: whitelist on|off|add <jugador>|remove <jugador>")
+
+                if allow_any:
+                    if len(cmd) > 4000:
+                        raise ActionError("El comando es demasiado largo (máximo 4000 caracteres).")
+                    self._add_action_log("rcon", cmd)
+                    text = self._rcon_safe(cmd, timeout=15.0)
+                    if text is None:
+                        if head in ("stop", "restart"):
+                            output = (
+                                "Comando enviado: el servidor se está deteniendo."
+                                if head == "stop"
+                                else "Comando enviado: el servidor se está reiniciando."
+                            )
+                            self._add_action_log("info", output)
+                            self._add_action_log("out", output)
+                            self._world_query_ts = 0.0
+                            self._refresh_after_action()
+                            return {"ok": True, "output": output}
+                        raise ActionError("No se pudo ejecutar el comando por RCON. Revisa que el servidor esté en línea.")
+                    output = strip_ansi(text).strip()
+                    self._add_action_log("out", output or "(sin salida)")
+                    self._world_query_ts = 0.0
+                    self._refresh_after_action(force_files=True)
+                    return {"ok": True, "output": output}
 
                 raise ActionError(
                     "Comando no permitido desde el panel. Prueba con: list, tps, save-all, "
@@ -10365,7 +10385,11 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 payload.get("color") or payload.get("bossbarColor"),
             )
         if action_type == "run_command":
-            return bridge.action_run_command(payload.get("command"))
+            allow_any = True
+            auth = self.auth
+            if auth and auth.enabled:
+                allow_any = self._current_role() == "admin"
+            return bridge.action_run_command(payload.get("command"), allow_any=allow_any)
         raise ActionError("Acción no reconocida.", 400)
 
 

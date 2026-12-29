@@ -13,7 +13,7 @@ Se abre en la barra lateral de Home Assistant con el login de HA y habla con tu 
 - **Mundo**: hora del mundo (`time set`), clima (`weather`) y dificultad (`difficulty`) con descripciones.
 - **Mundos**: biblioteca de mundos guardados: crear mundos nuevos (semilla aleatoria), alternar entre ellos y borrar los que no estén activos (con confirmación escribiendo el nombre); el servidor guarda el mundo actual, se reinicia con el elegido y los jugadores se reconectan.
 - **Instancias y watchdog de RAM**: crea servidores secundarios (un contenedor por mundo, puertos `25566+`), con estimado de RAM antes de crearlos, aviso de riesgo, y watchdog que pausa la secundaria más reciente si la RAM del host se acerca al límite (nunca el servidor principal). Los túneles de playit.gg se enrutan por su `local_port`.
-- **Consola**: salida en vivo con los logs reales del contenedor y ejecución de comandos con **allowlist**: `list`, `tps`, `save-all`, `time set …`, `difficulty …`, `weather …`, `say …`, `op …`, `deop …`, `whitelist …`. Comandos como `stop` se rechazan.
+- **Consola**: salida en vivo con los logs reales del contenedor. Los **administradores** pueden ejecutar **cualquier comando** de Minecraft/Paper/Forge por RCON (`gamemode`, `give`, `tp`, `ban`, `reload`, `time set 1000`, etc.); moderadores y demás roles siguen limitados a la **allowlist** (`list`, `tps`, `save-all`, `time set …`, `difficulty …`, `weather …`, `say …`, `op …`, `deop …`, `whitelist …`). Todo comando queda registrado en la consola y la auditoría.
 - **Reiniciar**: confirmación, modal con progreso (`save-all` → `stop` → Docker levanta de nuevo el contenedor → espera a que RCON responda) y reconexión de jugadores.
 - **Inicio de sesión propio**: pantalla de acceso con usuario y contraseña independiente de las cuentas de Home Assistant, con cookie de sesión `HttpOnly`/`SameSite=Strict`, caducidad de 12 horas, cierre de sesión y bloqueo temporal tras intentos fallidos. Protege el panel aunque alguien acceda desde HA con una cuenta invitado.
 - **Usuarios y roles**: varias cuentas con roles **Administrador**, **Moderador** o **Solo lectura**, permisos comprobados en el backend, 2FA y cambio de contraseña por cuenta y gestión desde **Sistema → Usuarios y roles**.
@@ -76,7 +76,7 @@ Si dice *“Modo concepto. Datos simulados…”*, estás abriendo el archivo lo
 - **OP y lista blanca**: se leen de `/data/ops.json`, `/data/whitelist.json` y `server.properties` dentro del contenedor.
 - **Consola y actividad**: se leen los logs del contenedor y se filtran las líneas internas de RCON.
 - **Reinicio**: `save-all` → `stop` por RCON → espera a que Docker relance el contenedor (tiene `restart=unless-stopped`; si no lo hace, el add-on llama a iniciar) → espera a que RCON responda.
-- **Comandos**: se ejecutan por RCON con una allowlist validada en el backend; el panel nunca ejecuta una consola arbitraria.
+- **Comandos**: se ejecutan por RCON. Para cuentas que no son administrador se aplica una allowlist validada en el backend; solo el rol **Administrador** puede ejecutar comandos arbitrarios (el backend recibe el rol de la sesión y lo comprueba en cada petición).
 
 ## Integración con playit.gg
 
@@ -139,6 +139,14 @@ Por RCON se ejecutan `title @a times <fadeIn> <stay> <fadeOut>` (en ticks; fundi
 - **Datapacks**: en **Mundos → Datapacks** se pueden listar, subir (`.zip` hasta 30 MB con `pack.mcmeta` válido) y eliminar datapacks de cada mundo (activo o guardado). En el mundo activo, los cambios abren un **Reinicio Seguro** para aplicarlos.
 - **Datapacks globales**: el desplegable incluye **«Datapacks globales (todos los mundos)»**. Se guardan en `bloque-central/global-datapacks/` y se copian automáticamente en el mundo activo, los mundos guardados y las instancias secundarias (también al activar o crear un mundo, al iniciar una instancia y al arrancar el add-on). En cada mundo aparecen con la etiqueta **Global** y solo se borran desde la vista de globales, que los retira de todos los mundos a la vez mediante el manifiesto `bloque-central/global-datapacks.json`.
 - **Reinicio Seguro**: al pulsar **Reiniciar** con una instancia secundaria disponible se elige mundo de espera, destino, barra de jefe y tiempo de aviso (3, 5, 8, 12 segundos o **1–5 minutos**). Los jugadores pasan al mundo de espera, se detiene y reinicia el principal, se activa la pasarela de mantenimiento y se comprueba que RCON responde, que `/datapack list` incluye todos los datapacks del mundo activo y que los logs del arranque no tienen errores de datapacks ni de mods. Si todo es correcto, todos vuelven automáticamente al mundo original; si falla, se quedan en el mundo de espera con el aviso en el panel y el botón **Devolver a todos**.
+
+## Consola sin restricciones para administradores (v0.28.0)
+
+- **Administrador**: la consola del panel ejecuta cualquier comando por RCON tal como se escribe (hasta 4000 caracteres), incluidos `gamemode`, `give`, `tp`, `effect`, `summon`, `fill`, `ban`, `kick`, `reload`, `time set 1000`, `save-all flush`, `whitelist list`, etc. Tras ejecutarlo se refresca el estado (hora, dificultad, archivos de OP/whitelist) y se registra el comando y su salida en la consola y la auditoría.
+- **Moderador y demás roles**: siguen limitados a la allowlist de siempre; un moderador que intenta un comando fuera de ella recibe el error de allowlist y el comando no se envía por RCON. Un lector no puede usar la consola (`403`).
+- **Comandos que cierran RCON** (`stop`, `restart`): si RCON no devuelve salida porque el servidor se está deteniendo/reiniciando, se informa como enviado correctamente.
+- **Interfaz**: la consola muestra la insignia **Admin · cualquier comando** y un placeholder/hint distinto para administradores; el resto ve **Comandos permitidos** y la allowlist.
+- **Pruebas**: se añadieron pruebas del permiso `allow_any` por rol en HTTP y de ejecución arbitraria/allowlist en `action_run_command`.
 
 ## Anuncios públicos con tipos, fijados y webhook (v0.27.0)
 
@@ -309,7 +317,7 @@ Al cambiar de motor: haz copia de seguridad del mundo, mantén `ENABLE_RCON=true
 - Para la gestión de varios mundos y del perfil, el add-on monta `/share` con lectura y escritura (`map: share`) y accede a la carpeta de datos de Minecraft (`data_dir`). No expone esa carpeta por red; solo la usa internamente para mover las carpetas de los mundos y escribir `server.properties` / `server-icon.png`.
 - No se imprime ni se expone la contraseña de RCON: los comandos se ejecutan con `rcon-cli` dentro del contenedor de Minecraft.
 - Las claves de playit.gg (`SECRET_KEY` del agente y `playit_api_key` opcional) nunca se devuelven al navegador ni se escriben en logs; solo se usan en el backend para consultar la API de playit.gg con operaciones de lectura.
-- La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador.
+- La allowlist de comandos se valida siempre en el servidor (backend), no en el navegador. Solo las sesiones con rol **Administrador** pueden ejecutar comandos arbitrarios por RCON; moderadores y lectores quedan sujetos a la allowlist o bloqueados, y cada comando ejecutado queda en la auditoría.
 - El inicio de sesión del panel es independiente de HA: sin cookie de sesión válida no se puede leer el estado ni ejecutar acciones. Las contraseñas se guardan solo como hash PBKDF2 (`bloque-central/auth.json` para la cuenta principal y `bloque-central/users.json` para las cuentas locales), las cookies son `HttpOnly` + `SameSite=Strict` y las sesiones caducan a las 12 horas o al reiniciar el add-on. Los permisos de cada rol se validan en el backend en cada petición (un `403` si el rol no basta).
 - La página pública `/status` es la única parte accesible sin sesión: usa `api/public/status`, que solo devuelve el resumen saneado de estado del servidor, mundo, nombres de jugadores conectados, instancias y anuncios públicos. No incluye logs, tokens, IPs internas, rutas, archivos, auditoría, backups ni usuarios, y se puede desactivar con `public_status_enabled: false`.
 - Las imágenes de los anuncios públicos se validan por cabecera mágica (PNG/JPG/WebP/GIF, máximo 4 MB), se guardan con nombre generado en `bloque-central/public-media/` y se sirven con rutas saneadas sin permitir traversal. La dirección visible del servidor se valida en el backend y solo puede cambiarla quien tenga `server.control`.

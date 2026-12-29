@@ -3166,6 +3166,7 @@
       : `<div class="log-line"><span class="log-text">${(s.logs || []).length ? 'Ninguna línea coincide con el filtro.' : 'La consola está vacía.'}</span></div>`;
 
     const quickCommands = ['list', 'tps', 'save-all'];
+    const isAdminConsole = !ui.authEnabled || ui.authRole === 'admin';
 
     return `
       <section class="card console-card">
@@ -3175,6 +3176,7 @@
             <span class="console-title">${icon('terminal')} ${escapeHtml(s.server.name)} — consola en vivo</span>
           </div>
           <span class="mini-pill tone-${online ? 'easy' : 'hard'}"><span class="badge-dot"></span> ${online ? 'RCON conectado' : 'Sin conexión'}</span>
+          ${isAdminConsole ? '<span class="mini-pill tone-purple">Admin · cualquier comando</span>' : '<span class="mini-pill tone-neutral">Comandos permitidos</span>'}
         </div>
         <div class="console-tools">
           <input class="input input-sm" id="console-filter" data-draft type="search" placeholder="Buscar en la consola…" value="${escapeHtml(ui.drafts['console-filter'] || '')}" aria-label="Filtrar consola" />
@@ -3189,7 +3191,7 @@
 
         <form class="console-input-row" data-form="console-form" autocomplete="off">
           <span class="console-prompt">mc-server:~$</span>
-          <input class="console-input" id="console-input" data-draft type="text" placeholder="Escribe un comando permitido… (ej. list, tps, time set night)" value="${escapeHtml(ui.drafts['console-input'] || '')}" ${online ? '' : 'disabled'} spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Comando para el servidor" />
+          <input class="console-input" id="console-input" data-draft type="text" placeholder="${isAdminConsole ? 'Escribe cualquier comando… (ej. gamemode creative Alex, give, tp, time set 1000)' : 'Escribe un comando permitido… (ej. list, tps, time set night)'}" value="${escapeHtml(ui.drafts['console-input'] || '')}" ${online ? '' : 'disabled'} spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Comando para el servidor" />
           <button class="btn btn-primary btn-sm" type="submit" ${online ? '' : 'disabled'}>${icon('send')} Ejecutar</button>
         </form>
 
@@ -3201,7 +3203,9 @@
 
       <p class="console-tip">
         ${icon('shield')}
-        <span><strong>Allowlist del puente:</strong> solo se ejecutan comandos permitidos, nunca una consola arbitraria. Prueba <code>time set night</code>, <code>difficulty hard</code>, <code>weather rain</code>, <code>op AlexCraft</code> o <code>say Hola a todos</code>.</span>
+        ${isAdminConsole
+          ? '<span><strong>Modo administrador:</strong> puedes ejecutar cualquier comando de Minecraft/Paper/Forge por RCON (<code>gamemode</code>, <code>give</code>, <code>tp</code>, <code>ban</code>, <code>reload</code>, <code>time set 1000</code>…). Se registra en la consola y en la auditoría; úsalo con cuidado.</span>'
+          : '<span><strong>Allowlist del puente:</strong> solo se ejecutan comandos permitidos, nunca una consola arbitraria. Prueba <code>time set night</code>, <code>difficulty hard</code>, <code>weather rain</code>, <code>op AlexCraft</code> o <code>say Hola a todos</code>.</span>'}
       </p>`;
   }
 
@@ -6118,7 +6122,10 @@
       return;
     }
     try {
-      await api.runCommand(cmd);
+      const result = await api.runCommand(cmd);
+      if (result && result.ok === false) {
+        showToast(result.error || 'No se pudo ejecutar el comando.', 'error');
+      }
     } catch (err) {
       showToast(err && err.message ? err.message : 'No se pudo ejecutar el comando.', 'error');
     }
